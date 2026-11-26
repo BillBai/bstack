@@ -13,6 +13,7 @@ Usage: ./install.sh [--install | --check | --uninstall] [--dry-run]
 
 Symlink bstack skills into user-level agent skill directories:
   - ~/.claude/skills/<skill>          (Claude Code, when ~/.claude exists)
+  - ~/.tclaude/skills/<skill>         (tclaude, when ~/.tclaude exists)
   - ~/.agents/skills/<skill>          (Codex and pi; always linked as cross-agent default)
   - ~/.gemini/config/skills/<skill>   (Antigravity / agy, when ~/.gemini exists)
 
@@ -59,6 +60,9 @@ fi
 TARGET_ROOTS=()
 if [[ -d "${HOME}/.claude" ]]; then
   TARGET_ROOTS+=("${HOME}/.claude/skills")
+fi
+if [[ -d "${HOME}/.tclaude" ]]; then
+  TARGET_ROOTS+=("${HOME}/.tclaude/skills")
 fi
 TARGET_ROOTS+=("${HOME}/.agents/skills")
 if [[ -d "${HOME}/.gemini" ]]; then
