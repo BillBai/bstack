@@ -10,6 +10,8 @@
   "license": "MIT",
   "skills": [
     "./skills/bstack-setup",
-    "./skills/bstack-control"
+    "./skills/bstack-control",
+    "./skills/implement-crew",
+    "./skills/talk-to"
   ]
 }

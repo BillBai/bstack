@@ -1,0 +1,6 @@
+interface:
+  display_name: "Implement Crew"
+  short_description: "Implement a spec and tickets wave-by-wave across local work and external agents in worktrees"
+  default_prompt: "Read spec.md and tickets/, build the task graph, and propose the first frontier wave across local execution and external agents."
+policy:
+  allow_implicit_invocation: false

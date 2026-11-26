@@ -1,0 +1,6 @@
+interface:
+  display_name: "Talk To"
+  short_description: "Mediate between the owner and another live agent in Herdr: translate prompts, verify diffs, and explain dense output"
+  default_prompt: "Start talk-to: confirm which target agent to connect or attach to in Herdr, then mediate the task in plain language."
+policy:
+  allow_implicit_invocation: false

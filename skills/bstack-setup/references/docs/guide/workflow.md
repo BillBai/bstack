@@ -115,8 +115,8 @@ Read project skill configurations before running workflow stages:
 
 Use the installed original skills (`mattpocock-skills` and `pstack`); do not rewrite or
 copy them into the repository. Several skills (`grill-with-docs`, `to-spec`, `to-tickets`,
-`implement`, `implement-spec`, `poteto-mode`, `interrogate`) declare
-`disable-model-invocation: true`, so their absence from an automatic tool list is
+`implement`, `implement-spec`, `implement-crew`, `talk-to`, `poteto-mode`, `interrogate`)
+declare `disable-model-invocation: true`, so their absence from an automatic tool list is
 intentional. After the owner authorizes a stage or track, read its `SKILL.md` (and any
 referenced playbook or adapter) directly and follow it. If a required skill's files are
 unavailable, report that setup problem. Skill availability does not authorize advancing to
@@ -219,9 +219,11 @@ its result, and stop; do not prepare later stages' code in advance.
      the changed design only if warranted), and then draft the ticket breakdown and present
      the combined briefing.
    - **Stop and wait for the owner to approve the ticket breakdown** before publishing
-     `tickets/<NN>-<slug>.md` using `to-tickets`'s native local template (step 5). Approving
-     the breakdown alone publishes the tickets and stops; approving both the breakdown and
-     implementation in the same reply publishes the tickets and starts implementation.
+     `tickets/<NN>-<slug>.md` using `to-tickets`'s native local template (step 5).
+     After publishing tickets, **stop before implementation** so the owner selects the
+     implementation mode (`/implement`, `/implement-spec`, or `/implement-crew`); approving
+     both the breakdown and a specific implementation mode in the same reply publishes the
+     tickets and starts implementation.
 
 Agreement with grill answers or an artifact does not authorize implementation; only the
 grill follows from agreement with the discussion's summary. An instruction to create or
@@ -319,22 +321,30 @@ references; a difference that shakes the design goes to the owner before impleme
 
 ### Implementation and test gate
 
-Once the owner approves implementation of a full change, use `implement` or
-`implement-spec` with `tdd`. Honor the owner's choice; otherwise choose by the work and
-state the reason:
+After `tickets/` are published, **stop before implementation** so the owner selects one of
+three execution modes (all using `tdd`). Honor the owner's choice; if asked to recommend,
+choose by the work and token tradeoff and state the reason:
 
-- **`implement`:** a single task, a mostly sequential ticket graph, or tickets whose
-  shared files make parallel work unhelpful.
-- **`implement-spec`:** tickets whose blockers allow independent work. Implementer
-  subagents work in separate worktrees, and a merger subagent integrates their work on
-  the change branch, followed by the full test verification there.
+- **`/implement` (direct in-session):** implement tickets sequentially in the current
+  session without spawning per-ticket subagents. Best for a single task, tightly coupled
+  files, or saving repeated-context tokens on primary models.
+- **`/implement-spec` (native subagents):** tickets whose blockers allow parallel work
+  within the active harness. Fresh implementer subagents work in separate worktrees, and a
+  merger subagent integrates their work on the integration branch, followed by full test
+  verification there.
+- **`/implement-crew` (mixed local + external crew):** runs `implement-spec` while
+  allowing frontier waves or tickets to be dispatched to external agents (`codex`, `agy`,
+  `claude`) in isolated worktrees alongside local work. The lead agent proposes each wave,
+  monitors helpers, translates unclear output, relays owner-approved instructions, and
+  integrates verified branches.
 
-Each implementer and the merger start with fresh context. Their brief includes the rules
-of [Decisions made in implementation](#decisions-made-in-implementation) and step 1 of
-[Work through a ticket](#work-through-a-ticket). An implementer sets its ticket's Status
-to in progress at the start and commits each completed ticket, so the worktree's log and
-the ticket file show progress. Retain completed tickets, and get the owner's permission
-before removing worktrees or branches.
+Each spawned subagent, external helper, and merger starts with fresh context by default
+(an external helper's warm tab may be reused for a closely coupled next-wave ticket with
+owner approval). External helpers edit only code, tests, and their own ticket file (never
+`spec.md`, avoiding merge conflicts), and record their runner/model in ticket `Comments`
+so post-implementation Expert Review avoids the family that actually wrote the code.
+Retain completed tickets, and get the owner's permission before removing worktrees,
+branches, or external helper tabs.
 
 The **test gate** verifies that every promised behavior works and relevant suites pass.
 Run the complete change review after all implementation tickets finish, not after every

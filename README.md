@@ -8,7 +8,7 @@ Every skill in `bstack` sets `disable-model-invocation: true` (and `allow_implic
 
 ### Recommended: Local checkout + symlinks (instant updates across all agents)
 
-Clone the repository and run `install.sh` to symlink `skills/*` into your local user skill directories (`~/.claude/skills/` for Claude Code, `~/.agents/skills/` for Codex and `pi`, and `~/.gemini/config/skills/` for Antigravity):
+Clone the repository and run `install.sh` to symlink `skills/*` into your local user skill directories (`~/.claude/skills/` for Claude Code, `~/.tclaude/skills/` for `tclaude`, `~/.agents/skills/` for Codex and `pi`, and `~/.gemini/config/skills/` for Antigravity):
 
 ```bash
 git clone https://github.com/BillBai/bstack.git ~/Workspace/bstack
@@ -45,6 +45,8 @@ Pick either `install.sh` symlinks or plugin installation per agent, not both, to
 | --- | --- | --- |
 | [`/bstack-setup`](./skills/bstack-setup/SKILL.md) | User-invoked only | Bootstrap a new repository, migrate an existing repository, or incrementally update an already-adopted repository to the `bstack` engineering workflow and multi-agent configuration. |
 | [`/bstack-control`](./skills/bstack-control/SKILL.md) | User-invoked only | Run a project's control session or the cross-project chief-of-staff in Herdr: recap the state, dispatch work sessions into their own worktrees and tabs, track them, and keep a status file. |
+| [`/implement-crew`](./skills/implement-crew/SKILL.md) | User-invoked only | Implement a spec and its tickets wave-by-wave along the task-graph frontier across a mixed crew of local work and external agents (`codex`, `agy`, `claude`) in isolated worktrees and live Herdr tabs. |
+| [`/talk-to`](./skills/talk-to/SKILL.md) | User-invoked only | Act as a plain-language mediator between the owner and another live agent (such as Codex Astra) in a managed terminal tab: translate prompts, monitor progress, verify diffs, and explain dense output. |
 
 ### Companion skills
 

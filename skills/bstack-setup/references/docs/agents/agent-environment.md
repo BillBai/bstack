@@ -99,7 +99,8 @@ Cursor CLI, model IDs encode effort (for example `claude-opus-5-5-xhigh`,
     disabled family), with a recommendation and brief reason.
   - For design review and expert review, prefer a family other than the author's or
     implementer's when making a recommendation; the implementer never acts as its own
-    expert reviewer.
+    expert reviewer (when `/implement-crew` dispatches external helpers, base this on the
+    family that actually wrote the code, not just the lead session's family).
   - Note practical reviewer tradeoffs when recommending (for example avoiding models that
     tend to over-engineer extreme edge cases at the cost of architectural simplicity
     unless the owner explicitly wants that check).
@@ -124,10 +125,11 @@ Cursor CLI, model IDs encode effort (for example `claude-opus-5-5-xhigh`,
 - **Same-family subtasks** (codebase exploration, parallel implementation slices, and
   same-family regular code reviews when the owner picks the main family): use the active
   harness's built-in **subagent** mechanism with a fresh context.
-- **Cross-family tasks** (reviews where the owner picks another family, architecture
-  second opinions, and cross-checking hard bugs): invoke the target family's native agent
-  (Claude Code for Claude, Codex for OpenAI, `agy` for Gemini), or Cursor CLI / `pi` when
-  chosen by the owner or when a native harness is unavailable.
+- **Cross-family tasks** (reviews where the owner picks another family, owner-approved
+  external implementation waves under `/implement-crew`, mediated sessions under `/talk-to`,
+  architecture second opinions, and cross-checking hard bugs): invoke the target family's
+  native agent (Claude Code for Claude, Codex for OpenAI, `agy` for Gemini), or Cursor CLI
+  / `pi` when chosen by the owner or when a native harness is unavailable.
 
 ### Thinking effort reference
 
@@ -169,14 +171,16 @@ missing step as passed.
 
 Choose the dispatch path based on whether Herdr is active:
 
-1. **Inside Herdr (`HERDR_ENV=1`):** for every cross-family dispatch (for example Codex
-   dispatching `agy`, `agy` dispatching Codex, or any harness dispatching `claude`,
-   `cursor`, or `pi`), open a new **Herdr tab** (`--no-focus`, not a split pane) so the
-   owner can inspect the external agent's session directly. Do not fall back to print mode
-   (such as `agy -p`) when Herdr is available. Always specify the working directory
+1. **Inside Herdr (`HERDR_ENV=1`):** for every cross-family dispatch (reviews,
+   `/implement-crew` external waves, `/talk-to` mediated sessions, or ad-hoc external
+   tasks), open a new **Herdr tab** (`--no-focus`, not a split pane) so the owner can
+   inspect or step into the external agent's session directly. Do not fall back to print
+   mode (such as `agy -p`) when Herdr is available. Always specify the working directory
    (`--cwd`), model, and reasoning effort or thinking level explicitly.
-2. **Outside Herdr:** invoke the external agent CLI non-interactively with explicit model,
-   effort, and working directory arguments.
+2. **Outside Herdr:** for reviews and ad-hoc read-only tasks, invoke the external agent CLI
+   non-interactively with explicit model, effort, and working directory arguments. Live
+   collaborative skills (`/implement-crew`, `/talk-to`) require a supported managed host
+   (Herdr today) rather than silently degrading to headless mode.
 
 ### Unified reviewer permissions and handoff
 
@@ -200,25 +204,32 @@ handoff format across both execution paths:
 
 ### Herdr launch table
 
-When running inside Herdr (`HERDR_ENV=1`), open the tab first:
+When running inside Herdr (`HERDR_ENV=1`), open the tab first (using the repository path
+for reviews or `/talk-to`, and the ticket's isolated worktree path for `/implement-crew`):
 
 ```sh
-herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd <repo-dir> --label <label> --no-focus
+herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd <target-dir> --label <label> --no-focus
 ```
 
-Then start the chosen reviewer in `<root-pane>`:
+Then start the chosen runner in `<root-pane>`:
 
 | Runner (`--kind`) | Arguments after `herdr agent start <name> --kind <kind> --pane <root-pane> --` |
 | --- | --- |
 | `claude` | `--model <model> --effort <level> --add-dir <dir> --permission-mode auto` |
-| `codex` | `-C <repo-dir> -m <model> -c model_reasoning_effort="<level>" -s workspace-write --add-dir <dir>` |
+| `codex` | `-C <target-dir> -m <model> -c model_reasoning_effort="<level>" -s workspace-write --add-dir <dir>` |
 | `agy` | `--dangerously-skip-permissions --model <model> --effort <level> --add-dir <dir>` |
-| `cursor` | `--workspace <repo-dir> --add-dir <dir> --model <model> --trust --force` |
+| `cursor` | `--workspace <target-dir> --add-dir <dir> --model <model> --trust --force` |
 | `pi` | `--model <provider>/<id> --thinking <level> --no-mcp` |
 
 Always keep `--dangerously-skip-permissions` when launching `agy` in Herdr — **including for
 read-only reviews** — so the session does not stall on interactive tool or permission prompts;
 enforce the read-only boundary through the review prompt and post-run `git status --porcelain`.
+For `/implement-crew`, each external helper edits only inside its own isolated worktree
+(for Codex in a linked worktree, also pass `--add-dir "$(git rev-parse --git-common-dir)"`
+so `git commit` works under `workspace-write`) and commits completed tickets to its ticket
+branch while writing a short handoff note to `<dir>`.
+For `/talk-to`, the target agent works in the agreed directory under the mediator's
+supervision and writes long turn outputs to `<dir>` when requested.
 Confirm the exact model ID and effort syntax accepted by each installed CLI (`agy models`,
 `agent models`, `pi --list-models`).
 
