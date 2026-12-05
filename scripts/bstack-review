@@ -422,10 +422,12 @@ try:
 except Exception:
     sys.exit(1)
 pane = (data.get("result") or {}).get("root_pane") or data.get("root_pane")
-if not pane:
+if isinstance(pane, dict):
+    pane = pane.get("pane_id")
+if not isinstance(pane, str) or not pane:
     sys.exit(1)
 print(pane)
-' 2>/dev/null)" || die "Failed to parse root_pane from herdr tab create output: ${TAB_JSON}"
+' 2>/dev/null)" || die "Failed to parse root_pane pane_id from herdr tab create output: ${TAB_JSON}"
 
 "${HERDR_BIN}" agent start "${AGENT_NAME}" \
   --kind "${RUNNER}" \

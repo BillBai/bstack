@@ -51,10 +51,24 @@ with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
 
 if args[:2] == ["tab", "create"]:
-    print(json.dumps({{"ok": True, "result": {{"root_pane": "pane-test-1"}}}}))
+    print(json.dumps({{
+        "id": "cli:tab:create",
+        "result": {{
+            "tab": {{"tab_id": "w1:t1", "workspace_id": "w1"}},
+            "root_pane": {{
+                "pane_id": "w1:p1",
+                "tab_id": "w1:t1",
+                "workspace_id": "w1",
+                "agent_status": "unknown",
+            }},
+        }},
+    }}))
     sys.exit(0)
 
 if args[:2] == ["agent", "start"]:
+    if "--pane" not in args or args[args.index("--pane") + 1] != "w1:p1":
+        sys.stderr.write(json.dumps({{"error": {{"code": "agent_pane_not_found"}}}}) + "\\n")
+        sys.exit(1)
     sys.exit(0)
 
 if args[:2] == ["agent", "prompt"]:
@@ -126,6 +140,7 @@ class TestBstackReview(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("status=completed", res.stdout)
+            self.assertIn("pane_id=w1:p1", res.stdout)
             self.assertIn("git_status_verified=unchanged", res.stdout)
             self.assertTrue((out_dir / "commits.txt").is_file())
             self.assertTrue((out_dir / "diff-stat.txt").is_file())

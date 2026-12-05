@@ -10,7 +10,7 @@ topology.
 
 1. **Tab.** `herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd <abs path to worktree
    or work dir> --label <name> --env DISABLE_AUTO_UPDATE=true --no-focus`. Read the pane
-   ID from `.result.root_pane`. Passing `--env DISABLE_AUTO_UPDATE=true` prevents agent
+   ID from `.result.root_pane.pane_id`. Passing `--env DISABLE_AUTO_UPDATE=true` prevents agent
    CLIs from interrupting startup or long runs with background auto-updates.
 2. **Agent.** `herdr agent start <name> --kind <kind> --pane <pane-id> -- <explicit args>`.
    Pass explicit native arguments — model, reasoning effort or thinking level, and any
@@ -44,7 +44,7 @@ or `chief`), and the harness and model the owner chooses for the coordinator.
    `herdr workspace list` a workspace with that label, tell the owner and stop; one
    coordinator per project, and one chief.
 2. **Workspace.** `herdr workspace create --cwd <dir> --label <label> --env DISABLE_AUTO_UPDATE=true --no-focus`. Read the
-   pane ID from `.result.root_pane`.
+   pane ID from `.result.root_pane.pane_id`.
 3. **Agent.** `herdr agent start <name> --kind <coordinator kind> --pane <pane-id> --
    <coordinator model arguments>`. Ask the owner which harness and model to use if they
    have not stated a coordinator preference; `bstack-control` imposes no required model or
