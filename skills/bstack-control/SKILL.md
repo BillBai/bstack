@@ -119,6 +119,12 @@ own records (`AGENTS.md` Current Focus, plans, `spec.md` or `task.md` Status lin
 - **Briefs are files.** Every work session gets a brief written from
   [references/work-brief.md](references/work-brief.md) and stored under `control/briefs/`
   (control session) or `briefs/` (chief-of-staff).
+- **Host disk reporting (macOS APFS):** when reporting Host disk space on macOS APFS,
+  report **both** Finder available capacity (`volumeAvailableCapacityForImportantUsage`,
+  which includes purgeable space) and `df -h /` (raw POSIX free blocks), because APFS
+  snapshots and purgeable caches make `df -h /` look much fuller than what macOS can
+  actually allocate. Example query:
+  `osascript -l JavaScript -e 'ObjC.import("Foundation"); const u = $.NSURL.fileURLWithPath("/"); const v = Ref(); u.getResourceValueForKeyError(v, $.NSURLVolumeAvailableCapacityForImportantUsageKey, null); Math.round(ObjC.unwrap(v[0]) / 1e9) + " GB"' && df -h /`.
 - **Destructive or outward actions need the owner's word**: removing worktrees, deleting
   branches, force pushes, publishing a document, sending a message outside this machine.
 
@@ -126,15 +132,16 @@ own records (`AGENTS.md` Current Focus, plans, `spec.md` or `task.md` Status lin
 
 A coordinator runs in one of two modes, depending on the harness:
 
-- **Active mode** (harnesses with a built-in recurring scheduler and background completion
-  notifications, such as Claude Code or `agy`):
-  - Run the Herdr wait loop for tracked work sessions
-    ([references/herdr.md](references/herdr.md), "Wait loop").
-  - Schedule a recurring refresh every 30 minutes, or at the interval the owner sets,
-    using the harness's scheduler (Claude Code: `CronCreate` with a recurring cron such as
-    `7,37 * * * *`; `agy`: `schedule` with a cron expression and the prompt "Refresh the
-    bstack-control status"). Scheduled jobs end with the session, so schedule again at
-    each start.
+- **Active mode** (harnesses with background completion notifications, such as Claude Code
+  or `agy`):
+  - **Default: event-driven only.** Run the Herdr wait loop (`herdr agent wait`) for
+    tracked work sessions ([references/herdr.md](references/herdr.md), "Wait loop") and do
+    **not** start a recurring polling timer by default.
+  - **On-demand recurring polling:** enable a recurring refresh schedule only when the
+    owner explicitly asks for periodic polling (for example, watching external CI or
+    long-unattended checks), using the harness's scheduler (Claude Code: `CronCreate`;
+    `agy`: `schedule` with a cron expression and the prompt "Refresh the bstack-control
+    status") at the interval the owner specifies. Scheduled jobs end with the session.
 - **Pull mode** (harnesses without a recurring scheduler or background completion
   notifications, such as `pi` or Codex):
   - Do not start wait loops or fake a recurring schedule.

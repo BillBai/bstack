@@ -24,17 +24,18 @@ in place of any skill's example `.scratch/`, `issues/`, or external issue-servic
 - **`spec.md` (full changes):** complete change design using `to-spec`'s native template
   sections, prepended with `Status`, `Stage`, `Triage` (see
   [triage-labels.md](triage-labels.md)), and a concise `## TL;DR` (see
-  [workflow.md](../guide/workflow.md#the-spec)). Plain-language walkthroughs are generated
-  in conversation on demand rather than stored in `spec.md`.
+  [workflow/planning.md](../guide/workflow/planning.md#the-spec)). Plain-language
+  walkthroughs are generated in conversation on demand rather than stored in `spec.md`.
 - **`tickets/<NN>-<slug>.md` (full changes):** one file per vertical slice numbered from
   `01` in dependency order, using `to-tickets`'s native `<local-ticket-template>` and
   linking to `../spec.md`, without copying spec context or adding gate-only empty tickets.
   Keep `Status` and acceptance checkboxes current, and keep `## Comments` concise (1–5
   lines for final verification, CI build, `Untested paths`, and key pitfalls).
-- **`review.md` (full changes):** compact per-round ledger (~10 lines per round) across
-  spec design review and code review: pinned commits, reviewer models/efforts, one-line
-  fixed blockers, rejected/deferred blockers with reasons, and verification. Full raw
-  reports stay in temporary files outside the repository.
+- **`review.md` (full changes):** compact per-round ledger (~8 lines per round; see
+  [compact `review.md` template](../guide/workflow/review-and-landing.md#compact-reviewmd-template))
+  across spec design review and code review: pinned commits, reviewer models/efforts,
+  one-line fixed blockers, rejected/deferred blockers with reasons, verification, and
+  verdict. Full raw reports stay in temporary files outside the repository.
 - **`probes/`:** optional directory created only when retaining reproducible programs that
   back a recorded decision.
 - **`work-docs/backlog.md`:** cross-change deferred problems that are not yet scheduled in

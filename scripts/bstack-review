@@ -1,0 +1,494 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERDR_BIN="${HERDR_BIN:-herdr}"
+
+RUNNER=""
+MODEL=""
+EFFORT=""
+BASE_REF=""
+CANDIDATE_REF=""
+RANGE_ARG=""
+REPO_DIR=""
+LABEL=""
+AGENT_NAME=""
+OUT_DIR=""
+REPORT_NAME="report.md"
+WORKSPACE_ID="${HERDR_WORKSPACE_ID:-}"
+PROMPT_TEXT=""
+PROMPT_FILE=""
+TIMEOUT_MS=""
+ALLOW_EMPTY_RANGE=0
+NO_WAIT=0
+DRY_RUN=0
+EXTRA_ADD_DIRS=()
+
+usage() {
+  cat <<'EOF'
+Usage: bstack-review --runner <kind> --model <id> [--effort <level>]
+                     (--range <base>..<candidate> | --base <ref> --candidate <ref>)
+                     [options]
+
+Launch a read-only cross-family review in a new Herdr tab using the runner flags
+defined in docs/agents/agent-environment.md, export pinned diff and commit list
+to /tmp (or --out-dir), and verify git status --porcelain and HEAD stay unchanged.
+
+Required:
+  --runner <kind>            Runner kind: claude | codex | agy | cursor | pi
+  --model <id>               Exact runner/provider model ID (see --list-models)
+  --range <base>..<cand>     Pinned two-dot commit range (mutually exclusive with --base/--candidate)
+  --base <ref>               Pinned base commit/ref
+  --candidate <ref>          Pinned candidate commit/ref
+
+Options:
+  --effort <level>           Reasoning/thinking effort (required for claude, codex, agy, pi;
+                             optional for cursor where effort is encoded in the model ID)
+  --repo <dir>               Target repository path (default: current Git repo root)
+  --label <text>             Herdr tab label (default: review-<runner>-<short-candidate>)
+  --name <agent-name>        Herdr agent name matching [a-z][a-z0-9_-]{0,31}
+  --out-dir <dir>            Output directory outside the repo (default: mktemp -d in /tmp)
+  --report <filename>        Report filename inside --out-dir (default: report.md)
+  --workspace <id>           Herdr workspace ID (default: $HERDR_WORKSPACE_ID)
+  --prompt <text>            Extra review instructions included in <out-dir>/prompt.md
+  --prompt-file <path>       File containing extra review instructions for <out-dir>/prompt.md
+  --add-dir <dir>            Additional directory to grant read access (repeatable)
+  --timeout <ms>             Timeout in milliseconds for herdr agent prompt --wait
+  --allow-empty-range        Allow base..candidate with 0 commits (e.g. spec-only check)
+  --no-wait                  Submit prompt and exit without waiting or running post-checks
+  --dry-run                  Validate range and print planned commands without invoking Herdr
+  --list-models              Show canonical runner/model table from agent-environment.md
+  -h, --help                 Show this help message
+EOF
+}
+
+list_models() {
+  cat <<'EOF'
+Canonical runners and model identifiers (docs/agents/agent-environment.md):
+
+  claude : fable | opus | sonnet | haiku                      (--effort high|xhigh|medium|low)
+  codex  : gpt-6.2-astra | gpt-6.2-sol | gpt-6.1-terra        (--effort xhigh|high|medium|low)
+  agy    : gemini-4-neon | gemini-4-carbon | gemini-4-hydrogen (--effort xhigh|high|medium|low; carbon max: high)
+  cursor : claude-opus-5-5-<effort> | claude-sonnet-5-5-<effort> | gemini-4-neon-<effort> | gemini-4-carbon-<effort> | grok-4.7-<effort>
+  pi     : <provider>/<model-id>                              (--effort high|max|medium|low)
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --runner|--kind)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      RUNNER="$2"
+      shift 2
+      ;;
+    --model)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      MODEL="$2"
+      shift 2
+      ;;
+    --effort)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      EFFORT="$2"
+      shift 2
+      ;;
+    --range)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      RANGE_ARG="$2"
+      shift 2
+      ;;
+    --base)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      BASE_REF="$2"
+      shift 2
+      ;;
+    --candidate)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      CANDIDATE_REF="$2"
+      shift 2
+      ;;
+    --repo)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      REPO_DIR="$2"
+      shift 2
+      ;;
+    --label)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      LABEL="$2"
+      shift 2
+      ;;
+    --name)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      AGENT_NAME="$2"
+      shift 2
+      ;;
+    --out-dir)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --report)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      REPORT_NAME="$2"
+      shift 2
+      ;;
+    --workspace)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      WORKSPACE_ID="$2"
+      shift 2
+      ;;
+    --prompt)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      PROMPT_TEXT="$2"
+      shift 2
+      ;;
+    --prompt-file)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      PROMPT_FILE="$2"
+      shift 2
+      ;;
+    --add-dir)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      EXTRA_ADD_DIRS+=("$2")
+      shift 2
+      ;;
+    --timeout)
+      [[ $# -ge 2 ]] || die "$1 requires a value"
+      TIMEOUT_MS="$2"
+      shift 2
+      ;;
+    --allow-empty-range)
+      ALLOW_EMPTY_RANGE=1
+      shift
+      ;;
+    --no-wait)
+      NO_WAIT=1
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --list-models)
+      list_models
+      exit 0
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "Unknown argument: $1 (run with --help for usage)"
+      ;;
+  esac
+done
+
+[[ -n "${RUNNER}" ]] || die "--runner is required"
+[[ -n "${MODEL}" ]] || die "--model is required"
+
+case "${RUNNER}" in
+  claude|codex|agy|pi)
+    [[ -n "${EFFORT}" ]] || die "--effort is required for runner '${RUNNER}'"
+    ;;
+  cursor)
+    ;;
+  *)
+    die "Unsupported runner '${RUNNER}' (expected: claude, codex, agy, cursor, or pi)"
+    ;;
+esac
+
+if [[ -n "${PROMPT_TEXT}" && -n "${PROMPT_FILE}" ]]; then
+  die "Specify either --prompt or --prompt-file, not both"
+fi
+if [[ -n "${PROMPT_FILE}" && ! -f "${PROMPT_FILE}" ]]; then
+  die "Prompt file not found: ${PROMPT_FILE}"
+fi
+
+if [[ -n "${RANGE_ARG}" ]]; then
+  if [[ -n "${BASE_REF}" || -n "${CANDIDATE_REF}" ]]; then
+    die "Use either --range or --base/--candidate, not both"
+  fi
+  if [[ "${RANGE_ARG}" == *"..."* ]]; then
+    die "Use a pinned two-dot range (<base>..<candidate>), not three-dot '${RANGE_ARG}'"
+  fi
+  if [[ "${RANGE_ARG}" != *".."* ]]; then
+    die "Invalid --range '${RANGE_ARG}' (expected <base>..<candidate>)"
+  fi
+  BASE_REF="${RANGE_ARG%%..*}"
+  CANDIDATE_REF="${RANGE_ARG#*..}"
+fi
+
+[[ -n "${BASE_REF}" && -n "${CANDIDATE_REF}" ]] || die "Both --base and --candidate (or --range <base>..<candidate>) are required"
+
+if [[ -n "${REPORT_NAME}" && "${REPORT_NAME}" == *"/"* ]]; then
+  die "--report must be a filename, not a path: ${REPORT_NAME}"
+fi
+
+if [[ -z "${REPO_DIR}" ]]; then
+  REPO_DIR="$(git rev-parse --show-toplevel 2>/dev/null)" || die "Not inside a Git repository; pass --repo <dir>"
+else
+  REPO_DIR="$(git -C "${REPO_DIR}" rev-parse --show-toplevel 2>/dev/null)" || die "Not a Git repository: ${REPO_DIR}"
+fi
+
+BASE_SHA="$(git -C "${REPO_DIR}" rev-parse --verify "${BASE_REF}^{commit}" 2>/dev/null)" \
+  || die "Invalid base commit/ref '${BASE_REF}' in ${REPO_DIR}"
+CANDIDATE_SHA="$(git -C "${REPO_DIR}" rev-parse --verify "${CANDIDATE_REF}^{commit}" 2>/dev/null)" \
+  || die "Invalid candidate commit/ref '${CANDIDATE_REF}' in ${REPO_DIR}"
+
+COMMIT_COUNT="$(git -C "${REPO_DIR}" rev-list --count "${BASE_SHA}..${CANDIDATE_SHA}")"
+if [[ "${COMMIT_COUNT}" -eq 0 && "${ALLOW_EMPTY_RANGE}" -ne 1 ]]; then
+  die "Pinned range ${BASE_SHA:0:12}..${CANDIDATE_SHA:0:12} contains 0 commits (pass --allow-empty-range to override)"
+fi
+
+if ! git -C "${REPO_DIR}" merge-base --is-ancestor "${BASE_SHA}" "${CANDIDATE_SHA}" 2>/dev/null; then
+  die "Base commit ${BASE_SHA:0:12} is not an ancestor of candidate ${CANDIDATE_SHA:0:12}"
+fi
+
+SHORT_CAND="${CANDIDATE_SHA:0:8}"
+if [[ -z "${LABEL}" ]]; then
+  LABEL="review-${RUNNER}-${SHORT_CAND}"
+fi
+
+if [[ -z "${AGENT_NAME}" ]]; then
+  AGENT_NAME="$(printf '%s' "${LABEL}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_-]+/-/g; s/^[^a-z]+//; s/-+$//' | cut -c1-32)"
+  if [[ -z "${AGENT_NAME}" ]]; then
+    AGENT_NAME="review-${RUNNER}"
+  fi
+fi
+
+if [[ ! "${AGENT_NAME}" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
+  die "Invalid agent name '${AGENT_NAME}' (must match ^[a-z][a-z0-9_-]{0,31}$)"
+fi
+
+if [[ -z "${OUT_DIR}" ]]; then
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    OUT_DIR="/tmp/bstack-review-dry-run"
+  else
+    OUT_DIR="$(mktemp -d /tmp/bstack-review.XXXXXX)"
+  fi
+else
+  if [[ "${DRY_RUN}" -ne 1 ]]; then
+    mkdir -p "${OUT_DIR}"
+  fi
+fi
+
+# Verify output directory is strictly outside the repository.
+if ! python3 - "${REPO_DIR}" "${OUT_DIR}" <<'PY'
+import os, sys
+repo = os.path.realpath(sys.argv[1])
+out = os.path.realpath(sys.argv[2])
+if out == repo or out.startswith(repo + os.sep):
+    sys.exit(1)
+PY
+then
+  die "--out-dir (${OUT_DIR}) must be outside the repository (${REPO_DIR})"
+fi
+
+REPORT_PATH="${OUT_DIR}/${REPORT_NAME}"
+PROMPT_PATH="${OUT_DIR}/prompt.md"
+
+# Build runner-specific CLI arguments matching docs/agents/agent-environment.md.
+RUNNER_ARGS=()
+case "${RUNNER}" in
+  claude)
+    RUNNER_ARGS+=(--model "${MODEL}" --effort "${EFFORT}" --add-dir "${OUT_DIR}")
+    if [[ "${#EXTRA_ADD_DIRS[@]}" -gt 0 ]]; then
+      for d in "${EXTRA_ADD_DIRS[@]}"; do
+        RUNNER_ARGS+=(--add-dir "${d}")
+      done
+    fi
+    RUNNER_ARGS+=(--permission-mode auto)
+    ;;
+  codex)
+    RUNNER_ARGS+=(-C "${REPO_DIR}" -m "${MODEL}" -c "model_reasoning_effort=\"${EFFORT}\"" -s workspace-write --add-dir "${OUT_DIR}")
+    if [[ "${#EXTRA_ADD_DIRS[@]}" -gt 0 ]]; then
+      for d in "${EXTRA_ADD_DIRS[@]}"; do
+        RUNNER_ARGS+=(--add-dir "${d}")
+      done
+    fi
+    ;;
+  agy)
+    RUNNER_ARGS+=(--dangerously-skip-permissions --model "${MODEL}" --effort "${EFFORT}" --add-dir "${OUT_DIR}")
+    if [[ "${#EXTRA_ADD_DIRS[@]}" -gt 0 ]]; then
+      for d in "${EXTRA_ADD_DIRS[@]}"; do
+        RUNNER_ARGS+=(--add-dir "${d}")
+      done
+    fi
+    ;;
+  cursor)
+    RUNNER_ARGS+=(--workspace "${REPO_DIR}" --add-dir "${OUT_DIR}")
+    if [[ "${#EXTRA_ADD_DIRS[@]}" -gt 0 ]]; then
+      for d in "${EXTRA_ADD_DIRS[@]}"; do
+        RUNNER_ARGS+=(--add-dir "${d}")
+      done
+    fi
+    RUNNER_ARGS+=(--model "${MODEL}" --trust --force)
+    ;;
+  pi)
+    RUNNER_ARGS+=(--model "${MODEL}" --thinking "${EFFORT}" --no-mcp)
+    ;;
+esac
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  echo "repo=${REPO_DIR}"
+  echo "base_sha=${BASE_SHA}"
+  echo "candidate_sha=${CANDIDATE_SHA}"
+  echo "commit_count=${COMMIT_COUNT}"
+  echo "out_dir=${OUT_DIR}"
+  echo "report_path=${REPORT_PATH}"
+  echo "label=${LABEL}"
+  echo "agent_name=${AGENT_NAME}"
+  printf '[dry-run] %q tab create --workspace %q --cwd %q --label %q --env DISABLE_AUTO_UPDATE=true --no-focus\n' \
+    "${HERDR_BIN}" "${WORKSPACE_ID:-<HERDR_WORKSPACE_ID>}" "${REPO_DIR}" "${LABEL}"
+  printf '[dry-run] %q agent start %q --kind %q --pane <root-pane> --' \
+    "${HERDR_BIN}" "${AGENT_NAME}" "${RUNNER}"
+  for arg in "${RUNNER_ARGS[@]}"; do
+    printf ' %q' "${arg}"
+  done
+  printf '\n'
+  if [[ "${NO_WAIT}" -eq 1 ]]; then
+    printf '[dry-run] %q agent prompt %q %q\n' \
+      "${HERDR_BIN}" "${AGENT_NAME}" "Read ${PROMPT_PATH} and write your complete review report to ${REPORT_PATH}."
+  else
+    printf '[dry-run] %q agent prompt %q %q --wait\n' \
+      "${HERDR_BIN}" "${AGENT_NAME}" "Read ${PROMPT_PATH} and write your complete review report to ${REPORT_PATH}."
+  fi
+  exit 0
+fi
+
+[[ -n "${WORKSPACE_ID}" ]] || die "HERDR_WORKSPACE_ID is not set; run inside Herdr or pass --workspace <id>"
+command -v "${HERDR_BIN}" >/dev/null 2>&1 || die "Herdr binary not found: ${HERDR_BIN}"
+
+BEFORE_HEAD="$(git -C "${REPO_DIR}" rev-parse HEAD)"
+BEFORE_STATUS="$(git -C "${REPO_DIR}" status --porcelain)"
+
+# Export pinned commit list, diff stat, and full diff outside the repository.
+{
+  echo "Repository: ${REPO_DIR}"
+  echo "Base:       ${BASE_SHA} (${BASE_REF})"
+  echo "Candidate:  ${CANDIDATE_SHA} (${CANDIDATE_REF})"
+  echo "Commits:    ${COMMIT_COUNT}"
+  echo
+  git -C "${REPO_DIR}" log --reverse --stat "${BASE_SHA}..${CANDIDATE_SHA}"
+} > "${OUT_DIR}/commits.txt"
+
+git -C "${REPO_DIR}" diff --stat "${BASE_SHA}..${CANDIDATE_SHA}" > "${OUT_DIR}/diff-stat.txt"
+git -C "${REPO_DIR}" diff "${BASE_SHA}..${CANDIDATE_SHA}" > "${OUT_DIR}/diff.patch"
+
+{
+  cat <<EOF
+# Review Assignment
+
+- Repository: \`${REPO_DIR}\`
+- Pinned range: \`${BASE_SHA}..${CANDIDATE_SHA}\` (${COMMIT_COUNT} commit(s))
+- Exported commit list: \`${OUT_DIR}/commits.txt\`
+- Exported diff stat: \`${OUT_DIR}/diff-stat.txt\`
+- Exported diff patch: \`${OUT_DIR}/diff.patch\`
+- Required output report: \`${REPORT_PATH}\`
+
+## Boundaries
+
+1. **Read-only repository boundary:** do NOT modify tracked repository files or leave non-ignored untracked files, and do NOT change \`HEAD\`. Write your complete report only to \`${REPORT_PATH}\`.
+2. **Two-bucket structure:** organize findings into \`## Blockers\` (realistic trigger, material harm, proportionate fix; cite exact file/line, trigger path, and consequence) and \`## Suggestions & Alternatives\` (non-blocking).
+3. Skip mechanical formatting, line wrapping, or style nits.
+EOF
+  if [[ -n "${PROMPT_FILE}" ]]; then
+    echo
+    echo "## Additional Instructions"
+    echo
+    cat "${PROMPT_FILE}"
+  elif [[ -n "${PROMPT_TEXT}" ]]; then
+    echo
+    echo "## Additional Instructions"
+    echo
+    printf '%s\n' "${PROMPT_TEXT}"
+  fi
+} > "${PROMPT_PATH}"
+
+TAB_JSON="$("${HERDR_BIN}" tab create \
+  --workspace "${WORKSPACE_ID}" \
+  --cwd "${REPO_DIR}" \
+  --label "${LABEL}" \
+  --env DISABLE_AUTO_UPDATE=true \
+  --no-focus)"
+
+ROOT_PANE="$(printf '%s' "${TAB_JSON}" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+pane = (data.get("result") or {}).get("root_pane") or data.get("root_pane")
+if not pane:
+    sys.exit(1)
+print(pane)
+' 2>/dev/null)" || die "Failed to parse root_pane from herdr tab create output: ${TAB_JSON}"
+
+"${HERDR_BIN}" agent start "${AGENT_NAME}" \
+  --kind "${RUNNER}" \
+  --pane "${ROOT_PANE}" \
+  -- "${RUNNER_ARGS[@]}"
+
+DELIVERY_TEXT="Read ${PROMPT_PATH} and write your complete review report to ${REPORT_PATH}."
+
+if [[ "${NO_WAIT}" -eq 1 ]]; then
+  "${HERDR_BIN}" agent prompt "${AGENT_NAME}" "${DELIVERY_TEXT}"
+  echo "status=launched"
+  echo "repo=${REPO_DIR}"
+  echo "base_sha=${BASE_SHA}"
+  echo "candidate_sha=${CANDIDATE_SHA}"
+  echo "before_head=${BEFORE_HEAD}"
+  echo "out_dir=${OUT_DIR}"
+  echo "report_path=${REPORT_PATH}"
+  echo "agent_name=${AGENT_NAME}"
+  echo "pane_id=${ROOT_PANE}"
+  exit 0
+fi
+
+PROMPT_ARGS=("${AGENT_NAME}" "${DELIVERY_TEXT}" --wait)
+if [[ -n "${TIMEOUT_MS}" ]]; then
+  PROMPT_ARGS+=(--timeout "${TIMEOUT_MS}")
+fi
+"${HERDR_BIN}" agent prompt "${PROMPT_ARGS[@]}"
+
+AFTER_HEAD="$(git -C "${REPO_DIR}" rev-parse HEAD)"
+AFTER_STATUS="$(git -C "${REPO_DIR}" status --porcelain)"
+
+VERIFY_FAILED=0
+
+if [[ "${AFTER_HEAD}" != "${BEFORE_HEAD}" ]]; then
+  echo "[FAIL] HEAD changed during review: before=${BEFORE_HEAD} after=${AFTER_HEAD}" >&2
+  VERIFY_FAILED=1
+fi
+
+if [[ "${AFTER_STATUS}" != "${BEFORE_STATUS}" ]]; then
+  echo "[FAIL] git status --porcelain changed during review." >&2
+  echo "--- before ---" >&2
+  printf '%s\n' "${BEFORE_STATUS}" >&2
+  echo "--- after ---" >&2
+  printf '%s\n' "${AFTER_STATUS}" >&2
+  VERIFY_FAILED=1
+fi
+
+if [[ ! -s "${REPORT_PATH}" ]]; then
+  echo "[FAIL] Expected non-empty review report at ${REPORT_PATH}" >&2
+  VERIFY_FAILED=1
+fi
+
+if [[ "${VERIFY_FAILED}" -ne 0 ]]; then
+  exit 1
+fi
+
+echo "status=completed"
+echo "repo=${REPO_DIR}"
+echo "base_sha=${BASE_SHA}"
+echo "candidate_sha=${CANDIDATE_SHA}"
+echo "head_verified=${AFTER_HEAD}"
+echo "git_status_verified=unchanged"
+echo "out_dir=${OUT_DIR}"
+echo "report_path=${REPORT_PATH}"
+echo "agent_name=${AGENT_NAME}"
+echo "pane_id=${ROOT_PANE}"

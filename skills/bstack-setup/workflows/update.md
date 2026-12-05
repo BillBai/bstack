@@ -15,7 +15,7 @@ Divide repository files into three categories before comparing:
    - `docs/arch/**`, `docs/topics/**`, `docs/reports/**`, `docs/adr/**`, `docs/archive/**`
    - `.agents/hooks/**` (compare only the layout and the guard rules in `docs/agents/agent-setup.md`; never overwrite scripts)
    - `work-docs/**`
-   - `AGENTS.local.md` (member-owned and gitignored; never compare or overwrite)
+   - `AGENTS.local.md` and `CLAUDE.local.md` (member-owned and gitignored; never compare or overwrite)
    - Verify only that structural conventions still hold (for example, if a future `bstack` update introduces a new required directory or metadata convention, note it as an optional structural suggestion without touching project content).
 2. **Hybrid files (compare universal sections only; preserve project-owned sections):**
    - `AGENTS.md` vs [`../references/root-AGENTS.md`](../references/root-AGENTS.md): keep the project overview, component list, `## Current Focus`, and project-specific `Required reading` or domain rules untouched; compare only the standard `Required reading` pointers, `## Working rules`, and `## Writing` rules.
@@ -24,7 +24,7 @@ Divide repository files into three categories before comparing:
    - `../AGENTS.md` vs [`../references/workspace-AGENTS.md`](../references/workspace-AGENTS.md) (only if present and requested).
 3. **Standard workflow and agent files (full semantic comparison):**
    - `CLAUDE.md` (`@AGENTS.md`, regular file)
-   - `docs/guide/workflow.md` vs [`../references/docs/guide/workflow.md`](../references/docs/guide/workflow.md)
+   - `docs/guide/workflow.md` and `docs/guide/workflow/{planning,implementation,review-and-landing}.md` vs [`../references/docs/guide/workflow.md`](../references/docs/guide/workflow.md) and [`../references/docs/guide/workflow/`](../references/docs/guide/workflow/)
    - `docs/agents/agent-environment.md` vs [`../references/docs/agents/agent-environment.md`](../references/docs/agents/agent-environment.md)
    - `docs/agents/agent-setup.md` vs [`../references/docs/agents/agent-setup.md`](../references/docs/agents/agent-setup.md)
    - `docs/agents/domain.md` vs [`../references/docs/agents/domain.md`](../references/docs/agents/domain.md)
@@ -54,6 +54,6 @@ Wait for the owner to confirm which numbered items to apply (for example, "apply
 
 1. Edit only the approved sections and files, preserving all project-owned content and zero `<...>` placeholders.
 2. Confirm `CLAUDE.md` is a regular file (not a symlink) containing `@AGENTS.md`.
-3. If the update removes personal preferences from `AGENTS.md` (for example, the conversation-language rules now in [`../references/root-AGENTS.local.md`](../references/root-AGENTS.local.md)), offer to carry them into `AGENTS.local.md` so behavior does not change silently. Ensure `.gitignore` contains `/AGENTS.local.md` and `git ls-files AGENTS.local.md` prints nothing.
+3. If the update removes personal preferences from `AGENTS.md` (for example, the conversation-language rules now in [`../references/root-AGENTS.local.md`](../references/root-AGENTS.local.md)), offer to carry them into `AGENTS.local.md` (and optionally create gitignored `CLAUDE.local.md` containing `@AGENTS.local.md`) so behavior does not change silently. Ensure `.gitignore` contains `/AGENTS.local.md` and `/CLAUDE.local.md` and `git ls-files AGENTS.local.md CLAUDE.local.md` prints nothing.
 4. Validate every relative Markdown link and `#heading` anchor across modified files, and run `git diff --check`.
 5. Summarize the applied updates and `git status` in the owner's conversation language, leaving commit and branch decisions to the owner.

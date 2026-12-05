@@ -1,0 +1,284 @@
+"""Unit and smoke tests for scripts/bstack-review."""
+
+from __future__ import annotations
+
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "scripts" / "bstack-review"
+
+
+def git(repo: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def make_test_repo(root: Path) -> tuple[str, str]:
+    root.mkdir(parents=True, exist_ok=True)
+    git(root, "init", "-b", "main")
+    git(root, "config", "user.name", "Test User")
+    git(root, "config", "user.email", "test@example.com")
+    (root / "app.txt").write_text("v1\n", encoding="utf-8")
+    git(root, "add", "app.txt")
+    git(root, "commit", "-m", "initial")
+    base = git(root, "rev-parse", "HEAD")
+
+    (root / "app.txt").write_text("v1\nv2\n", encoding="utf-8")
+    git(root, "add", "app.txt")
+    git(root, "commit", "-m", "second change")
+    cand = git(root, "rev-parse", "HEAD")
+    return base, cand
+
+
+def make_mock_herdr(path: Path, log_file: Path, behavior: str = "write_report") -> Path:
+    script = f"""#!/usr/bin/env python3
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+if args[:2] == ["tab", "create"]:
+    print(json.dumps({{"ok": True, "result": {{"root_pane": "pane-test-1"}}}}))
+    sys.exit(0)
+
+if args[:2] == ["agent", "start"]:
+    sys.exit(0)
+
+if args[:2] == ["agent", "prompt"]:
+    text = args[3]
+    m = re.search(r"report to ([^\\s]+?)\\.$", text)
+    report_path = Path(m.group(1)) if m else None
+    behavior = {behavior!r}
+    repo = Path(os.environ["MOCK_REPO"])
+    if behavior == "write_report" and report_path:
+        report_path.write_text("## Blockers\\n\\nNone.\\n\\n## Suggestions & Alternatives\\n\\nNone.\\n", encoding="utf-8")
+    elif behavior == "dirty_repo":
+        if report_path:
+            report_path.write_text("Report\\n", encoding="utf-8")
+        (repo / "stray.txt").write_text("untracked\\n", encoding="utf-8")
+    elif behavior == "move_head":
+        if report_path:
+            report_path.write_text("Report\\n", encoding="utf-8")
+        (repo / "extra.txt").write_text("extra\\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "extra.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "bad reviewer commit"], check=True)
+    elif behavior == "empty_report":
+        pass
+    sys.exit(0)
+
+sys.stderr.write(f"unexpected mock herdr args: {{args}}\\n")
+sys.exit(9)
+"""
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+class TestBstackReview(unittest.TestCase):
+    def run_review(
+        self, args: list[str], env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        full_env = os.environ.copy()
+        if env:
+            full_env.update(env)
+        return subprocess.run(
+            [str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            env=full_env,
+            check=False,
+        )
+
+    def test_agy_end_to_end_export_launch_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            out_dir = tmp_path / "out"
+            log_file = tmp_path / "herdr.log"
+            mock_herdr = make_mock_herdr(tmp_path / "mock-herdr", log_file, "write_report")
+            base, cand = make_test_repo(repo)
+
+            res = self.run_review(
+                [
+                    "--runner", "agy",
+                    "--model", "gemini-4-neon",
+                    "--effort", "xhigh",
+                    "--range", f"{base}..{cand}",
+                    "--repo", str(repo),
+                    "--out-dir", str(out_dir),
+                    "--workspace", "ws-123",
+                    "--prompt", "Focus on correctness.",
+                ],
+                env={"HERDR_BIN": str(mock_herdr), "MOCK_REPO": str(repo)},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("status=completed", res.stdout)
+            self.assertIn("git_status_verified=unchanged", res.stdout)
+            self.assertTrue((out_dir / "commits.txt").is_file())
+            self.assertTrue((out_dir / "diff-stat.txt").is_file())
+            self.assertTrue((out_dir / "diff.patch").is_file())
+            self.assertIn("+v2", (out_dir / "diff.patch").read_text(encoding="utf-8"))
+            self.assertIn("Focus on correctness.", (out_dir / "prompt.md").read_text(encoding="utf-8"))
+
+            calls = log_file.read_text(encoding="utf-8")
+            self.assertIn("--env", calls)
+            self.assertIn("DISABLE_AUTO_UPDATE=true", calls)
+            self.assertIn("--no-focus", calls)
+            self.assertIn("--dangerously-skip-permissions", calls)
+            self.assertNotIn("send-keys", calls)
+
+    def test_runner_flags_in_dry_run_for_all_runners(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base, cand = make_test_repo(repo)
+            cases = [
+                (["--runner", "claude", "--model", "opus", "--effort", "xhigh"], "--permission-mode auto"),
+                (["--runner", "codex", "--model", "gpt-6.2-astra", "--effort", "xhigh"], "-s workspace-write"),
+                (["--runner", "agy", "--model", "gemini-4-neon", "--effort", "xhigh"], "--dangerously-skip-permissions"),
+                (["--runner", "cursor", "--model", "claude-opus-5-5-xhigh"], "--trust --force"),
+                (["--runner", "pi", "--model", "provider/claude-opus-5.5", "--effort", "high"], "--thinking high --no-mcp"),
+            ]
+            for extra_args, expected_snippet in cases:
+                res = self.run_review(
+                    [*extra_args, "--range", f"{base}..{cand}", "--repo", str(repo), "--dry-run"]
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(expected_snippet, res.stdout)
+                self.assertIn("DISABLE_AUTO_UPDATE=true", res.stdout)
+
+    def test_fails_when_reviewer_dirties_git_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            out_dir = tmp_path / "out"
+            log_file = tmp_path / "herdr.log"
+            mock_herdr = make_mock_herdr(tmp_path / "mock-herdr", log_file, "dirty_repo")
+            base, cand = make_test_repo(repo)
+
+            res = self.run_review(
+                [
+                    "--runner", "codex",
+                    "--model", "gpt-6.2-astra",
+                    "--effort", "xhigh",
+                    "--base", base,
+                    "--candidate", cand,
+                    "--repo", str(repo),
+                    "--out-dir", str(out_dir),
+                    "--workspace", "ws-123",
+                ],
+                env={"HERDR_BIN": str(mock_herdr), "MOCK_REPO": str(repo)},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("git status --porcelain changed", res.stderr)
+
+    def test_fails_when_reviewer_moves_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            out_dir = tmp_path / "out"
+            log_file = tmp_path / "herdr.log"
+            mock_herdr = make_mock_herdr(tmp_path / "mock-herdr", log_file, "move_head")
+            base, cand = make_test_repo(repo)
+
+            res = self.run_review(
+                [
+                    "--runner", "claude",
+                    "--model", "opus",
+                    "--effort", "high",
+                    "--base", base,
+                    "--candidate", cand,
+                    "--repo", str(repo),
+                    "--out-dir", str(out_dir),
+                    "--workspace", "ws-123",
+                ],
+                env={"HERDR_BIN": str(mock_herdr), "MOCK_REPO": str(repo)},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("HEAD changed during review", res.stderr)
+
+    def test_fails_when_report_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            out_dir = tmp_path / "out"
+            log_file = tmp_path / "herdr.log"
+            mock_herdr = make_mock_herdr(tmp_path / "mock-herdr", log_file, "empty_report")
+            base, cand = make_test_repo(repo)
+
+            res = self.run_review(
+                [
+                    "--runner", "agy",
+                    "--model", "gemini-4-carbon",
+                    "--effort", "high",
+                    "--base", base,
+                    "--candidate", cand,
+                    "--repo", str(repo),
+                    "--out-dir", str(out_dir),
+                    "--workspace", "ws-123",
+                ],
+                env={"HERDR_BIN": str(mock_herdr), "MOCK_REPO": str(repo)},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Expected non-empty review report", res.stderr)
+
+    def test_rejects_invalid_ranges_and_in_repo_out_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base, cand = make_test_repo(repo)
+
+            # Three-dot range rejected
+            res = self.run_review(
+                ["--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                 "--range", f"{base}...{cand}", "--repo", str(repo), "--dry-run"]
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("two-dot range", res.stderr)
+
+            # Empty range rejected unless --allow-empty-range
+            res = self.run_review(
+                ["--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                 "--range", f"{cand}..{cand}", "--repo", str(repo), "--dry-run"]
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("0 commits", res.stderr)
+
+            res_ok = self.run_review(
+                ["--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                 "--range", f"{cand}..{cand}", "--repo", str(repo),
+                 "--allow-empty-range", "--dry-run"]
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+            # Reversed (non-ancestor) range rejected
+            res = self.run_review(
+                ["--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                 "--range", f"{cand}..{base}", "--repo", str(repo), "--allow-empty-range", "--dry-run"]
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("not an ancestor", res.stderr)
+
+            # Output directory inside repo rejected
+            res = self.run_review(
+                ["--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                 "--range", f"{base}..{cand}", "--repo", str(repo),
+                 "--out-dir", str(repo / "tmp-out"), "--dry-run"]
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("outside the repository", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

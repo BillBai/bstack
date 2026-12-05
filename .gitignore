@@ -2,3 +2,5 @@
 *.swp
 *~
 .scratch/
+__pycache__/
+*.pyc

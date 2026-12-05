@@ -18,12 +18,16 @@ On the owner's word to start a piece of work:
    - *Control session (repository work):*
      - `mkdir -p worktrees/<repo>`, then
        `git -C <repo> worktree add -b <branch> ../worktrees/<repo>/<name> <base>`.
-     - `AGENTS.local.md`: when `<repo>/AGENTS.local.md` exists and Git ignores it
-       (`git -C <repo> check-ignore -q AGENTS.local.md`), link it into the worktree:
+     - `AGENTS.local.md` and `CLAUDE.local.md`: when `<repo>/AGENTS.local.md` exists and
+       Git ignores it (`git -C <repo> check-ignore -q AGENTS.local.md`), link it into the
+       worktree:
        `ln -s ../../../<repo>/AGENTS.local.md worktrees/<repo>/<name>/AGENTS.local.md`.
-       Otherwise, when workspace-level
-       `<project>_workspace/AGENTS.local.md` exists, cite its absolute path directly in the
-       brief (and symlink it into the worktree only if
+       When `<repo>/CLAUDE.local.md` also exists and Git ignores it
+       (`git -C <repo> check-ignore -q CLAUDE.local.md`), link it alongside
+       `AGENTS.local.md`:
+       `ln -s ../../../<repo>/CLAUDE.local.md worktrees/<repo>/<name>/CLAUDE.local.md`.
+       Otherwise, when workspace-level `<project>_workspace/AGENTS.local.md` exists, cite
+       its absolute path directly in the brief (and symlink it into the worktree only if
        `git -C <repo> check-ignore -q AGENTS.local.md` succeeds).
      - Uninitialized submodules stay uninitialized; the brief says how the repository
        initializes them. Work that edits nothing in the repository still gets its own

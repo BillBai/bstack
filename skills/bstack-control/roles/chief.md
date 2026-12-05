@@ -33,8 +33,9 @@ When the cwd holds no `projects.md`, set the chief workspace up first:
    kind (and model, if any) to use by default for dispatched sessions; the owner can
    change it at any time in conversation.
 4. **Set operating mode** as `SKILL.md`, "Operating modes: active and pull", says: in
-   active mode, schedule the recurring refresh; in pull mode, refresh on each owner
-   message.
+   active mode, use event-driven `herdr agent wait` loops by default and schedule a
+   recurring refresh only when the owner asks for periodic polling; in pull mode, refresh
+   on each owner message.
 
 ## Refresh
 

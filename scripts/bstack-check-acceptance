@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Run mechanical acceptance checks on a work-docs/<change>/ directory.
+
+Checks:
+1. List all `pending owner confirmation` occurrences across Markdown files after
+   normalizing cross-line whitespace (e.g. wrapped lines or blockquote markers).
+2. Fail if any temporary `grill.md` file remains in the change directory.
+3. Fail if any ticket marked `Status: completed` (or `complete`) under `tickets/`
+   still contains unchecked Markdown task checkboxes (`- [ ]`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+PENDING_RE = re.compile(
+    r"pending(?:\s*(?:\r?\n\s*>?\s*|\s+))owner(?:\s*(?:\r?\n\s*>?\s*|\s+))confirmation",
+    re.IGNORECASE,
+)
+
+STATUS_COMPLETED_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?status(?::\*\*|\*\*\s*:|\s*:)\s*(?:\*\*)?`?completed?\b",
+    re.IGNORECASE,
+)
+
+UNCHECKED_RE = re.compile(r"^\s*[-*+]\s+\[\s\]\s*(.*)$")
+FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
+
+
+def line_number_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def snippet_for(text: str, start: int, end: int) -> str:
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    raw = text[line_start:line_end]
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def check_pending_confirmations(change_dir: Path) -> list[tuple[str, int, str]]:
+    findings: list[tuple[str, int, str]] = []
+    for path in sorted(change_dir.rglob("*.md")):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        rel = path.relative_to(change_dir).as_posix()
+        for match in PENDING_RE.finditer(text):
+            lineno = line_number_at(text, match.start())
+            findings.append((rel, lineno, snippet_for(text, match.start(), match.end())))
+    return findings
+
+
+def check_residual_grill(change_dir: Path) -> list[str]:
+    found: list[str] = []
+    for path in sorted(change_dir.rglob("*")):
+        if path.is_file() and path.name.lower() == "grill.md":
+            found.append(path.relative_to(change_dir).as_posix())
+    return found
+
+
+def check_completed_ticket_checkboxes(change_dir: Path) -> list[tuple[str, int, str]]:
+    findings: list[tuple[str, int, str]] = []
+    tickets_dir = change_dir / "tickets"
+    if not tickets_dir.is_dir():
+        return findings
+
+    for path in sorted(tickets_dir.rglob("*.md")):
+        if not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        in_fence = False
+        fence_char = ""
+        is_completed = False
+        unchecked: list[tuple[int, str]] = []
+
+        for idx, line in enumerate(lines, start=1):
+            fence_match = FENCE_RE.match(line)
+            if fence_match:
+                marker = fence_match.group(1)
+                if not in_fence:
+                    in_fence = True
+                    fence_char = marker[0]
+                elif marker[0] == fence_char:
+                    in_fence = False
+                    fence_char = ""
+                continue
+            if in_fence:
+                continue
+
+            if STATUS_COMPLETED_RE.match(line):
+                is_completed = True
+            cb_match = UNCHECKED_RE.match(line)
+            if cb_match:
+                unchecked.append((idx, cb_match.group(1).strip()))
+
+        if is_completed and unchecked:
+            rel = path.relative_to(change_dir).as_posix()
+            for lineno, text in unchecked:
+                findings.append((rel, lineno, text))
+
+    return findings
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="bstack-check-acceptance",
+        description=(
+            "Check work-docs/<change>/ for pending owner confirmations, "
+            "residual grill.md, and unchecked boxes in completed tickets."
+        ),
+    )
+    parser.add_argument(
+        "change_dir",
+        help="Path to the change directory (for example, work-docs/m1-i1-feature)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    change_dir = Path(args.change_dir)
+    if not change_dir.exists() or not change_dir.is_dir():
+        print(f"Error: change directory not found: {change_dir}", file=sys.stderr)
+        return 2
+
+    pending = check_pending_confirmations(change_dir)
+    grills = check_residual_grill(change_dir)
+    unchecked = check_completed_ticket_checkboxes(change_dir)
+
+    failed = False
+
+    if pending:
+        failed = True
+        print(f"[FAIL] pending owner confirmation: {len(pending)} found")
+        for rel, lineno, snippet in pending:
+            print(f"  - {rel}:{lineno}: {snippet}")
+    else:
+        print("[PASS] pending owner confirmation: 0 found")
+
+    if grills:
+        failed = True
+        print(f"[FAIL] residual grill.md: {len(grills)} found")
+        for rel in grills:
+            print(f"  - {rel}")
+    else:
+        print("[PASS] residual grill.md: none")
+
+    if unchecked:
+        failed = True
+        print(
+            f"[FAIL] completed tickets with unchecked checkboxes: {len(unchecked)} found"
+        )
+        for rel, lineno, text in unchecked:
+            print(f"  - {rel}:{lineno}: - [ ] {text}")
+    else:
+        print("[PASS] completed tickets with unchecked checkboxes: 0 found")
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

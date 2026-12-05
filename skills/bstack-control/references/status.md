@@ -23,7 +23,7 @@ Updated: <YYYY-MM-DD HH:MM>
 | <name> | <branch> | <agent name> | <stage> | working / waiting / idle / closed | owner / CI / nobody | <one line> |
 
 ## Host
-<machine slept, low disk, a service down; "OK" otherwise>
+<machine slept, low disk (on macOS APFS, report both Finder `volumeAvailableCapacityForImportantUsage` and `df -h /`), a service down; "OK" otherwise>
 
 ## Next
 <the recommended next work and its workflow>

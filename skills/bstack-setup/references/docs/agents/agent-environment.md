@@ -80,6 +80,19 @@ In `agy`, `gemini-4-neon` and `gemini-4-hydrogen` support `low`, `medium`, `high
 Cursor CLI, model IDs encode effort (for example `claude-opus-5-5-xhigh`,
 `gemini-4-neon-xhigh`, `grok-4.7-high`).
 
+## General model role division
+
+Use these generic strengths as planning defaults; the owner always confirms the actual
+runner and model per session or review stage:
+
+| Workload | Recommended tier / family pattern | Notes |
+| --- | --- | --- |
+| Architecture discussion, grilling, specs, and briefings | Primary family **XL** (`Fable`) or **Large** (`Opus`, `Neon`/`Carbon`, `Astra`) | Prioritize clear reasoning, concise plain-language explanations, and adherence to project invariants. |
+| Implementation & refactoring | Primary family **Large** (`Opus`, `Astra`, `Neon`/`Carbon`) | Use `high` or `medium` effort for routine tickets; reserve `xhigh` for complex concurrency, algorithms, or tricky state machines. |
+| Spec design review & post-implementation Expert review | **Cross-family Large/XL** (never the author/implementer's own family) | Prefer a different family than the one that wrote the spec or majority of code so blind spots do not repeat. |
+| Hard debugging & second opinions | Primary **Large/XL** at `xhigh`/`high`, cross-checked by a second family when stuck | If a fix grows convoluted across edits, dispatch a fresh-context cross-family review to evaluate a simpler design. |
+| Read-only lookups, log triage, and reference summaries | **Medium** or **Small** (`Sonnet`, `Sol`, `Carbon`/`Neon`, `Hydrogen`, `Haiku`, `Terra`) | Output is a lead with file/line citations; the main agent verifies cited lines before acting. |
+
 ## Selecting an agent, model, and thinking effort
 
 ### Roles
@@ -105,12 +118,15 @@ Cursor CLI, model IDs encode effort (for example `claude-opus-5-5-xhigh`,
     tend to over-engineer extreme edge cases at the cost of architectural simplicity
     unless the owner explicitly wants that check).
   - Once the owner confirms a stage and its reviewer(s), a targeted Round 2 check (when
-    triggered by [workflow.md](../guide/workflow.md#convergence-and-review-records)) uses
-    the confirmed model(s) up to the 2-round cap. If the owner skips a stage, record
-    `Skipped by owner` in `review.md` (or `task.md` for a lightweight task).
+    triggered by
+    [review-and-landing.md](../guide/workflow/review-and-landing.md#convergence-and-review-records))
+    uses the confirmed model(s) up to the **2-round hard cap** (even under full autonomous
+    execution). If the owner skips a stage, record `Skipped by owner` in `review.md` (or
+    `task.md` for a lightweight task).
 - **`/poteto-mode` delegation:** when running prototypes or lightweight tasks via `pstack`
-  (`/poteto-mode`), map subagent roles through `/setup-pstack` (`~/.claude/rules/pstack-models.md`
-  or `~/.cursor/rules/pstack-models.mdc`) or to the Large/Medium tiers in this file.
+  (`/poteto-mode`), map subagent roles through `/setup-pstack`
+  (`~/.claude/rules/pstack-models.md` or `~/.cursor/rules/pstack-models.mdc`) or to the
+  Large/Medium tiers in this file.
 - **Read-only lookups:** the Medium or Small tier may locate code and documents, look up
   facts in reference checkouts or upstream documentation, read a long build log and point
   to the failing step, or summarize reference source with file and line citations. A
@@ -158,12 +174,22 @@ tier and family, the task, its boundaries, its round limits, and its pass condit
 the same. Record the unavailable harness, the reason, and the `pi` model and effort that
 ran (for a review, in `review.md` or `task.md`).
 
-### Unavailable models
+### Unavailable models and Codex content-filter fallback
 
-Before dispatch, confirm that the runner accepts the requested model and effort; after the
-run, confirm the model the run reports. When a confirmed model is unavailable, report it
-and let the owner decide the substitute. Do not substitute silently, and do not count the
-missing step as passed.
+- **Unavailable models:** before dispatch, confirm the runner accepts the requested model
+  and effort; after the run, confirm the model the run reports. When a confirmed model is
+  unavailable, report it and let the owner decide the substitute. Never substitute
+  silently, and never count a missing step as passed.
+- **Codex content-filter chunking and switching plan:** when a Codex session refuses or
+  aborts a legitimate technical prompt or diff due to a content filter:
+  1. Do not retry the exact same payload in a loop.
+  2. **Chunk and strip noise:** split large diffs or prompts into smaller per-module or
+     per-file chunks and omit unrelated raw logs, test fixtures, or hex/binary dumps so
+     the reviewer reads only the focused technical context.
+  3. **Switch runner/family if filtering persists:** if a clean, focused technical chunk
+     still trips the filter, stop, report the filter refusal and the affected scope to the
+     owner, and recommend switching that task or review round to another eligible primary
+     family (for example `agy` or Claude Code) rather than working around the prompt text.
 
 ## Dispatching tasks and collecting results
 
@@ -173,14 +199,20 @@ Choose the dispatch path based on whether Herdr is active:
 
 1. **Inside Herdr (`HERDR_ENV=1`):** for every cross-family dispatch (reviews,
    `/implement-crew` external waves, `/talk-to` mediated sessions, or ad-hoc external
-   tasks), open a new **Herdr tab** (`--no-focus`, not a split pane) so the owner can
-   inspect or step into the external agent's session directly. Do not fall back to print
-   mode (such as `agy -p`) when Herdr is available. Always specify the working directory
-   (`--cwd`), model, and reasoning effort or thinking level explicitly.
+   tasks), open a new **Herdr tab** (`--no-focus`, `--env DISABLE_AUTO_UPDATE=true`, not a
+   split pane) so the owner can inspect or step into the external agent's session directly.
+   Do not fall back to print mode (such as `agy -p`) when Herdr is available. Always
+   specify working directory (`--cwd`), model, and reasoning effort or thinking level
+   explicitly.
 2. **Outside Herdr:** for reviews and ad-hoc read-only tasks, invoke the external agent CLI
    non-interactively with explicit model, effort, and working directory arguments. Live
    collaborative skills (`/implement-crew`, `/talk-to`) require a supported managed host
    (Herdr today) rather than silently degrading to headless mode.
+
+**Human confirmation boundary (strict):** never use `herdr agent send-keys` to dismiss or
+bypass a directory trust dialog, workspace approval prompt, or any other human
+confirmation dialog in an external agent tab. Wait with `herdr agent wait <name> --until
+idle` (or report the blocked tab to the owner) and let the owner approve it directly.
 
 ### Unified reviewer permissions and handoff
 
@@ -196,19 +228,46 @@ handoff format across both execution paths:
   queries, binary inspection, or targeted builds and tests) when useful to verify a
   concern.
 - **Repository boundary:** reviewers must **not** modify tracked repository files or leave
-  non-ignored untracked files; the complete report goes to `<dir>/<report>.md`. Temporary
-  build artifacts and gitignored files are acceptable.
+  non-ignored untracked files, and must not move `HEAD`; the complete report goes to
+  `<dir>/<report>.md`. Temporary build artifacts and gitignored files are acceptable.
 - **Verification:** repository `.agents/hooks/` guards block destructive git commands;
-  after the review finishes, the main agent verifies `git status --porcelain` is unchanged
-  (which automatically ignores gitignored build artifacts) and reads `<dir>/<report>.md`.
+  after the review finishes, verify `git status --porcelain` and `git rev-parse HEAD` are
+  unchanged (`bstack-review` checks both automatically) and read `<dir>/<report>.md`.
 
-### Herdr launch table
+### Launching cross-family reviews (`bstack-review`)
 
-When running inside Herdr (`HERDR_ENV=1`), open the tab first (using the repository path
-for reviews or `/talk-to`, and the ticket's isolated worktree path for `/implement-crew`):
+Inside Herdr (`HERDR_ENV=1`), launch every cross-family review with the single command
+`bstack-review` instead of manually exporting diffs or passing raw
+`--dangerously-skip-permissions` flags:
 
 ```sh
-herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd <target-dir> --label <label> --no-focus
+bstack-review \
+  --runner <claude|codex|agy|cursor|pi> \
+  --model <model-id> \
+  --effort <level> \
+  --range <base>..<candidate> \
+  --prompt-file <instructions.md>
+```
+
+| Runner (`--runner`) | Canonical `--model` and `--effort` examples | What `bstack-review` handles automatically |
+| --- | --- | --- |
+| `claude` | `--model opus --effort xhigh` or `--model fable --effort high` | Validates `base..candidate`, exports `commits.txt` + `diff-stat.txt` + `diff.patch` to `/tmp`, opens Herdr tab with `--env DISABLE_AUTO_UPDATE=true --no-focus`, passes `--add-dir <out-dir> --permission-mode auto`, verifies `git status --porcelain`, `HEAD`, and `<out-dir>/report.md`. |
+| `codex` | `--model gpt-6.2-astra --effort xhigh` | Same export + tab + post-checks; passes `-C <repo> -m <model> -c model_reasoning_effort="<effort>" -s workspace-write --add-dir <out-dir>`. |
+| `agy` | `--model gemini-4-neon --effort xhigh` or `--model gemini-4-carbon --effort high` | Same export + tab + post-checks; encapsulates `--dangerously-skip-permissions` and `--add-dir <out-dir>` inside `bstack-review` so callers never pass bare bypass flags. |
+| `cursor` | `--model claude-opus-5-5-xhigh` or `--model gemini-4-neon-xhigh` | Same export + tab + post-checks; passes `--workspace <repo> --add-dir <out-dir> --model <model> --trust --force`. |
+| `pi` | `--model <provider>/claude-opus-5.5 --effort high` | Same export + tab + post-checks; passes `--model <provider>/<id> --thinking <effort> --no-mcp`. |
+
+Run `bstack-review --list-models` or `bstack-review --help` to inspect supported options
+(including `--allow-empty-range`, `--no-wait`, and `--dry-run`).
+
+### Manual Herdr launch table (`/implement-crew` and `/talk-to`)
+
+For interactive external sessions other than reviews (`/implement-crew` worktree helpers
+and `/talk-to` mediated sessions), open the tab with auto-update disabled:
+
+```sh
+herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd <target-dir> --label <label> \
+  --env DISABLE_AUTO_UPDATE=true --no-focus
 ```
 
 Then start the chosen runner in `<root-pane>`:
@@ -221,17 +280,13 @@ Then start the chosen runner in `<root-pane>`:
 | `cursor` | `--workspace <target-dir> --add-dir <dir> --model <model> --trust --force` |
 | `pi` | `--model <provider>/<id> --thinking <level> --no-mcp` |
 
-Always keep `--dangerously-skip-permissions` when launching `agy` in Herdr — **including for
-read-only reviews** — so the session does not stall on interactive tool or permission prompts;
-enforce the read-only boundary through the review prompt and post-run `git status --porcelain`.
 For `/implement-crew`, each external helper edits only inside its own isolated worktree
 (for Codex in a linked worktree, also pass `--add-dir "$(git rev-parse --git-common-dir)"`
 so `git commit` works under `workspace-write`) and commits completed tickets to its ticket
-branch while writing a short handoff note to `<dir>`.
-For `/talk-to`, the target agent works in the agreed directory under the mediator's
-supervision and writes long turn outputs to `<dir>` when requested.
-Confirm the exact model ID and effort syntax accepted by each installed CLI (`agy models`,
-`agent models`, `pi --list-models`).
+branch while writing a short handoff note to `<dir>`. For `/talk-to`, the target agent
+works in the agreed directory under the mediator's supervision and writes long turn
+outputs to `<dir>` when requested. Confirm exact model IDs and effort syntax accepted by
+each installed CLI (`agy models`, `agent models`, `pi --list-models`).
 
 ### Context and result checks
 
@@ -239,5 +294,6 @@ Confirm the exact model ID and effort syntax accepted by each installed CLI (`ag
   plan/spec, code paths, pinned diff, or prior findings), the repository non-modification
   boundary, and the target report path `<dir>/<report>.md`.
 - After execution, verify the session completed without model/API errors, confirm
-  `git status --porcelain` is unchanged, and confirm `<dir>/<report>.md` is complete.
-  Missing, truncated, or errored runs do not count as completed tasks or passing reviews.
+  `git status --porcelain` and `HEAD` are unchanged, and confirm `<dir>/<report>.md` is
+  complete. Missing, truncated, or errored runs do not count as completed tasks or passing
+  reviews.

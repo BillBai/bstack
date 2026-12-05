@@ -9,17 +9,22 @@ topology.
 ## Open a work session
 
 1. **Tab.** `herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd <abs path to worktree
-   or work dir> --label <name> --no-focus`. Read the pane ID from `.result.root_pane`.
+   or work dir> --label <name> --env DISABLE_AUTO_UPDATE=true --no-focus`. Read the pane
+   ID from `.result.root_pane`. Passing `--env DISABLE_AUTO_UPDATE=true` prevents agent
+   CLIs from interrupting startup or long runs with background auto-updates.
 2. **Agent.** `herdr agent start <name> --kind <kind> --pane <pane-id> -- <explicit args>`.
    Pass explicit native arguments — model, reasoning effort or thinking level, and any
    required harness flags — after `--`. When starting `agy` through Herdr, pass
    `--dangerously-skip-permissions` (and `--add-dir <dir>` when accessing files outside
    the working directory, such as `--add-dir <abs path to <project>_workspace>` so a
    worktree session can read `control/briefs/<name>.md` and workspace-level
-   `AGENTS.local.md`) so the session does not stall on interactive trust or permission
-   prompts; for review sessions, the brief forbids modifying tracked repository files or
-   leaving non-ignored untracked files (gitignored build outputs are fine), and the caller
-   verifies `git status --porcelain` afterward.
+   `AGENTS.local.md`) so the session does not stall on routine tool prompts; for
+   cross-family reviews, prefer `bstack-review` instead of assembling flags by hand.
+   - **Directory trust dialogs (strict):** in a newly created worktree, `agy` may still
+     pause on a workspace trust confirmation prompt. **Never use `herdr agent send-keys`
+     to bypass or click through a trust or human confirmation prompt.** Instead, wait with
+     `herdr agent wait <name> --until idle` (or `--until blocked`) and notify the owner to
+     approve the prompt directly in that tab before sending the brief.
 3. **First prompt.** If `AGENTS.local.md` names a first prompt for new sessions (for
    example a slash command such as `/i-have-adhd`, or `/skill:i-have-adhd` in `pi`), send
    it alone with `herdr agent prompt <name> "<text>" --wait`.
@@ -38,7 +43,7 @@ or `chief`), and the harness and model the owner chooses for the coordinator.
 1. **Check for a live one.** If `herdr agent list` already shows the agent name, or
    `herdr workspace list` a workspace with that label, tell the owner and stop; one
    coordinator per project, and one chief.
-2. **Workspace.** `herdr workspace create --cwd <dir> --label <label> --no-focus`. Read the
+2. **Workspace.** `herdr workspace create --cwd <dir> --label <label> --env DISABLE_AUTO_UPDATE=true --no-focus`. Read the
    pane ID from `.result.root_pane`.
 3. **Agent.** `herdr agent start <name> --kind <coordinator kind> --pane <pane-id> --
    <coordinator model arguments>`. Ask the owner which harness and model to use if they
@@ -87,3 +92,8 @@ owner's behalf. Note the stop under Host in `status.md`.
 On the owner's permission only, and only for a session you created: `herdr tab close
 <tab-id>` closes its tab and the agent in it. A work session's own review tabs are its own;
 leave them unless the owner says otherwise.
+
+When removing a worktree on the owner's permission, first confirm the worktree and any
+initialized submodule are clean and that submodule commits are safe on their remote. A
+clean worktree with an initialized submodule cannot be removed with plain `git worktree
+remove`; remove it with `git -C <repo> worktree remove --force <worktree>`.

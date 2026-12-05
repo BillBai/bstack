@@ -65,9 +65,11 @@ The new control session checks the project's layout itself (Start, step 2).
    (and model, if any) to use by default for dispatched sessions; the owner can change it
    at any time in conversation.
 5. **Set operating mode** as `SKILL.md`, "Operating modes: active and pull", says: in
-   active mode, schedule the recurring refresh (telling the owner only when a refresh finds
-   something new under Needs you or Overlaps, otherwise updating `control/status.md`
-   silently); in pull mode, refresh on each owner message.
+   active mode, rely on event-driven `herdr agent wait` loops by default and enable a
+   recurring refresh schedule only when the owner explicitly requests periodic polling
+   (telling the owner only when a refresh finds something new under Needs you or Overlaps,
+   otherwise updating `control/status.md` silently); in pull mode, refresh on each owner
+   message.
 
 ## Refresh
 
@@ -80,7 +82,9 @@ checked in both directions and every section of the file holds the current state
    docs say how to read.
 3. **Overlaps.** Run the overlap check below.
 4. **Host.** Note anything that stops sessions: the machine slept (sessions stopped with an
-   error), low disk space, a service the project needs that is down.
+   error), low disk space (on macOS APFS, report both Finder available capacity via
+   `volumeAvailableCapacityForImportantUsage` and `df -h /`, per `SKILL.md`), or a service
+   the project needs that is down.
 5. **Write.** Rewrite `control/status.md` with the time of this refresh.
 
 ## Overlap check

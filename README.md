@@ -8,7 +8,7 @@ Every skill in `bstack` sets `disable-model-invocation: true` (and `allow_implic
 
 ### Recommended: Local checkout + symlinks (instant updates across all agents)
 
-Clone the repository and run `install.sh` to symlink `skills/*` into your local user skill directories (`~/.claude/skills/` for Claude Code, `~/.tclaude/skills/` for `tclaude`, `~/.agents/skills/` for Codex and `pi`, and `~/.gemini/config/skills/` for Antigravity):
+Clone the repository and run `install.sh` to symlink `skills/*` into your local user skill directories (`~/.claude/skills/` for Claude Code, `~/.tclaude/skills/` for `tclaude`, `~/.agents/skills/` for Codex and `pi`, and `~/.gemini/config/skills/` for Antigravity) and symlink `scripts/*` into `~/.local/bin/` (override with `--bin-dir`):
 
 ```bash
 git clone https://github.com/BillBai/bstack.git ~/Workspace/bstack
@@ -51,6 +51,17 @@ Pick either `install.sh` symlinks or plugin installation per agent, not both, to
 ### Companion skills
 
 `bstack-setup` configures repositories to work directly with [Matt Pocock's engineering skills](https://github.com/mattpocock/skills) (`grill-with-docs`, `grilling`, `domain-modeling`, `to-spec`, `to-tickets`, `implement`, `implement-spec`, `code-review`, and `tdd`), wiring their local issue-tracker, triage-label, and glossary conventions to `work-docs/<change>/` and `GLOSSARY.md`. Repositories set up with `/bstack-setup` do not need to run `/setup-matt-pocock-skills`.
+
+## Helper scripts
+
+Installed into `~/.local/bin/` by `install.sh`:
+
+| Script | Description |
+| --- | --- |
+| [`bstack-review`](./scripts/bstack-review) | Validate a pinned `base..candidate` range, export diff and commit list to `/tmp`, launch a read-only cross-family review in a new Herdr tab per `agent-environment.md`, and verify `git status --porcelain` and `HEAD` stay unchanged. |
+| [`bstack-check-acceptance`](./scripts/bstack-check-acceptance) | Check `work-docs/<change>/` for cross-line `pending owner confirmation` markers, residual `grill.md`, and unchecked checkboxes in completed tickets. |
+
+An optional cross-tool pre-shell destructive-git guard template lives under [`skills/bstack-setup/references/hooks/`](./skills/bstack-setup/references/hooks/).
 
 ## Updating the workflow or agent configuration
 

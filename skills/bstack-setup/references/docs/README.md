@@ -23,7 +23,7 @@ agent configurations, and archived history.
 - [`arch/architecture.md`](arch/architecture.md) — the system's parts, boundaries, and invariants.
 - [`plans/roadmap.md`](plans/roadmap.md) — product boundaries and milestone sequence.
 - [`plans/m1-skeleton/milestone.md`](plans/m1-skeleton/milestone.md) — active milestone scope, acceptance criteria, and open design questions.
-- [`guide/workflow.md`](guide/workflow.md) — planning, implementation, verification, review, landing, and retro workflow.
+- [`guide/workflow.md`](guide/workflow.md) — workflow router (track selection, record ownership, review caps) linking to phase guides under `guide/workflow/` ([`planning.md`](guide/workflow/planning.md), [`implementation.md`](guide/workflow/implementation.md), [`review-and-landing.md`](guide/workflow/review-and-landing.md)).
 - [`guide/prior-art-and-refs.md`](guide/prior-art-and-refs.md) — read-only sibling reference checkouts under `../ref/`.
 - [`agents/agent-setup.md`](agents/agent-setup.md) — onboarding setup for new teammates and machines.
 - [`agents/agent-environment.md`](agents/agent-environment.md) — daily runner, model-tier, and task-routing reference.

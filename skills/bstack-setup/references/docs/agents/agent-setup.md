@@ -4,7 +4,7 @@ This guide covers setting up a new machine or environment to work on `<project-n
 Daily model tiers, provider IDs, and task-routing rules are maintained in
 [agent-environment.md](agent-environment.md).
 
-## 1. Agent CLIs
+## 1. Agent CLIs and local preferences
 
 Set up the primary interactive agents you use — **Claude Code**, **Codex**, and **`agy`
 (Antigravity)** — along with **Cursor CLI (`agent` / `cursor-agent`)** and **`pi`** for
@@ -12,9 +12,20 @@ supplementary and backup model providers, and **`herdr`** (recommended) for laun
 observing delegated cross-family sessions in separate tabs.
 
 Keep API credentials and authentication tokens in user-global configuration rather than
-committing them to this repository. Put personal agent preferences for this repository,
-such as conversation and document language, in a root `AGENTS.local.md`. Git ignores it;
-start from the team's suggested defaults if the owner shares them.
+committing them to this repository.
+
+Put personal agent preferences for this repository (conversation language, explanation
+style, reporting habits) in a root `AGENTS.local.md`. To have **Claude Code** load those
+personal preferences automatically on every session without tracking them in Git:
+
+1. Create a root `CLAUDE.local.md` containing a single line:
+   ```text
+   @AGENTS.local.md
+   ```
+2. Keep both `/AGENTS.local.md` and `/CLAUDE.local.md` in `.gitignore` so neither file is
+   ever committed.
+3. When creating a Git worktree for a work session, symlink `AGENTS.local.md` and (when
+   present) `CLAUDE.local.md` into the worktree root.
 
 ## 2. Skills and helper tools
 
@@ -24,12 +35,13 @@ start from the team's suggested defaults if the owner shares them.
   `interrogate`, `setup-pstack`) for prototypes, lightweight tasks, and contested-claim
   repros, made available to every active agent harness (`codex`, `agy`, `claude`, and
   `pi`).
-- **Optional helpers (not required):** **`herdr`** (terminal multiplexer for watching
-  delegated agent sessions in separate tabs), `bstack`, and `i-have-adhd`. Keep
-  shared user-level skills aligned across harnesses; note that `agy` scans
-  `~/.gemini/config/skills/` globally rather than `~/.agents/skills/`, so symlink shared
-  skills such as `herdr` into `~/.gemini/config/skills/` (or register `~/.agents/skills`
-  in `~/.gemini/config/skills.json`).
+- **Recommended helper tools:** **`herdr`** (terminal multiplexer for watching delegated
+  agent sessions in separate tabs) and **`bstack`** (running `bstack/install.sh` symlinks
+  `bstack` skills and installs `bstack-review` and `bstack-check-acceptance` into
+  `~/.local/bin/`). Keep shared user-level skills aligned across harnesses; note that
+  `agy` scans `~/.gemini/config/skills/` globally rather than `~/.agents/skills/`, so
+  symlink shared skills such as `herdr` into `~/.gemini/config/skills/` (or register
+  `~/.agents/skills` in `~/.gemini/config/skills.json`).
 
 Project-specific skill settings live in [domain.md](domain.md),
 [issue-tracker.md](issue-tracker.md), and [triage-labels.md](triage-labels.md).
@@ -37,21 +49,22 @@ Project-specific skill settings live in [domain.md](domain.md),
 ## 3. Agent hooks
 
 Hook scripts live in `.agents/hooks/` as the canonical implementations. Each agent tool
-keeps only a thin adapter or configuration that points at them (for example
+keeps only a thin adapter or configuration pointing at them (for example
 `.claude/settings.json`, `.codex/hooks.json`, `.agents/hooks.json` for `agy`,
 `.cursor/hooks.json` for Cursor CLI, and `.pi/extensions/` for `pi`), and
-`.agents/hooks/README.md` lists the scripts and the adapters. A git hook in the same
+`.agents/hooks/README.md` lists the scripts and adapters. A git hook in the same
 directory is enabled once per clone with
 `git config core.hooksPath "$(git rev-parse --show-toplevel)/.agents/hooks"`.
 
-A recommended guard runs before each shell command and blocks git commands that discard
-work or rewrite a branch: `reset --hard`, `clean` with `-f`, `checkout .` and `restore .`,
-`stash drop` and `stash clear`, `branch -D`, and `push` with `--force`, `-f`,
-`--force-with-lease`, or a `+refspec`. It reads only real git invocations, not git text
-inside quotes, messages, or heredocs. Claude Code, Codex, and `pi` treat exit code 2 as a
-denial; `agy`'s `PreToolUse` hook matches `run_command`, reads `toolCall.args.CommandLine`
-from camelCase JSON input, and denies with `{"decision":"deny","reason":"..."}` on stdout,
-so shared hook helpers should handle both schemas.
+An optional cross-tool destructive-git guard template is provided by `bstack`
+(`skills/bstack-setup/references/hooks/`). It runs before each shell command, short-circuits
+non-`git` commands in pure Bash (without spawning Python), parses only real `git`
+invocations (ignoring `echo`, quoted messages, and heredocs), and blocks `reset --hard`,
+`clean` with `-f`/`--force`, `checkout .` / `restore .`, `stash drop` / `stash clear`,
+`branch -D`, and force pushes (`--force`, `-f`, `--force-with-lease`,
+`--force-if-includes`, `+refspec`). Claude Code, Codex, Cursor, and `pi` treat exit code
+2 as a denial; `agy` reads `toolCall.args.CommandLine` from camelCase JSON and denies with
+`{"decision":"deny","reason":"..."}` on stdout, handled transparently by `_lib.sh`.
 
 ## 4. Reference checkouts
 
@@ -65,5 +78,6 @@ Before starting a change on a new setup, verify that:
 1. Your primary agent CLIs run cleanly and can access the models listed in
    [agent-environment.md](agent-environment.md).
 2. The required Matt Pocock `SKILL.md` files and templates are readable from your active
-   harness.
-3. Git author identity is configured for this repository.
+   harness, and `bstack-review` / `bstack-check-acceptance` are on your `PATH`.
+3. `AGENTS.local.md` and (for Claude Code) `CLAUDE.local.md` are ignored by Git.
+4. Git author identity is configured for this repository.
