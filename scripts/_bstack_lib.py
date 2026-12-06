@@ -15,7 +15,6 @@ import select
 import shlex
 import shutil
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,11 +23,23 @@ from typing import Any
 SUPPORTED_RUNNERS = ("claude", "codex", "agy", "cursor", "pi")
 TAB_TYPES = ("ctrl", "work", "rev", "crew", "drive")
 SETTLED_STATES = frozenset({"idle", "done", "blocked", "error"})
-SHELL_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh"})
+KNOWN_MODEL_TOKENS = (
+    "fable", "opus", "sonnet", "haiku",
+    "astra", "sol", "terra",
+    "neon", "carbon", "hydrogen",
+    "grok", "kimi", "deepseek", "glm",
+)
 
 AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+HERDR_TAB_ID_RE = re.compile(r"^w[A-Za-z0-9]+:t[A-Za-z0-9]+$")
 TRUST_DIALOG_RE = re.compile(
-    r"(trust this (workspace|directory|folder)|do you trust the files in this folder)",
+    r"(trust this (workspace|directory|folder)"
+    r"|do you trust the files"
+    r"|adding a new directory"
+    r"|one you trust\?"
+    r"|hooks need review"
+    r"|trust all and continue"
+    r"|yes,\s*add it)",
     re.IGNORECASE,
 )
 
@@ -47,6 +58,16 @@ class BstackError(RuntimeError):
     """User-facing error raised by bstack host/runner operations."""
 
 
+def _env_float(env: dict[str, str], key: str, default: float) -> float:
+    raw = env.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise BstackError(f"Invalid numeric value for {key}: '{raw}'") from exc
+
+
 def format_workspace_label(label: str) -> str:
     cleaned = label.strip()
     for suffix in ("_workspace", "-workspace"):
@@ -63,11 +84,17 @@ def format_tab_label(label: str, tab_type: str = "") -> str:
     if tab_type not in TAB_TYPES:
         raise BstackError(f"Unsupported --type '{tab_type}' (expected: {', '.join(TAB_TYPES)})")
     prefix = f"{tab_type}:"
-    if cleaned.lower().startswith(prefix):
-        topic = cleaned[len(prefix) :].strip()
-    else:
-        topic = cleaned
+    topic = cleaned[len(prefix) :].strip() if cleaned.lower().startswith(prefix) else cleaned
     return f"{tab_type}:{topic}" if topic else tab_type
+
+
+def short_model_name(model: str, runner: str) -> str:
+    base = model.rsplit("/", 1)[-1].lower()
+    for token in KNOWN_MODEL_TOKENS:
+        if token in base:
+            return token
+    cleaned = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+    return cleaned[:12] or runner
 
 
 def sanitize_agent_name(label: str, fallback: str = "agent") -> str:
@@ -212,17 +239,10 @@ def _extract_herdr_pane_id(data: Any) -> str:
     return root
 
 
-def _extract_herdr_tab_id(data: Any) -> str:
-    tab = (data.get("result") or {}).get("tab") if isinstance(data, dict) else None
-    if isinstance(tab, dict) and isinstance(tab.get("tab_id"), str):
-        return tab["tab_id"]
-    return ""
-
-
-def _extract_herdr_workspace_id(data: Any) -> str:
-    ws = (data.get("result") or {}).get("workspace") if isinstance(data, dict) else None
-    if isinstance(ws, dict) and isinstance(ws.get("workspace_id"), str):
-        return ws["workspace_id"]
+def _extract_herdr_field(data: Any, group: str, field: str) -> str:
+    obj = (data.get("result") or {}).get(group) if isinstance(data, dict) else None
+    if isinstance(obj, dict) and isinstance(obj.get(field), str):
+        return obj[field]
     return ""
 
 
@@ -244,6 +264,81 @@ class HostContext:
         }
 
 
+class _RexEventStream:
+    """Unbuffered line reader over `rex events --json` using raw os.read + select.
+
+    Avoids CPython TextIOWrapper read-ahead buffering that can strand burst events.
+    """
+
+    def __init__(self, cmd: list[str]) -> None:
+        self.cmd = cmd
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert self.proc.stdout is not None
+        self.fd = self.proc.stdout.fileno()
+        self._buf = bytearray()
+        self._queue: list[str] = []
+        self.eof = False
+
+    def next_event(self, timeout_s: float) -> dict[str, Any] | None:
+        while True:
+            if self._queue:
+                raw = self._queue.pop(0).strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                    if isinstance(ev, dict):
+                        return ev
+                except json.JSONDecodeError:
+                    continue
+
+            if self.eof:
+                return None
+
+            ready, _, _ = select.select([self.fd], [], [], max(0.0, timeout_s))
+            if not ready:
+                return None
+
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                self.eof = True
+                if self._buf:
+                    self._queue.append(self._buf.decode("utf-8", errors="replace"))
+                    self._buf.clear()
+                    continue
+                return None
+
+            self._buf.extend(chunk)
+            while True:
+                nl = self._buf.find(b"\n")
+                if nl == -1:
+                    break
+                line = bytes(self._buf[:nl]).decode("utf-8", errors="replace")
+                del self._buf[: nl + 1]
+                self._queue.append(line)
+            timeout_s = 0.0
+
+    def stderr_text(self) -> str:
+        if self.proc.stderr is None:
+            return ""
+        try:
+            self.proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            return self.proc.stderr.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            return ""
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
 class HerdrBackend:
     host_name = "herdr"
 
@@ -262,6 +357,14 @@ class HerdrBackend:
             tab_id=self.env.get("HERDR_TAB_ID", ""),
             pane_id=self.env.get("HERDR_PANE_ID", ""),
         )
+
+    def _prompt_cmd(self, target: str, text: str, wait: bool, timeout_ms: int | None) -> list[str]:
+        cmd = [self.bin, "agent", "prompt", target, text]
+        if wait:
+            cmd.append("--wait")
+        if timeout_ms is not None:
+            cmd.extend(["--timeout", str(timeout_ms)])
+        return cmd
 
     def spawn(
         self,
@@ -289,24 +392,18 @@ class HerdrBackend:
             "--env", "DISABLE_AUTO_UPDATE=true",
             "--no-focus",
         ]
-        start_cmd = [
-            self.bin, "agent", "start", name,
-            "--kind", runner,
-            "--pane", "<root-pane>",
-            "--", *runner_args,
-        ]
-        planned = [tab_cmd, start_cmd]
-        if first_prompt:
-            planned.append([self.bin, "agent", "prompt", name, first_prompt, "--wait"])
-        if prompt:
-            p_cmd = [self.bin, "agent", "prompt", name, prompt]
-            if wait:
-                p_cmd.append("--wait")
-            if timeout_ms is not None:
-                p_cmd.extend(["--timeout", str(timeout_ms)])
-            planned.append(p_cmd)
+        prompt_cmd = self._prompt_cmd(name, prompt, wait, timeout_ms) if prompt else None
+        first_cmd = self._prompt_cmd(name, first_prompt, True, None) if first_prompt else None
 
         if dry_run:
+            planned = [
+                tab_cmd,
+                [self.bin, "agent", "start", name, "--kind", runner, "--pane", "<root-pane>", "--", *runner_args],
+            ]
+            if first_cmd:
+                planned.append(first_cmd)
+            if prompt_cmd:
+                planned.append(prompt_cmd)
             return {
                 "host": "herdr",
                 "status": "dry-run",
@@ -323,25 +420,13 @@ class HerdrBackend:
 
         tab_data = _parse_json(_run(tab_cmd).stdout, "herdr tab create")
         pane_id = _extract_herdr_pane_id(tab_data)
-        tab_id = _extract_herdr_tab_id(tab_data)
+        tab_id = _extract_herdr_field(tab_data, "tab", "tab_id")
 
-        real_start = [
-            self.bin, "agent", "start", name,
-            "--kind", runner,
-            "--pane", pane_id,
-            "--", *runner_args,
-        ]
-        _run(real_start)
-
-        if first_prompt:
-            _run([self.bin, "agent", "prompt", name, first_prompt, "--wait"])
-        if prompt:
-            p_cmd = [self.bin, "agent", "prompt", name, prompt]
-            if wait:
-                p_cmd.append("--wait")
-            if timeout_ms is not None:
-                p_cmd.extend(["--timeout", str(timeout_ms)])
-            _run(p_cmd)
+        _run([self.bin, "agent", "start", name, "--kind", runner, "--pane", pane_id, "--", *runner_args])
+        if first_cmd:
+            _run(first_cmd)
+        if prompt_cmd:
+            _run(prompt_cmd)
 
         return {
             "host": "herdr",
@@ -376,18 +461,18 @@ class HerdrBackend:
             "--env", "DISABLE_AUTO_UPDATE=true",
             "--no-focus",
         ]
-        start_cmd = [
-            self.bin, "agent", "start", name,
-            "--kind", runner,
-            "--pane", "<root-pane>",
-            "--", *runner_args,
-        ]
-        planned = [ws_cmd, [self.bin, "tab", "rename", "<root-tab>", tab_label], start_cmd]
-        if first_prompt:
-            planned.append([self.bin, "agent", "prompt", name, first_prompt, "--wait"])
-        planned.append([self.bin, "agent", "prompt", name, skill_cmd])
+        first_cmd = self._prompt_cmd(name, first_prompt, True, None) if first_prompt else None
+        role_cmd = self._prompt_cmd(name, skill_cmd, False, None)
 
         if dry_run:
+            planned = [
+                ws_cmd,
+                [self.bin, "tab", "rename", "<root-tab>", tab_label],
+                [self.bin, "agent", "start", name, "--kind", runner, "--pane", "<root-pane>", "--", *runner_args],
+            ]
+            if first_cmd:
+                planned.append(first_cmd)
+            planned.append(role_cmd)
             return {
                 "host": "herdr",
                 "status": "dry-run",
@@ -409,20 +494,15 @@ class HerdrBackend:
 
         ws_data = _parse_json(_run(ws_cmd).stdout, "herdr workspace create")
         pane_id = _extract_herdr_pane_id(ws_data)
-        ws_id = _extract_herdr_workspace_id(ws_data)
-        tab_id = _extract_herdr_tab_id(ws_data)
+        ws_id = _extract_herdr_field(ws_data, "workspace", "workspace_id")
+        tab_id = _extract_herdr_field(ws_data, "tab", "tab_id")
         if tab_id:
             _run([self.bin, "tab", "rename", tab_id, tab_label], check=False)
 
-        _run([
-            self.bin, "agent", "start", name,
-            "--kind", runner,
-            "--pane", pane_id,
-            "--", *runner_args,
-        ])
-        if first_prompt:
-            _run([self.bin, "agent", "prompt", name, first_prompt, "--wait"])
-        _run([self.bin, "agent", "prompt", name, skill_cmd])
+        _run([self.bin, "agent", "start", name, "--kind", runner, "--pane", pane_id, "--", *runner_args])
+        if first_cmd:
+            _run(first_cmd)
+        _run(role_cmd)
 
         return {
             "host": "herdr",
@@ -473,13 +553,8 @@ class HerdrBackend:
     ) -> dict[str, Any]:
         del report_file, workspace_id
         self.ensure_available()
-        cmd = [self.bin, "agent", "prompt", target, text]
-        if wait:
-            cmd.append("--wait")
-        if timeout_ms is not None:
-            cmd.extend(["--timeout", str(timeout_ms)])
-        _run(cmd)
-        return {"host": "herdr", "target": target, "status": "settled" if wait else "sent"}
+        _run(self._prompt_cmd(target, text, wait, timeout_ms))
+        return {"host": "herdr", "target": target, "status": "settled" if wait else "sent", "state": "done" if wait else "sent"}
 
     def wait(
         self,
@@ -492,14 +567,21 @@ class HerdrBackend:
     ) -> dict[str, Any]:
         del report_file, workspace_id
         self.ensure_available()
-        t_args = ["--timeout", str(timeout_ms)] if timeout_ms is not None else []
+
+        def _timeout_args(deadline: float | None) -> list[str]:
+            if deadline is None:
+                return []
+            rem_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            return ["--timeout", str(rem_ms)]
+
+        deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         if until == "working-then-settled":
-            _run([self.bin, "agent", "wait", target, "--until", "working", *t_args])
-            res = _run([self.bin, "agent", "wait", target, *t_args])
+            _run([self.bin, "agent", "wait", target, "--until", "working", *_timeout_args(deadline)])
+            res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
         elif until == "settled":
-            res = _run([self.bin, "agent", "wait", target, *t_args])
+            res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
         elif until in ("working", "idle", "done", "blocked"):
-            res = _run([self.bin, "agent", "wait", target, "--until", until, *t_args])
+            res = _run([self.bin, "agent", "wait", target, "--until", until, *_timeout_args(deadline)])
         else:
             raise BstackError(f"Unsupported --until state '{until}'")
 
@@ -532,7 +614,7 @@ class HerdrBackend:
         del workspace_id
         self.ensure_available()
         tab_id = target
-        if ":t" not in target:
+        if not HERDR_TAB_ID_RE.match(target):
             data = _parse_json(_run([self.bin, "agent", "get", target]).stdout, "herdr agent get")
             agent = (data.get("result") or {}).get("agent") or data.get("result") or {}
             tab_id = str(agent.get("tab_id") or "")
@@ -548,9 +630,10 @@ class RexBackend:
     def __init__(self, binary: str | None = None, env: dict[str, str] | None = None) -> None:
         self.env = os.environ if env is None else env
         self.bin = binary or self.env.get("REX_BIN") or "rex"
-        self.startup_timeout_s = float(self.env.get("BSTACK_REX_STARTUP_TIMEOUT", "30"))
-        self.report_settle_s = float(self.env.get("BSTACK_REPORT_SETTLE_SEC", "3.0"))
-        self.send_delay_s = float(self.env.get("BSTACK_REX_SEND_DELAY", "0.1"))
+        self.startup_timeout_s = _env_float(self.env, "BSTACK_REX_STARTUP_TIMEOUT", 30.0)
+        self.report_settle_s = _env_float(self.env, "BSTACK_REPORT_SETTLE_SEC", 3.0)
+        self.send_delay_s = _env_float(self.env, "BSTACK_REX_SEND_DELAY", 0.1)
+        self.paste_settle_s = _env_float(self.env, "BSTACK_REX_PASTE_SETTLE_SEC", 0.5)
 
     def ensure_available(self) -> None:
         if not shutil.which(self.bin) and not Path(self.bin).is_file():
@@ -585,8 +668,7 @@ class RexBackend:
         if res.returncode != 0 or not res.stdout.strip():
             return None
         try:
-            data = json.loads(res.stdout)
-            records = data.get("records") or []
+            records = json.loads(res.stdout).get("records") or []
             return records[0] if records and isinstance(records[0], dict) else None
         except json.JSONDecodeError:
             return None
@@ -606,110 +688,159 @@ class RexBackend:
         if res.returncode != 0 or not res.stdout.strip():
             return False
         try:
-            data = json.loads(res.stdout)
-            for m in data.get("modes") or []:
+            for m in json.loads(res.stdout).get("modes") or []:
                 if isinstance(m, dict) and m.get("name") == "bracketed_paste":
                     return bool(m.get("set"))
         except json.JSONDecodeError:
             pass
         return False
 
+    def _capture_text(self, block_id: str) -> str:
+        return _run([self.bin, "capture", "-b", block_id, "--trim", "--unwrap"], check=False).stdout
+
+    def _iter_window_blocks(self, win: dict[str, Any]) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        for layer in win.get("layers") or []:
+            for blk in layer.get("blocks") or []:
+                if isinstance(blk, dict):
+                    found.append(blk)
+        return found
+
     def _resolve_target(self, target: str, session_id: str = "") -> dict[str, str]:
         data = self._window_ls(session_id)
         resolved_session = str(data.get("session_id") or session_id or self.env.get("REX_BLOCK", ""))
-        windows = data.get("windows") or []
+        matches: list[dict[str, str]] = []
 
-        def _iter_blocks(win: dict[str, Any]) -> list[dict[str, Any]]:
-            found: list[dict[str, Any]] = []
-            for layer in win.get("layers") or []:
-                for blk in layer.get("blocks") or []:
-                    if isinstance(blk, dict):
-                        found.append(blk)
-            return found
-
-        for win in windows:
+        for win in data.get("windows") or []:
             if not isinstance(win, dict):
                 continue
             win_id = str(win.get("window_id") or "")
             win_label = str(win.get("label") or "")
-            focused_block = str(win.get("focused_block_id") or "")
-            blocks = _iter_blocks(win)
-            if not focused_block and blocks:
-                focused_block = str(blocks[0].get("block_id") or "")
+            blocks = self._iter_window_blocks(win)
+            focused_block = str(win.get("focused_block_id") or "") or (
+                str(blocks[0].get("block_id") or "") if blocks else ""
+            )
 
+            matched_block = False
             for blk in blocks:
                 blk_id = str(blk.get("block_id") or "")
                 blk_label = str(blk.get("label") or "")
                 if target == blk_id or (blk_label and target.lower() == blk_label.lower()):
-                    return {
+                    matches.append({
                         "session_id": resolved_session,
                         "window_id": win_id,
                         "block_id": blk_id,
                         "label": win_label or blk_label,
-                    }
-            if target == win_id or (win_label and target.lower() == win_label.lower()):
-                return {
+                    })
+                    matched_block = True
+            if not matched_block and (target == win_id or (win_label and target.lower() == win_label.lower())):
+                matches.append({
                     "session_id": resolved_session,
                     "window_id": win_id,
                     "block_id": focused_block,
                     "label": win_label,
-                }
+                })
 
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            ids = ", ".join(m["block_id"] for m in matches)
+            raise BstackError(f"Ambiguous Rex target '{target}' matches multiple panes ({ids}); pass a full block ID.")
         if target.startswith("block:"):
-            return {
-                "session_id": resolved_session,
-                "window_id": "",
-                "block_id": target,
-                "label": target,
-            }
+            return {"session_id": resolved_session, "window_id": "", "block_id": target, "label": target}
         raise BstackError(f"Rex target not found: '{target}'")
 
+    def _check_duplicate_in_session(self, session_id: str, label: str, name: str) -> None:
+        res = _run([self.bin, "window", "ls", *self._session_arg(session_id), "--json"], check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return
+        for win in data.get("windows") or []:
+            if not isinstance(win, dict):
+                continue
+            wlabel = str(win.get("label") or "")
+            if wlabel and wlabel.lower() == label.lower():
+                raise BstackError(f"Rex window '{label}' already exists in this session.")
+            for blk in self._iter_window_blocks(win):
+                blabel = str(blk.get("label") or "")
+                if blabel and blabel.lower() == name.lower():
+                    raise BstackError(f"Rex pane/agent '{name}' already exists in this session.")
+
     def _send_line(self, block_id: str, text: str) -> None:
-        _run([self.bin, "send", "-b", block_id, text])
+        _run([self.bin, "send", "-b", block_id, "--", text])
         if self.send_delay_s > 0:
             time.sleep(self.send_delay_s)
         _run([self.bin, "send-key", "-b", block_id, "enter"])
 
-    def _wait_for_startup(self, block_id: str) -> str:
-        """Wait until the launched runner is ready for input, or stops on a trust dialog."""
+    def _parse_block_event(self, ev: dict[str, Any], block_id: str) -> tuple[str, dict[str, Any]] | None:
+        inner = (ev.get("payload") or {}).get("event") or {}
+        if inner.get("type") != "block_event":
+            return None
+        bpay = inner.get("payload") or {}
+        if bpay.get("block_id") != block_id:
+            return None
+        return str(bpay.get("name") or ""), (bpay.get("payload") or {})
+
+    def _wait_for_startup(self, block_id: str, session_id: str) -> str:
+        """Fail-closed startup gate: returns 'ready', 'blocked', 'exited', or 'timeout'."""
         deadline = time.monotonic() + self.startup_timeout_s
-        saw_agent_proc = False
-        stable_screen = ""
-        stable_since: float | None = None
+        paste_seen_at: float | None = None
+        stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
+        try:
+            while time.monotonic() < deadline:
+                # 1. Check process exit first (fail closed on immediate crash / missing binary)
+                proc = self._block_process(block_id)
+                if proc.get("last_exit") is not None:
+                    return "exited"
 
-        while time.monotonic() < deadline:
-            status = self._block_program_status(block_id)
-            if status:
-                st = str(status.get("state") or "")
-                if st == "blocked":
-                    return "blocked"
-                if st in ("idle", "done"):
-                    return "ready"
-
-            proc = self._block_process(block_id)
-            fg_name = str((proc.get("foreground") or {}).get("name") or "").lower()
-            if fg_name and fg_name not in SHELL_NAMES:
-                saw_agent_proc = True
-            elif saw_agent_proc and fg_name in SHELL_NAMES:
-                return "exited"
-
-            if saw_agent_proc:
-                cap = _run([self.bin, "capture", "-b", block_id, "--trim", "--unwrap"], check=False).stdout
+                # 2. Check screen for trust/approval dialogs before accepting any ready signal
+                cap = self._capture_text(block_id)
                 if TRUST_DIALOG_RE.search(cap):
                     return "blocked"
-                if self._block_bracketed_paste(block_id):
-                    return "ready"
-                if cap.strip():
-                    if cap == stable_screen:
-                        if stable_since is not None and (time.monotonic() - stable_since) >= 1.5:
-                            return "ready"
-                    else:
-                        stable_screen = cap
-                        stable_since = time.monotonic()
 
-            time.sleep(min(0.25, max(0.05, self.send_delay_s)))
+                # 3. Positive OSC 7501 signal
+                status = self._block_program_status(block_id)
+                if status:
+                    st = str(status.get("state") or "")
+                    if st == "blocked":
+                        return "blocked"
+                    if st in ("idle", "done"):
+                        return "ready"
 
-        return "ready"
+                # 4. Positive TUI signal for non-OSC-7501 runners (requires paste mode + settle + no dialog)
+                if self._block_bracketed_paste(block_id) and cap.strip():
+                    if paste_seen_at is None:
+                        paste_seen_at = time.monotonic()
+                    elif (time.monotonic() - paste_seen_at) >= self.paste_settle_s:
+                        return "ready"
+                else:
+                    paste_seen_at = None
+
+                # 5. Drain any queued events briefly instead of blind sleeping
+                ev = stream.next_event(min(0.2, max(0.02, deadline - time.monotonic())))
+                if ev:
+                    parsed = self._parse_block_event(ev, block_id)
+                    if parsed:
+                        ev_name, epay = parsed
+                        if ev_name == "child_exited":
+                            return "exited"
+                        if ev_name == "program_status_changed":
+                            st = str((epay.get("record") or {}).get("state") or "")
+                            if st == "blocked":
+                                return "blocked"
+                            if st in ("idle", "done"):
+                                if TRUST_DIALOG_RE.search(self._capture_text(block_id)):
+                                    return "blocked"
+                                return "ready"
+            return "timeout"
+        finally:
+            stream.close()
+
+    def _launch_argv(self, runner: str, runner_args: list[str]) -> list[str]:
+        return ["env", "DISABLE_AUTO_UPDATE=true", runner_binary(runner), *runner_args]
 
     def spawn(
         self,
@@ -734,22 +865,19 @@ class RexBackend:
             label,
             "-c", cwd,
             "--focus=false",
+            "--keep-open",
             "--json",
+            "--", *self._launch_argv(runner, runner_args),
         ]
-        launch_line = shlex.join(["env", "DISABLE_AUTO_UPDATE=true", runner_binary(runner), *runner_args])
-        planned = [
-            win_cmd,
-            [self.bin, "send", "-b", "<block-id>", launch_line],
-            [self.bin, "send-key", "-b", "<block-id>", "enter"],
-        ]
-        if first_prompt:
-            planned.append([self.bin, "send", "-b", "<block-id>", first_prompt])
-            planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
-        if prompt:
-            planned.append([self.bin, "send", "-b", "<block-id>", prompt])
-            planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
 
         if dry_run:
+            planned = [
+                win_cmd,
+                [self.bin, "block", "rename", "<block-id>", name],
+            ]
+            for text in [t for t in (first_prompt, prompt) if t]:
+                planned.append([self.bin, "send", "-b", "<block-id>", "--", text])
+                planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
             return {
                 "host": "rex",
                 "status": "dry-run",
@@ -763,6 +891,7 @@ class RexBackend:
         self.ensure_available()
         if not session_id:
             raise BstackError("REX_BLOCK is not set; run inside Rex or pass --session <id>")
+        self._check_duplicate_in_session(session_id, label, name)
 
         created = _parse_json(_run(win_cmd).stdout, "rex window new")
         window_id = str(created.get("window_id") or "")
@@ -772,12 +901,7 @@ class RexBackend:
         block_id = str(block_ids[0])
         _run([self.bin, "block", "rename", block_id, name], check=False)
 
-        # Wait briefly for interactive shell prompt before launching runner
-        if self.send_delay_s > 0:
-            time.sleep(min(0.4, self.send_delay_s * 3))
-        self._send_line(block_id, launch_line)
-
-        ready_state = self._wait_for_startup(block_id)
+        ready_state = self._wait_for_startup(block_id, session_id)
         if ready_state == "blocked":
             return {
                 "host": "rex",
@@ -790,11 +914,16 @@ class RexBackend:
                 "runner": runner,
                 "note": "Runner paused on a trust/approval prompt; approve it directly in the Rex tab.",
             }
+        if ready_state != "ready":
+            raise BstackError(
+                f"Runner '{runner}' failed to reach ready state in Rex tab '{label}' ({ready_state})."
+            )
 
         if first_prompt:
             self.send(target=block_id, text=first_prompt, wait=True, timeout_ms=timeout_ms, workspace_id=session_id)
 
         final_status = "launched"
+        end_state = ""
         if prompt:
             res = self.send(
                 target=block_id,
@@ -804,9 +933,18 @@ class RexBackend:
                 report_file=report_file,
                 workspace_id=session_id,
             )
-            final_status = "completed" if wait and res.get("status") == "settled" else "launched"
+            if wait:
+                end_state = str(res.get("state") or "")
+                if end_state in ("idle", "done"):
+                    final_status = "completed"
+                elif end_state == "blocked":
+                    final_status = "blocked"
+                else:
+                    raise BstackError(
+                        f"Rex runner '{name}' ended in unexpected state '{end_state}' before completing."
+                    )
 
-        return {
+        out: dict[str, Any] = {
             "host": "rex",
             "status": final_status,
             "workspace_id": session_id,
@@ -816,6 +954,9 @@ class RexBackend:
             "name": name,
             "runner": runner,
         }
+        if end_state:
+            out["state"] = end_state
+        return out
 
     def open_coordinator(
         self,
@@ -831,22 +972,24 @@ class RexBackend:
     ) -> dict[str, Any]:
         ws_label = format_workspace_label(label)
         tab_label = format_tab_label(ws_label, "ctrl")
-        new_cmd = [self.bin, "new", ws_label, "-c", cwd, "--window", tab_label, "--json"]
-        launch_line = shlex.join(["env", "DISABLE_AUTO_UPDATE=true", runner_binary(runner), *runner_args])
         skill_cmd = skill_invocation(runner, "bstack-control", role)
-        planned = [
-            new_cmd,
-            [self.bin, "block", "rename", "<block-id>", name],
-            [self.bin, "send", "-b", "<block-id>", launch_line],
-            [self.bin, "send-key", "-b", "<block-id>", "enter"],
+        new_cmd = [
+            self.bin, "new", ws_label,
+            "-c", cwd,
+            "--window", tab_label,
+            "--keep-open",
+            "--json",
+            "--", *self._launch_argv(runner, runner_args),
         ]
-        if first_prompt:
-            planned.append([self.bin, "send", "-b", "<block-id>", first_prompt])
-            planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
-        planned.append([self.bin, "send", "-b", "<block-id>", skill_cmd])
-        planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
 
         if dry_run:
+            planned = [
+                new_cmd,
+                [self.bin, "block", "rename", "<block-id>", name],
+            ]
+            for text in [t for t in (first_prompt, skill_cmd) if t]:
+                planned.append([self.bin, "send", "-b", "<block-id>", "--", text])
+                planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
             return {
                 "host": "rex",
                 "status": "dry-run",
@@ -873,18 +1016,32 @@ class RexBackend:
         block_id = str(block_ids[0])
         _run([self.bin, "block", "rename", block_id, name], check=False)
 
-        if self.send_delay_s > 0:
-            time.sleep(min(0.4, self.send_delay_s * 3))
-        self._send_line(block_id, launch_line)
-        ready_state = self._wait_for_startup(block_id)
-        if ready_state != "blocked":
-            if first_prompt:
-                self.send(target=block_id, text=first_prompt, wait=True, workspace_id=session_id)
-            self._send_line(block_id, skill_cmd)
+        ready_state = self._wait_for_startup(block_id, session_id)
+        if ready_state == "blocked":
+            return {
+                "host": "rex",
+                "status": "blocked",
+                "workspace_id": session_id,
+                "tab_id": window_id,
+                "pane_id": block_id,
+                "label": ws_label,
+                "tab_label": tab_label,
+                "name": name,
+                "role": role,
+                "note": "Coordinator paused on a trust/approval prompt; approve it directly in Rex.",
+            }
+        if ready_state != "ready":
+            raise BstackError(
+                f"Coordinator '{name}' failed to reach ready state in Rex session '{ws_label}' ({ready_state})."
+            )
+
+        if first_prompt:
+            self.send(target=block_id, text=first_prompt, wait=True, workspace_id=session_id)
+        self._send_line(block_id, skill_cmd)
 
         return {
             "host": "rex",
-            "status": "blocked" if ready_state == "blocked" else "launched",
+            "status": "launched",
             "workspace_id": session_id,
             "tab_id": window_id,
             "pane_id": block_id,
@@ -896,17 +1053,17 @@ class RexBackend:
 
     def list_sessions(self, workspace_id: str = "", all_workspaces: bool = False) -> list[dict[str, str]]:
         self.ensure_available()
-        sessions_to_inspect: list[tuple[str, str]] = []
+        sessions_to_inspect: list[str] = []
         if all_workspaces:
             ls_data = _parse_json(_run([self.bin, "ls", "--json"]).stdout, "rex ls")
             for s in ls_data.get("sessions") or []:
                 if isinstance(s, dict) and s.get("session_id"):
-                    sessions_to_inspect.append((str(s["session_id"]), str(s.get("label") or "")))
+                    sessions_to_inspect.append(str(s["session_id"]))
         else:
-            sessions_to_inspect.append((workspace_id or self.env.get("REX_BLOCK", ""), ""))
+            sessions_to_inspect.append(workspace_id or self.env.get("REX_BLOCK", ""))
 
         items: list[dict[str, str]] = []
-        for sid, _slabel in sessions_to_inspect:
+        for sid in sessions_to_inspect:
             data = self._window_ls(sid)
             real_sid = str(data.get("session_id") or sid)
             for win in data.get("windows") or []:
@@ -914,15 +1071,19 @@ class RexBackend:
                     continue
                 win_id = str(win.get("window_id") or "")
                 win_label = str(win.get("label") or "")
-                block_id = str(win.get("focused_block_id") or "")
-                if not block_id:
-                    for layer in win.get("layers") or []:
-                        blks = layer.get("blocks") or []
-                        if blks and isinstance(blks[0], dict):
-                            block_id = str(blks[0].get("block_id") or "")
-                            break
+                blocks = self._iter_window_blocks(win)
+                block_id = str(win.get("focused_block_id") or "") or (
+                    str(blocks[0].get("block_id") or "") if blocks else ""
+                )
                 if not block_id:
                     continue
+
+                blk_label = ""
+                for blk in blocks:
+                    if str(blk.get("block_id") or "") == block_id:
+                        blk_label = str(blk.get("label") or "")
+                        break
+                display_name = blk_label if (blk_label and blk_label.lower() != "shell") else (win_label or block_id)
 
                 ps = self._block_program_status(block_id)
                 proc = self._block_process(block_id)
@@ -930,15 +1091,15 @@ class RexBackend:
                 if ps:
                     state = str(ps.get("state") or "unknown")
                     app = str(ps.get("effective_app") or ps.get("app") or fg or "unknown")
-                elif fg.lower() in SHELL_NAMES:
-                    state = "shell"
-                    app = fg
+                elif proc.get("last_exit") is not None:
+                    state = "exited"
+                    app = fg or "exited"
                 else:
                     state = "running" if fg else "unknown"
                     app = fg or "unknown"
 
                 items.append({
-                    "name": win_label or block_id,
+                    "name": display_name,
                     "label": win_label,
                     "runner": app,
                     "state": state,
@@ -963,22 +1124,27 @@ class RexBackend:
         block_id = resolved["block_id"]
         session_id = resolved["session_id"]
 
-        before_ps = self._block_program_status(block_id)
-        before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
-
-        self._send_line(block_id, text)
         if not wait:
+            self._send_line(block_id, text)
             return {"host": "rex", "target": block_id, "status": "sent"}
 
-        res = self._wait_block(
-            block_id=block_id,
-            session_id=session_id,
-            until="settled",
-            timeout_ms=timeout_ms,
-            report_file=report_file,
-            ignore_updated_at=before_updated,
-        )
-        return {"host": "rex", "target": block_id, "status": "settled", "state": res["state"]}
+        # Subscribe FIRST, then snapshot, then send — prevents missing fast turns
+        stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
+        try:
+            before_ps = self._block_program_status(block_id)
+            before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
+            self._send_line(block_id, text)
+            res = self._wait_on_stream(
+                stream=stream,
+                block_id=block_id,
+                until="settled",
+                timeout_ms=timeout_ms,
+                report_file=report_file,
+                ignore_updated_at=before_updated,
+            )
+            return {"host": "rex", "target": block_id, "status": "settled", "state": res["state"]}
+        finally:
+            stream.close()
 
     def wait(
         self,
@@ -991,32 +1157,37 @@ class RexBackend:
     ) -> dict[str, Any]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
-        return self._wait_block(
-            block_id=resolved["block_id"],
-            session_id=resolved["session_id"],
-            until=until,
-            timeout_ms=timeout_ms,
-            report_file=report_file,
-        )
+        block_id = resolved["block_id"]
+        session_id = resolved["session_id"]
+        stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
+        try:
+            return self._wait_on_stream(
+                stream=stream,
+                block_id=block_id,
+                until=until,
+                timeout_ms=timeout_ms,
+                report_file=report_file,
+            )
+        finally:
+            stream.close()
 
-    def _wait_block(
+    def _wait_on_stream(
         self,
         *,
+        stream: _RexEventStream,
         block_id: str,
-        session_id: str,
         until: str,
         timeout_ms: int | None = None,
         report_file: str = "",
         ignore_updated_at: str = "",
     ) -> dict[str, Any]:
-        valid = ("settled", "working", "idle", "done", "blocked", "error", "working-then-settled")
+        valid = ("settled", "working", "idle", "done", "blocked", "working-then-settled")
         if until not in valid:
             raise BstackError(f"Unsupported --until state '{until}'")
 
         deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         phase = "working" if until == "working-then-settled" else until
 
-        # Check current snapshot first (except when waiting after a freshly sent prompt)
         if not ignore_updated_at:
             cur = self._block_program_status(block_id)
             if cur:
@@ -1030,64 +1201,28 @@ class RexBackend:
                 elif phase == cur_state:
                     return {"host": "rex", "target": block_id, "state": cur_state}
 
-        ev_cmd = [self.bin, "events", "-s", session_id or block_id, "--json"]
-        proc = subprocess.Popen(
-            ev_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
-        )
         report_path = Path(report_file) if report_file else None
         last_report_sig: tuple[int, int] | None = None
         report_stable_since: float | None = None
-        saw_osc_status = False
 
-        try:
-            assert proc.stdout is not None
-            fd = proc.stdout.fileno()
-            while True:
-                now = time.monotonic()
-                if deadline is not None and now >= deadline:
-                    raise BstackError(f"Timed out waiting for Rex block '{block_id}' ({until})")
+        while True:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise BstackError(f"Timed out waiting for Rex block '{block_id}' ({until})")
 
-                poll_s = 0.5
-                if deadline is not None:
-                    poll_s = min(poll_s, max(0.05, deadline - now))
+            poll_s = 0.5 if deadline is None else min(0.5, max(0.05, deadline - now))
+            ev = stream.next_event(poll_s)
 
-                ready, _, _ = select.select([fd], [], [], poll_s)
-                if ready:
-                    line = proc.stdout.readline()
-                    if line == "":
-                        # Event stream ended; fall back to snapshot / report check
-                        if report_path and report_path.is_file() and report_path.stat().st_size > 0:
-                            return {"host": "rex", "target": block_id, "state": "done"}
-                        cur = self._block_program_status(block_id)
-                        if cur and str(cur.get("state") or "") in SETTLED_STATES:
-                            return {"host": "rex", "target": block_id, "state": str(cur["state"])}
-                        break
-
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-
-                    inner = ((ev.get("payload") or {}).get("event") or {})
-                    if inner.get("type") != "block_event":
-                        continue
-                    bpay = inner.get("payload") or {}
-                    if bpay.get("block_id") != block_id:
-                        continue
-
-                    ev_name = bpay.get("name")
-                    epay = bpay.get("payload") or {}
-
+            if ev is not None:
+                parsed = self._parse_block_event(ev, block_id)
+                if parsed:
+                    ev_name, epay = parsed
                     if ev_name == "program_status_changed":
                         rec = epay.get("record") or {}
                         st = str(rec.get("state") or "")
                         upd = str(rec.get("updated_at") or "")
                         if ignore_updated_at and upd == ignore_updated_at:
                             continue
-                        saw_osc_status = True
                         if phase == "working":
                             if st == "working":
                                 if until == "working":
@@ -1098,45 +1233,40 @@ class RexBackend:
                                 return {"host": "rex", "target": block_id, "state": st}
                         elif st == phase:
                             return {"host": "rex", "target": block_id, "state": st}
-
                     elif ev_name == "child_exited":
                         return {"host": "rex", "target": block_id, "state": "exited"}
 
-                    elif ev_name == "process_changed":
-                        fg = str((epay.get("foreground") or {}).get("name") or "").lower()
-                        if fg in SHELL_NAMES and phase in ("settled", "done", "idle"):
-                            return {"host": "rex", "target": block_id, "state": "exited"}
+            elif stream.eof:
+                if report_path and report_path.is_file() and report_path.stat().st_size > 0:
+                    return {"host": "rex", "target": block_id, "state": "done"}
+                cur = self._block_program_status(block_id)
+                if cur and str(cur.get("state") or "") in SETTLED_STATES:
+                    return {"host": "rex", "target": block_id, "state": str(cur["state"])}
+                err = stream.stderr_text()
+                detail = f": {err}" if err else ""
+                raise BstackError(f"Rex event stream ended before block '{block_id}' reached '{until}'{detail}")
 
-                # Fallback for runners without OSC 7501 when waiting on a report file
-                if report_path and not saw_osc_status and phase in ("settled", "done"):
-                    if report_path.is_file():
-                        st_info = report_path.stat()
-                        if st_info.st_size > 0:
-                            sig = (st_info.st_size, st_info.st_mtime_ns)
-                            if sig == last_report_sig:
-                                if (
-                                    report_stable_since is not None
-                                    and (time.monotonic() - report_stable_since) >= self.report_settle_s
-                                ):
-                                    return {"host": "rex", "target": block_id, "state": "done"}
-                            else:
-                                last_report_sig = sig
-                                report_stable_since = time.monotonic()
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-
-        raise BstackError(f"Rex event stream ended before block '{block_id}' reached '{until}'")
+            # Secondary completion check via report file (works even if OSC 7501 is absent or quiet)
+            if report_path and phase in ("settled", "done"):
+                if report_path.is_file():
+                    st_info = report_path.stat()
+                    if st_info.st_size > 0:
+                        sig = (st_info.st_size, st_info.st_mtime_ns)
+                        if sig == last_report_sig:
+                            if (
+                                report_stable_since is not None
+                                and (time.monotonic() - report_stable_since) >= self.report_settle_s
+                            ):
+                                return {"host": "rex", "target": block_id, "state": "done"}
+                        else:
+                            last_report_sig = sig
+                            report_stable_since = time.monotonic()
 
     def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
         del mode
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
-        out = _run([self.bin, "capture", "-b", resolved["block_id"], "--trim", "--unwrap"]).stdout
+        out = self._capture_text(resolved["block_id"])
         all_lines = out.splitlines()
         if lines > 0 and len(all_lines) > lines:
             return "\n".join(all_lines[-lines:]) + "\n"
@@ -1167,9 +1297,9 @@ def get_backend(host: str = "auto", env: dict[str, str] | None = None) -> HerdrB
 def format_list_table(items: list[dict[str, str]]) -> str:
     if not items:
         return "(no live sessions)"
-    headers = ("NAME", "RUNNER", "STATE", "PANE", "TAB")
+    headers = ("NAME", "TAB", "RUNNER", "STATE", "PANE")
     rows = [
-        (i["name"], i["runner"], i["state"], i["pane_id"], i["tab_id"])
+        (i["name"], i["label"], i["runner"], i["state"], i["pane_id"])
         for i in items
     ]
     widths = [max(len(headers[c]), *(len(r[c]) for r in rows)) for c in range(len(headers))]

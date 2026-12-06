@@ -24,8 +24,11 @@ Inside Herdr or Rex (`HERDR_ENV=1` or `REX_BLOCK`), launch cross-family reviewer
 `bstack-review`
 ([agent-environment.md](../../agents/agent-environment.md#dispatching-cross-family-tasks-and-reviews)),
 which validates the pinned `base..candidate` range, exports inputs outside the repo, opens
-a background tab, and verifies `git status --porcelain`, `HEAD`, and `<out-dir>/report.md`.
-Outside Herdr and Rex, perform the same pinned export and post-run checks manually.
+a background tab (`rev:<model>:<topic>`), and verifies `git status --porcelain`, `HEAD`,
+and `<out-dir>/report.md`. If `bstack-review` exits `2` (`status=blocked` on a trust or
+approval dialog), ask the owner to approve the dialog in that tab and then run the
+printed `next_action` command (never send keys to bypass it). Outside Herdr and Rex,
+perform the same pinned export and post-run checks manually.
 
 ## Review criteria and report structure
 

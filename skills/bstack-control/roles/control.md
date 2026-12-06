@@ -18,8 +18,8 @@ control session there instead of running it here:
 2. **Open it**: derive `<project>` by stripping a trailing `_workspace` (or `-workspace`)
    suffix from `<path>`'s basename, then follow
    [../references/host.md](../references/host.md), "Open a coordinator", with `<path>` as
-   the directory, workspace/session label `<project>`, agent name `<project>-control`
-   (lowercase, at most 32 characters), and the role `control`.
+   the directory, workspace/session label `<project>`, default coordinator name
+   `ctrl-<project>` (tab `ctrl:<project>`), and the role `control`.
 
 The new control session checks the project's layout itself (Start, step 2).
 

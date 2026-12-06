@@ -303,7 +303,12 @@ class TestBstackReview(unittest.TestCase):
             out_dir = tmp_path / "out"
             log_file = tmp_path / "rex.log"
             mock_rex = make_mock_rex(
-                tmp_path / "mock-rex", log_file, emit_osc=True, write_report=out_dir / "report.md"
+                tmp_path / "mock-rex",
+                log_file,
+                emit_osc=True,
+                stay_open=True,
+                write_report=out_dir / "report.md",
+                existing_windows=[],
             )
             base, cand = make_test_repo(repo)
 
@@ -322,15 +327,55 @@ class TestBstackReview(unittest.TestCase):
                     "REX_BIN": str(mock_rex),
                     "REX_BLOCK": "block:b0",
                     "BSTACK_REX_SEND_DELAY": "0",
+                    "BSTACK_REX_PASTE_SETTLE_SEC": "0",
                 },
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("status=completed", res.stdout)
             self.assertIn("host=rex", res.stdout)
-            self.assertIn(f"agent_name=rev-agy-{cand[:8]}", res.stdout)
+            self.assertIn("agent_name=rev-neon-main", res.stdout)
             self.assertIn("git_status_verified=unchanged", res.stdout)
             self.assertTrue((out_dir / "diff.patch").is_file())
             self.assertIn("DISABLE_AUTO_UPDATE=true", log_file.read_text(encoding="utf-8"))
+
+    def test_rex_review_returns_exit_2_with_next_action_when_blocked(self) -> None:
+        from test_bstack_host import make_mock_rex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            out_dir = tmp_path / "out"
+            log_file = tmp_path / "rex.log"
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                log_file,
+                emit_osc=False,
+                capture_text="Adding a new directory:\nIs this a directory you created or one you trust?\n",
+                existing_windows=[],
+            )
+            base, cand = make_test_repo(repo)
+
+            res = self.run_review(
+                [
+                    "--host", "rex",
+                    "--session", "session:s1",
+                    "--runner", "claude",
+                    "--model", "opus",
+                    "--effort", "xhigh",
+                    "--range", f"{base}..{cand}",
+                    "--repo", str(repo),
+                    "--out-dir", str(out_dir),
+                ],
+                env={
+                    "REX_BIN": str(mock_rex),
+                    "REX_BLOCK": "block:b0",
+                    "BSTACK_REX_SEND_DELAY": "0",
+                },
+            )
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("status=blocked", res.stderr)
+            self.assertIn("next_action=", res.stderr)
+            self.assertIn("bstack-host send rev-opus-main", res.stderr)
 
 
 if __name__ == "__main__":

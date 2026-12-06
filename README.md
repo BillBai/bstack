@@ -37,7 +37,7 @@ Because the skill directories are symlinked directly to `~/Workspace/bstack/skil
   codex plugin add bstack@bstack
   ```
 
-Pick either `install.sh` symlinks or plugin installation per agent, not both, to avoid duplicate skill entries.
+Pick either `install.sh` symlinks or plugin installation per agent, not both, to avoid duplicate skill entries. Note: `/bstack-control`, `/bstack-imp-crew`, and `/bstack-drive` invoke `bstack-host` on `PATH`, so run `./install.sh` (or add `scripts/` to `PATH`) even if you install skills via a plugin manager.
 
 ## Skills
 

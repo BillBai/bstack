@@ -16,7 +16,7 @@ When the cwd holds no `projects.md`, set the chief workspace up first:
    the files.
 3. **The cwd is elsewhere**, for example a project's main checkout: create the directory,
    then open the chief there ([../references/host.md](../references/host.md), "Open a
-   coordinator"): label `chief`, agent name `chief`, role `chief`.
+   coordinator"): label `chief`, default name `ctrl-chief` (tab `ctrl:chief`), role `chief`.
 
 ## Start
 
@@ -73,7 +73,7 @@ control session.
 When the owner asks, or a refresh finds a project in `projects.md` whose control session
 is not running, offer to open it ([../references/host.md](../references/host.md), "Open a
 coordinator"), with the project's `<project>_workspace` path as the directory, the label
-`<project>`, the agent name `<project>-control`, and the role `control`.
+`<project>`, default name `ctrl-<project>` (tab `ctrl:<project>`), and the role `control`.
 
 ## Documents
 

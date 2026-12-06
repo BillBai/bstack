@@ -34,9 +34,9 @@ only a built-in subagent:
      ticket `Comments` (`Implemented by <runner>/<model>`), commit on its branch, and
      write a brief summary (status, changes, tests, any pending decisions) to
      `<scratch-dir>/t<NN>.md` outside the repo.
-4. **Monitor, explain, and relay.** Watch external tabs (`bstack-host wait <name>` in
-   active harnesses; `bstack-host list` / `read` on demand in pull harnesses) while doing
-   local work. When a helper needs input or produces dense output, alert the owner with the
+4. **Monitor, explain, and relay.** Watch external tabs
+   (`bstack-host wait <name> --until working-then-settled` in active harnesses;
+   `bstack-host list` / `read` on demand in pull harnesses) while doing local work. When a helper needs input or produces dense output, alert the owner with the
    tab name and explain what it is saying in plain language against `git diff` and
    `spec.md`. Relay owner instructions via `bstack-host send`; never make design decisions
    on the owner's behalf.

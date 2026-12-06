@@ -170,20 +170,23 @@ for skill_path in "${SKILLS_SRC_DIR}"/*; do
   done
 done
 
-# Warn if renamed legacy skill symlinks pointing to this repo are still present.
-if [[ "${MODE}" == "install" || "${MODE}" == "check" ]]; then
-  for legacy_skill in implement-crew talk-to; do
-    for target_root in "${TARGET_ROOTS[@]}"; do
-      legacy_dest="${target_root}/${legacy_skill}"
-      if [[ -L "${legacy_dest}" ]]; then
-        legacy_target="$(readlink "${legacy_dest}")"
-        if [[ "${legacy_target}" == "${SKILLS_SRC_DIR}/${legacy_skill}" ]]; then
+# Warn on (or uninstall) renamed legacy skill symlinks pointing to this repo.
+for legacy_skill in implement-crew talk-to; do
+  for target_root in "${TARGET_ROOTS[@]}"; do
+    legacy_dest="${target_root}/${legacy_skill}"
+    if [[ -L "${legacy_dest}" ]]; then
+      legacy_target="$(readlink "${legacy_dest}")"
+      if [[ "${legacy_target}" == "${SKILLS_SRC_DIR}/${legacy_skill}" ]]; then
+        if [[ "${MODE}" == "uninstall" ]]; then
+          run_cmd rm "${legacy_dest}"
+          echo "[removed] ${legacy_dest}"
+        else
           echo "[warn] stale legacy symlink ${legacy_dest} -> ${legacy_target}; remove it with: rm \"${legacy_dest}\""
         fi
       fi
-    done
+    fi
   done
-fi
+done
 
 if [[ -d "${SCRIPTS_SRC_DIR}" ]]; then
   HAS_SCRIPTS=0

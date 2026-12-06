@@ -35,8 +35,9 @@ Let each side play to its strengths:
    before broad design forks or risky/irreversible actions (deletes, `git commit`/`push`,
    dependency changes). Send via `bstack-host send <name> "<prompt>"` (or `--wait` in
    active harnesses).
-4. **Unpack, verify, and steer.** When the worker settles (`bstack-host wait <name>` in
-   active harnesses), read both its output (`bstack-host read <name> --lines 40` or scratch
+4. **Unpack, verify, and steer.** When the worker settles
+   (`bstack-host wait <name> --until working-then-settled` or `bstack-host send ... --wait`
+   in active harnesses), read both its output (`bstack-host read <name> --lines 40` or scratch
    report) and real `git status` / `git diff`. Explain clearly in the owner's language what
    actually changed or was found, what was verified (or not), and any open choice or
    blocker (with the tab name). If the worker stalled halfway or drifted, nudge it; if it

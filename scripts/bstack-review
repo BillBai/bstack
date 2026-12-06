@@ -41,6 +41,18 @@ def _resolve_repo(repo_arg: str) -> Path:
     return Path(res.stdout.strip())
 
 
+def _branch_topic(repo: Path, fallback: str) -> str:
+    branch = _git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False).strip()
+    if not branch:
+        return fallback
+    for prefix in ("feat/", "fix/", "refactor/", "chore/", "docs/", "perf/", "test/"):
+        if branch.startswith(prefix) and len(branch) > len(prefix):
+            branch = branch[len(prefix) :]
+            break
+    cleaned = branch.replace("/", "-").strip("-")
+    return cleaned or fallback
+
+
 def _is_inside(path: Path, parent: Path) -> bool:
     p = os.path.realpath(path)
     r = os.path.realpath(parent)
@@ -160,11 +172,13 @@ def main(argv: list[str]) -> int:
                 f"Base commit {base_sha[:12]} is not an ancestor of candidate {cand_sha[:12]}"
             )
 
-        label = lib.format_tab_label(args.label or f"{args.runner}-{cand_sha[:8]}", "rev")
+        short_model = lib.short_model_name(args.model, args.runner)
+        topic = args.label if args.label else f"{short_model}:{_branch_topic(repo_dir, cand_sha[:8])}"
+        label = lib.format_tab_label(topic, "rev")
         agent_name = (
             lib.validate_agent_name(args.agent_name)
             if args.agent_name
-            else lib.sanitize_agent_name(label, f"rev-{args.runner}")
+            else lib.sanitize_agent_name(label, f"rev-{short_model}")
         )
 
         if args.out_dir:
@@ -284,7 +298,21 @@ def main(argv: list[str]) -> int:
             dry_run=False,
         )
 
-        if args.no_wait or res.get("status") == "blocked":
+        if res.get("status") == "blocked":
+            print("status=blocked", file=sys.stderr)
+            print(f"host={host}", file=sys.stderr)
+            print(f"label={label}", file=sys.stderr)
+            print(f"agent_name={agent_name}", file=sys.stderr)
+            print(f"pane_id={res.get('pane_id', '')}", file=sys.stderr)
+            print(f"report_path={report_path}", file=sys.stderr)
+            print(
+                f"next_action=Approve the trust/approval dialog in tab '{label}', then run: "
+                f"bstack-host send {agent_name} {delivery!r} --wait --report-file {report_path}",
+                file=sys.stderr,
+            )
+            return 2
+
+        if args.no_wait:
             print(f"status={res.get('status', 'launched')}")
             print(f"host={host}")
             print(f"repo={repo_dir}")
@@ -293,6 +321,7 @@ def main(argv: list[str]) -> int:
             print(f"before_head={before_head}")
             print(f"out_dir={out_dir}")
             print(f"report_path={report_path}")
+            print(f"label={label}")
             print(f"agent_name={agent_name}")
             print(f"pane_id={res.get('pane_id', '')}")
             return 0

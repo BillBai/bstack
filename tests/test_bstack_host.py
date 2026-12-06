@@ -14,7 +14,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 HOST_SCRIPT = REPO_ROOT / "scripts" / "bstack-host"
 
 
-def make_mock_rex(path: Path, log_file: Path, *, emit_osc: bool = True, write_report: Path | None = None) -> Path:
+def make_mock_rex(
+    path: Path,
+    log_file: Path,
+    *,
+    emit_osc: bool = True,
+    write_report: Path | None = None,
+    stay_open: bool = False,
+    capture_text: str = "line1\nline2\nready prompt",
+    last_exit: int | None = None,
+    existing_windows: list[dict] | None = None,
+) -> Path:
+    wins = existing_windows if existing_windows is not None else [
+        {
+            "window_id": "window:w2",
+            "label": "work:worker",
+            "focused_block_id": "block:b2",
+            "layers": [{"blocks": [{"block_id": "block:b2", "label": "work-worker"}]}],
+        }
+    ]
     script = f"""#!/usr/bin/env python3
 import json, sys, time
 from pathlib import Path
@@ -38,15 +56,7 @@ if args[:2] == ["window", "new"]:
     sys.exit(0)
 
 if args[:2] == ["window", "ls"]:
-    print(json.dumps({{
-        "session_id": "session:s1",
-        "windows": [{{
-            "window_id": "window:w2",
-            "label": "worker",
-            "focused_block_id": "block:b2",
-            "layers": [{{"blocks": [{{"block_id": "block:b2", "label": "worker"}}]}}],
-        }}],
-    }}))
+    print(json.dumps({{"session_id": "session:s1", "windows": {wins!r}}}))
     sys.exit(0)
 
 if args[:2] == ["block", "rename"]:
@@ -60,13 +70,13 @@ if args[:2] == ["block", "call"]:
         else:
             print(json.dumps({{"records": []}}))
     elif method == "process":
-        print(json.dumps({{"foreground": {{"name": "agy", "pid": 123}}}}))
+        print(json.dumps({{"last_exit": {last_exit!r}, "foreground": {{"name": "agy", "pid": 123}}}}))
     elif method == "modes":
         print(json.dumps({{"modes": [{{"name": "bracketed_paste", "set": True}}]}}))
     sys.exit(0)
 
 if args[:1] == ["capture"]:
-    print("line1\\nline2\\nready prompt")
+    print({capture_text!r})
     sys.exit(0)
 
 if args[:1] in (["send"], ["send-key"]):
@@ -75,10 +85,12 @@ if args[:1] in (["send"], ["send-key"]):
 if args[:1] == ["events"]:
     report = {str(write_report) if write_report else None!r}
     if {emit_osc!r}:
+        if report:
+            Path(report).write_text("## Blockers\\n\\nNone.\\n", encoding="utf-8")
+        # Write both working and done in a single burst without closing (proves B1 fix)
+        burst = ""
         for st, ts in [("working", "t1"), ("done", "t2")]:
-            if st == "done" and report:
-                Path(report).write_text("## Blockers\\n\\nNone.\\n", encoding="utf-8")
-            print(json.dumps({{
+            burst += json.dumps({{
                 "type": "session_event",
                 "payload": {{
                     "session_id": "session:s1",
@@ -92,8 +104,11 @@ if args[:1] == ["events"]:
                         }},
                     }},
                 }},
-            }}), flush=True)
-            time.sleep(0.02)
+            }}) + "\\n"
+        sys.stdout.write(burst)
+        sys.stdout.flush()
+        if {stay_open!r}:
+            time.sleep(5)
     else:
         if report:
             Path(report).write_text("## Blockers\\n\\nNone.\\n", encoding="utf-8")
@@ -113,7 +128,10 @@ sys.exit(9)
 
 class TestBstackHost(unittest.TestCase):
     def run_host(self, args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-        clean = {k: v for k, v in os.environ.items() if k not in ("HERDR_ENV", "HERDR_WORKSPACE_ID", "REX_BLOCK", "BSTACK_HOST")}
+        clean = {
+            k: v for k, v in os.environ.items()
+            if k not in ("HERDR_ENV", "HERDR_WORKSPACE_ID", "REX_BLOCK", "BSTACK_HOST")
+        }
         clean.update(env)
         return subprocess.run([str(HOST_SCRIPT), *args], capture_output=True, text=True, env=clean, check=False)
 
@@ -134,15 +152,19 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("host=rex", r_rex.stdout)
             self.assertIn("workspace_id=session:s1", r_rex.stdout)
 
-    def test_rex_spawn_list_wait_read_close(self) -> None:
+    def test_rex_spawn_burst_wait_list_read_close_and_dash_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             log_file = tmp_path / "rex.log"
-            mock_rex = make_mock_rex(tmp_path / "mock-rex", log_file, emit_osc=True)
+            # stay_open=True with empty existing_windows proves B1 burst + duplicate check
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", log_file, emit_osc=True, stay_open=True, existing_windows=[]
+            )
             env = {
                 "REX_BLOCK": "block:b0",
                 "REX_BIN": str(mock_rex),
                 "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
             }
 
             sp = self.run_host(
@@ -154,8 +176,9 @@ class TestBstackHost(unittest.TestCase):
                     "--runner", "codex",
                     "--model", "gpt-6.2-astra",
                     "--effort", "xhigh",
-                    "--prompt", "Read brief.md",
+                    "--prompt", "- fix the bug",
                     "--wait",
+                    "--timeout", "3000",
                 ],
                 env,
             )
@@ -166,27 +189,103 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("status=completed", sp.stdout)
             calls = log_file.read_text(encoding="utf-8")
             self.assertIn("DISABLE_AUTO_UPDATE=true", calls)
-            self.assertIn("gpt-6.2-astra", calls)
+            self.assertIn("--keep-open", calls)
+            self.assertIn('"--", "- fix the bug"', calls)
             self.assertIn('"rename", "block:b2", "work-worker"', calls)
 
-            ls = self.run_host(["list"], env)
+            # Now test list/read/close with the created window present
+            mock_rex_after = make_mock_rex(tmp_path / "mock-rex2", tmp_path / "rex2.log", emit_osc=True)
+            env2 = {**env, "REX_BIN": str(mock_rex_after)}
+            ls = self.run_host(["list"], env2)
             self.assertEqual(ls.returncode, 0, ls.stderr)
-            self.assertIn("worker", ls.stdout)
-            self.assertIn("antigravity", ls.stdout)
+            self.assertIn("work-worker", ls.stdout)
+            self.assertIn("work:worker", ls.stdout)
 
-            rd = self.run_host(["read", "worker", "--lines", "2"], env)
+            rd = self.run_host(["read", "work-worker", "--lines", "2"], env2)
             self.assertEqual(rd.returncode, 0, rd.stderr)
             self.assertIn("ready prompt", rd.stdout)
 
-            cl = self.run_host(["close", "worker"], env)
+            cl = self.run_host(["close", "work-worker"], env2)
             self.assertEqual(cl.returncode, 0, cl.stderr)
             self.assertIn("closed=window:w2", cl.stdout)
+
+    def test_rex_startup_detects_claude_add_dir_trust_dialog_and_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "rex.log"
+            trust_screen = (
+                "Adding a new directory:\n/private/tmp/bstack-review.abc\n"
+                "Is this a directory you created or one you trust?\nYes, add it\n"
+            )
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                log_file,
+                emit_osc=False,
+                capture_text=trust_screen,
+                existing_windows=[],
+            )
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+            }
+            sp = self.run_host(
+                [
+                    "spawn",
+                    "--type", "rev",
+                    "--cwd", str(tmp_path),
+                    "--label", "opus:demo",
+                    "--runner", "claude",
+                    "--model", "opus",
+                    "--effort", "xhigh",
+                    "--prompt", "Read prompt.md",
+                ],
+                env,
+            )
+            self.assertEqual(sp.returncode, 2, sp.stdout + sp.stderr)
+            self.assertIn("status=blocked", sp.stdout)
+            # Must NEVER send keys or prompt into the trust dialog
+            calls = log_file.read_text(encoding="utf-8")
+            self.assertNotIn('"send"', calls)
+            self.assertNotIn('"send-key"', calls)
+
+    def test_rex_startup_fails_closed_on_immediate_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "rex.log"
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", log_file, emit_osc=False, last_exit=127, existing_windows=[]
+            )
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+            }
+            sp = self.run_host(
+                [
+                    "spawn",
+                    "--type", "work",
+                    "--cwd", str(tmp_path),
+                    "--label", "broken",
+                    "--runner", "agy",
+                    "--model", "gemini-4-neon",
+                    "--effort", "high",
+                    "--prompt", "Read brief.md",
+                ],
+                env,
+            )
+            self.assertEqual(sp.returncode, 1)
+            self.assertIn("exited", sp.stderr)
+            self.assertNotIn('"send"', log_file.read_text(encoding="utf-8"))
 
     def test_rex_report_file_fallback_without_osc_7501(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             report = tmp_path / "report.md"
-            mock_rex = make_mock_rex(tmp_path / "mock-rex", tmp_path / "rex.log", emit_osc=False, write_report=report)
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", tmp_path / "rex.log", emit_osc=False, write_report=report
+            )
             env = {
                 "REX_BLOCK": "block:b0",
                 "REX_BIN": str(mock_rex),
@@ -194,7 +293,7 @@ class TestBstackHost(unittest.TestCase):
                 "BSTACK_REPORT_SETTLE_SEC": "0.05",
             }
             res = self.run_host(
-                ["wait", "worker", "--until", "settled", "--report-file", str(report), "--timeout", "3000"],
+                ["wait", "work-worker", "--until", "settled", "--report-file", str(report), "--timeout", "3000"],
                 env,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
