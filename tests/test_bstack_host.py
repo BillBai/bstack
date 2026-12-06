@@ -213,7 +213,7 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("--interactive", calls)
             self.assertIn("--keep-open", calls)
             self.assertIn('"--", "- fix the bug"', calls)
-            self.assertIn('"rename", "block:b2", "work-worker"', calls)
+            self.assertIn('"rename", "-s", "block:b0", "block:b2", "work-worker"', calls)
 
             # Now test list/read/close with the created window present
             mock_rex_after = make_mock_rex(tmp_path / "mock-rex2", tmp_path / "rex2.log", emit_osc=True)

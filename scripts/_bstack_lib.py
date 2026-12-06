@@ -824,8 +824,8 @@ class RexBackend:
         cmd = [self.bin, "window", "ls", *self._session_arg(session_id), "--json"]
         return _parse_json(_run(cmd).stdout, "rex window ls")
 
-    def _block_program_status(self, block_id: str) -> dict[str, Any] | None:
-        res = _run([self.bin, "block", "call", "-b", block_id, "program_status"], check=False)
+    def _block_program_status(self, block_id: str, session_id: str = "") -> dict[str, Any] | None:
+        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "program_status"], check=False)
         if res.returncode != 0 or not res.stdout.strip():
             return None
         try:
@@ -834,8 +834,8 @@ class RexBackend:
         except json.JSONDecodeError:
             return None
 
-    def _block_process(self, block_id: str) -> dict[str, Any]:
-        res = _run([self.bin, "block", "call", "-b", block_id, "process"], check=False)
+    def _block_process(self, block_id: str, session_id: str = "") -> dict[str, Any]:
+        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "process"], check=False)
         if res.returncode != 0 or not res.stdout.strip():
             return {}
         try:
@@ -844,8 +844,8 @@ class RexBackend:
         except json.JSONDecodeError:
             return {}
 
-    def _block_bracketed_paste(self, block_id: str) -> bool:
-        res = _run([self.bin, "block", "call", "-b", block_id, "modes"], check=False)
+    def _block_bracketed_paste(self, block_id: str, session_id: str = "") -> bool:
+        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "modes"], check=False)
         if res.returncode != 0 or not res.stdout.strip():
             return False
         try:
@@ -856,11 +856,11 @@ class RexBackend:
             pass
         return False
 
-    def _capture_text(self, block_id: str) -> str:
-        return _run([self.bin, "capture", "-b", block_id, "--trim", "--unwrap"], check=False).stdout
+    def _capture_text(self, block_id: str, session_id: str = "") -> str:
+        return _run([self.bin, "capture", *self._session_arg(session_id), "-b", block_id, "--trim", "--unwrap"], check=False).stdout
 
-    def _capture_dialog_tail(self, block_id: str, lines: int = 25) -> str:
-        raw = self._capture_text(block_id)
+    def _capture_dialog_tail(self, block_id: str, session_id: str = "", lines: int = 25) -> str:
+        raw = self._capture_text(block_id, session_id)
         return "\n".join(raw.splitlines()[-lines:])
 
     def _iter_window_blocks(self, win: dict[str, Any]) -> list[dict[str, Any]]:
@@ -940,11 +940,12 @@ class RexBackend:
                 if blabel and blabel.lower() == name.lower():
                     raise BstackError(f"Rex pane/agent '{name}' already exists in this session.")
 
-    def _send_line(self, block_id: str, text: str) -> None:
-        _run([self.bin, "send", "-b", block_id, "--", text])
+    def _send_line(self, block_id: str, text: str, session_id: str = "") -> None:
+        s_args = self._session_arg(session_id)
+        _run([self.bin, "send", *s_args, "-b", block_id, "--", text])
         if self.send_delay_s > 0:
             time.sleep(self.send_delay_s)
-        _run([self.bin, "send-key", "-b", block_id, "enter"])
+        _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
 
     def _parse_block_event(self, ev: dict[str, Any], block_id: str) -> tuple[str, dict[str, Any]] | None:
         inner = (ev.get("payload") or {}).get("event") or {}
@@ -973,30 +974,30 @@ class RexBackend:
                         ev_name, epay = parsed
                         if ev_name == "child_exited":
                             code = epay.get("exit_code")
-                            tail = "\n".join(self._capture_text(block_id).splitlines()[-5:])
+                            tail = "\n".join(self._capture_text(block_id, session_id).splitlines()[-5:])
                             return "exited", f"exit_code={code}" + (f"\n{tail}" if tail else "")
                         if ev_name == "program_status_changed":
                             st = str((epay.get("record") or {}).get("state") or "")
                             if st == "blocked":
                                 return "blocked", "program_status=blocked"
                             if st in ("idle", "done"):
-                                if TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id)):
+                                if TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)):
                                     return "blocked", "trust/approval dialog detected"
                                 return "ready", ""
 
                 # 2. Check process exit (fail closed on immediate crash / missing binary)
-                proc = self._block_process(block_id)
+                proc = self._block_process(block_id, session_id)
                 if proc.get("last_exit") is not None:
-                    tail = "\n".join(self._capture_text(block_id).splitlines()[-5:])
+                    tail = "\n".join(self._capture_text(block_id, session_id).splitlines()[-5:])
                     return "exited", f"last_exit={proc.get('last_exit')}" + (f"\n{tail}" if tail else "")
 
                 # 3. Check bottom dialog region for trust/approval prompts before accepting any ready signal
-                cap = self._capture_dialog_tail(block_id)
+                cap = self._capture_dialog_tail(block_id, session_id)
                 if TRUST_DIALOG_RE.search(cap):
                     return "blocked", "trust/approval dialog detected"
 
                 # 4. Positive OSC 7501 signal
-                status = self._block_program_status(block_id)
+                status = self._block_program_status(block_id, session_id)
                 if status:
                     st = str(status.get("state") or "")
                     if st == "blocked":
@@ -1006,7 +1007,7 @@ class RexBackend:
 
                 # 5. Bracketed-paste TUI fallback only for runners without native OSC 7501 ready
                 if not require_osc:
-                    if self._block_bracketed_paste(block_id) and cap.strip():
+                    if self._block_bracketed_paste(block_id, session_id) and cap.strip():
                         if paste_seen_at is None:
                             paste_seen_at = time.monotonic()
                         elif (time.monotonic() - paste_seen_at) >= self.paste_settle_s:
@@ -1052,13 +1053,14 @@ class RexBackend:
         ]
 
         if dry_run:
+            s_args = self._session_arg(session_id)
             planned = [
                 win_cmd,
-                [self.bin, "block", "rename", "<block-id>", name],
+                [self.bin, "block", "rename", *s_args, "<block-id>", name],
             ]
             for text in [t for t in (first_prompt, prompt) if t]:
-                planned.append([self.bin, "send", "-b", "<block-id>", "--", text])
-                planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
+                planned.append([self.bin, "send", *s_args, "-b", "<block-id>", "--", text])
+                planned.append([self.bin, "send-key", *s_args, "-b", "<block-id>", "enter"])
             return {
                 "host": "rex",
                 "status": "dry-run",
@@ -1080,7 +1082,7 @@ class RexBackend:
         if not window_id or not block_ids:
             raise BstackError(f"Failed to parse window_id/block_ids from rex window new: {created}")
         block_id = str(block_ids[0])
-        _run([self.bin, "block", "rename", block_id, name], check=False)
+        _run([self.bin, "block", "rename", *self._session_arg(session_id), block_id, name], check=False)
 
         ready_state, ready_detail = self._wait_for_startup(block_id, session_id, runner)
         if ready_state == "blocked":
@@ -1103,7 +1105,7 @@ class RexBackend:
             )
 
         if first_prompt:
-            fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id) is not None
+            fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id, session_id) is not None
             fp_res = self._send_to_block(
                 block_id=block_id,
                 session_id=session_id,
@@ -1195,11 +1197,11 @@ class RexBackend:
         if dry_run:
             planned = [
                 new_cmd,
-                [self.bin, "block", "rename", "<block-id>", name],
+                [self.bin, "block", "rename", "-s", "<session-id>", "<block-id>", name],
             ]
             for text in [t for t in (first_prompt, skill_cmd) if t]:
-                planned.append([self.bin, "send", "-b", "<block-id>", "--", text])
-                planned.append([self.bin, "send-key", "-b", "<block-id>", "enter"])
+                planned.append([self.bin, "send", "-s", "<session-id>", "-b", "<block-id>", "--", text])
+                planned.append([self.bin, "send-key", "-s", "<session-id>", "-b", "<block-id>", "enter"])
             return {
                 "host": "rex",
                 "status": "dry-run",
@@ -1224,7 +1226,7 @@ class RexBackend:
         if not session_id or not block_ids:
             raise BstackError(f"Failed to parse session_id/block_ids from rex new: {created}")
         block_id = str(block_ids[0])
-        _run([self.bin, "block", "rename", block_id, name], check=False)
+        _run([self.bin, "block", "rename", "-s", session_id, block_id, name], check=False)
 
         ready_state, ready_detail = self._wait_for_startup(block_id, session_id, runner)
         if ready_state == "blocked":
@@ -1248,7 +1250,7 @@ class RexBackend:
             )
 
         if first_prompt:
-            fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id) is not None
+            fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id, session_id) is not None
             fp_res = self._send_to_block(
                 block_id=block_id,
                 session_id=session_id,
@@ -1330,8 +1332,8 @@ class RexBackend:
                     blk_label = str(blk.get("label") or "")
                     display_name = blk_label if (blk_label and blk_label.lower() != "shell") else (win_label or block_id)
 
-                    ps = self._block_program_status(block_id)
-                    proc = self._block_process(block_id)
+                    ps = self._block_program_status(block_id, real_sid)
+                    proc = self._block_process(block_id, real_sid)
                     fg = str((proc.get("foreground") or {}).get("name") or "")
                     if ps:
                         state = str(ps.get("state") or "unknown")
@@ -1354,15 +1356,15 @@ class RexBackend:
                     })
         return items
 
-    def _is_blocked(self, block_id: str) -> bool:
-        ps = self._block_program_status(block_id)
+    def _is_blocked(self, block_id: str, session_id: str = "") -> bool:
+        ps = self._block_program_status(block_id, session_id)
         if ps:
             st = str(ps.get("state") or "")
             if st == "blocked":
                 return True
             if st in ("idle", "done", "working"):
                 return False
-        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id)))
+        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)))
 
     def _send_to_block(
         self,
@@ -1374,7 +1376,7 @@ class RexBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
     ) -> dict[str, Any]:
-        if self._is_blocked(block_id):
+        if self._is_blocked(block_id, session_id):
             return {
                 "host": "rex",
                 "target": block_id,
@@ -1385,18 +1387,19 @@ class RexBackend:
             }
 
         if not wait:
-            self._send_line(block_id, text)
+            self._send_line(block_id, text, session_id)
             return {"host": "rex", "target": block_id, "status": "sent", "submitted": True}
 
         # Subscribe FIRST, then snapshot, then send — prevents missing fast turns
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
-            before_ps = self._block_program_status(block_id)
+            before_ps = self._block_program_status(block_id, session_id)
             before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
-            self._send_line(block_id, text)
+            self._send_line(block_id, text, session_id)
             res = self._wait_on_stream(
                 stream=stream,
                 block_id=block_id,
+                session_id=session_id,
                 until="settled",
                 timeout_ms=timeout_ms,
                 report_file=report_file,
@@ -1452,6 +1455,7 @@ class RexBackend:
             return self._wait_on_stream(
                 stream=stream,
                 block_id=block_id,
+                session_id=session_id,
                 until=until,
                 timeout_ms=timeout_ms,
                 report_file=report_file,
@@ -1464,6 +1468,7 @@ class RexBackend:
         *,
         stream: _RexEventStream,
         block_id: str,
+        session_id: str = "",
         until: str,
         timeout_ms: int | None = None,
         report_file: str = "",
@@ -1477,7 +1482,7 @@ class RexBackend:
         phase = "working" if until == "working-then-settled" else until
         last_osc_state: str | None = None
 
-        cur_snap = self._block_program_status(block_id)
+        cur_snap = self._block_program_status(block_id, session_id)
         if cur_snap:
             cur_state = str(cur_snap.get("state") or "")
             cur_upd = str(cur_snap.get("updated_at") or "")
@@ -1532,7 +1537,7 @@ class RexBackend:
                         return {"host": "rex", "target": block_id, "state": "exited"}
 
             elif stream.eof:
-                cur = self._block_program_status(block_id)
+                cur = self._block_program_status(block_id, session_id)
                 if cur:
                     cur_st = str(cur.get("state") or "")
                     cur_upd = str(cur.get("updated_at") or "")
@@ -1574,7 +1579,7 @@ class RexBackend:
         del mode
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
-        out = self._capture_text(resolved["block_id"])
+        out = self._capture_text(resolved["block_id"], resolved["session_id"])
         all_lines = out.splitlines()
         if lines > 0 and len(all_lines) > lines:
             return "\n".join(all_lines[-lines:]) + "\n"
@@ -1583,10 +1588,11 @@ class RexBackend:
     def close(self, *, target: str, workspace_id: str = "") -> dict[str, str]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
+        s_args = self._session_arg(resolved["session_id"])
         if resolved["window_id"]:
-            _run([self.bin, "window", "close", resolved["window_id"]])
+            _run([self.bin, "window", "close", *s_args, resolved["window_id"]])
             return {"host": "rex", "closed": resolved["window_id"]}
-        _run([self.bin, "block", "close", resolved["block_id"]])
+        _run([self.bin, "block", "close", *s_args, resolved["block_id"]])
         return {"host": "rex", "closed": resolved["block_id"]}
 
 
