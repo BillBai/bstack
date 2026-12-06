@@ -33,6 +33,14 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
     return res.stdout
 
 
+def _git_bytes(repo: Path, *args: str) -> bytes:
+    res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).decode("utf-8", errors="replace").strip()
+        raise lib.BstackError(err or f"git {' '.join(args)} failed")
+    return res.stdout
+
+
 def _resolve_repo(repo_arg: str) -> Path:
     cmd = ["git", *(["-C", repo_arg] if repo_arg else []), "rev-parse", "--show-toplevel"]
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -173,24 +181,42 @@ def _verify_and_print_completed(
 
 
 def _resume_review(out_dir_arg: str, timeout_ms: int | None) -> int:
-    out_dir = Path(out_dir_arg)
+    out_dir = Path(out_dir_arg).resolve()
     state_file = out_dir / "review-state.json"
     if not state_file.is_file():
         raise lib.BstackError(f"Review state file not found: {state_file}")
     st = json.loads(state_file.read_text(encoding="utf-8"))
-    report_path = Path(st["report_path"])
-    if report_path.exists():
-        report_path.unlink()
+    report_path = Path(st["report_path"]).resolve()
+    if not _is_inside(report_path, out_dir):
+        raise lib.BstackError(f"Saved report_path ({report_path}) is outside out_dir ({out_dir})")
     backend = lib.get_backend(st["host"])
-    res = backend.send(
-        target=st["pane_id"] or st["agent_name"],
-        text=st["delivery"],
-        wait=True,
-        timeout_ms=timeout_ms,
-        report_file=str(report_path),
-        workspace_id=st.get("workspace_id", ""),
-    )
-    if res.get("status") == "blocked" or res.get("state") == "blocked":
+    submitted = bool(st.get("submitted", False))
+
+    if submitted:
+        res = backend.wait(
+            target=st["pane_id"] or st["agent_name"],
+            until="settled",
+            timeout_ms=timeout_ms,
+            report_file=str(report_path),
+            workspace_id=st.get("workspace_id", ""),
+        )
+    else:
+        if report_path.exists():
+            report_path.unlink()
+        res = backend.send(
+            target=st["pane_id"] or st["agent_name"],
+            text=st["delivery"],
+            wait=True,
+            timeout_ms=timeout_ms,
+            report_file=str(report_path),
+            workspace_id=st.get("workspace_id", ""),
+        )
+
+    end_state = str(res.get("state") or "")
+    if res.get("status") == "blocked" or end_state == "blocked":
+        if res.get("submitted"):
+            st["submitted"] = True
+            state_file.write_text(json.dumps(st, indent=2), encoding="utf-8")
         print("status=blocked")
         print(f"label={st['label']}")
         print(f"agent_name={st['agent_name']}")
@@ -199,7 +225,11 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None) -> int:
             f"bstack-review --resume {shlex.quote(str(out_dir))}"
         )
         return 2
-    return _verify_and_print_completed(
+    if end_state and end_state not in ("idle", "done"):
+        raise lib.BstackError(
+            f"Reviewer '{st['agent_name']}' ended in unexpected state '{end_state}' before completing."
+        )
+    rc = _verify_and_print_completed(
         host=st["host"],
         repo_dir=Path(st["repo_dir"]),
         base_sha=st["base_sha"],
@@ -211,6 +241,9 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None) -> int:
         agent_name=st["agent_name"],
         pane_id=st["pane_id"],
     )
+    if rc == 0 and state_file.exists():
+        state_file.unlink()
+    return rc
 
 
 def main(argv: list[str]) -> int:
@@ -356,11 +389,13 @@ def main(argv: list[str]) -> int:
                 used_names = {i["name"].lower() for i in existing}
                 used_labels = {i["label"].lower() for i in existing}
                 base_label, base_name = label, agent_name
-                n = 2
-                while label.lower() in used_labels or agent_name.lower() in used_names:
-                    label = f"{base_label}-{n}"
-                    agent_name = lib.sanitize_agent_name(label, f"{base_name[:28]}-{n}")
-                    n += 1
+                for n in range(2, 100):
+                    if label.lower() not in used_labels and agent_name.lower() not in used_names:
+                        break
+                    suffix = f"-{n}"
+                    label = f"{base_label}{suffix}"
+                    prefix = base_name[: 32 - len(suffix)].rstrip("-") or "rev"
+                    agent_name = lib.sanitize_agent_name(f"{prefix}{suffix}", f"rev{suffix}")
             except lib.BstackError:
                 pass
 
@@ -378,9 +413,8 @@ def main(argv: list[str]) -> int:
             _git(repo_dir, "diff", "--stat", f"{base_sha}..{cand_sha}"),
             encoding="utf-8",
         )
-        (out_dir / "diff.patch").write_text(
-            _git(repo_dir, "diff", f"{base_sha}..{cand_sha}"),
-            encoding="utf-8",
+        (out_dir / "diff.patch").write_bytes(
+            _git_bytes(repo_dir, "diff", f"{base_sha}..{cand_sha}")
         )
 
         extra = ""
@@ -436,6 +470,7 @@ def main(argv: list[str]) -> int:
                 "agent_name": agent_name,
                 "pane_id": res.get("pane_id", ""),
                 "delivery": delivery,
+                "submitted": bool(res.get("submitted", False)),
             }
             (out_dir / "review-state.json").write_text(json.dumps(state_payload, indent=2), encoding="utf-8")
             print("status=blocked")

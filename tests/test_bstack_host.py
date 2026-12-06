@@ -272,6 +272,37 @@ class TestBstackHost(unittest.TestCase):
             self.assertNotIn('"send"', calls)
             self.assertNotIn('"send-key"', calls)
 
+    def test_rex_send_ignores_old_dialog_in_scrollback_and_rejects_split_window_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 30 normal lines after an old "Yes, proceed" in scrollback
+            scrollback = "Yes, proceed\n" + "\n".join(f"normal output {i}" for i in range(30))
+            log_file = tmp_path / "rex.log"
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", log_file, emit_osc=False, capture_text=scrollback
+            )
+            env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_REX_SEND_DELAY": "0"}
+            res = self.run_host(["send", "work-worker", "Check status."], env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("status=sent", res.stdout)
+
+            # Two-pane split window must refuse bare window label targeting
+            split_wins = [{
+                "window_id": "window:w2",
+                "label": "work:split",
+                "focused_block_id": "block:b3",
+                "layers": [{"blocks": [
+                    {"block_id": "block:b2", "label": "work-split"},
+                    {"block_id": "block:b3", "label": "shell"},
+                ]}],
+            }]
+            mock_split = make_mock_rex(
+                tmp_path / "mock-split", tmp_path / "split.log", existing_windows=split_wins
+            )
+            res_split = self.run_host(["send", "work:split", "hi"], {**env, "REX_BIN": str(mock_split)})
+            self.assertEqual(res_split.returncode, 1)
+            self.assertIn("multiple split panes", res_split.stderr)
+
     def test_rex_startup_fails_closed_on_immediate_exit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -363,6 +394,37 @@ class TestBstackHost(unittest.TestCase):
             calls = log_file.read_text(encoding="utf-8")
             self.assertNotIn('"send"', calls)
             self.assertNotIn('"send-key"', calls)
+
+    def test_rex_send_ignores_old_dialog_in_scrollback_and_rejects_split_window_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 30 normal lines after an old "Yes, proceed" in scrollback
+            scrollback = "Yes, proceed\n" + "\n".join(f"normal output {i}" for i in range(30))
+            log_file = tmp_path / "rex.log"
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", log_file, emit_osc=False, capture_text=scrollback
+            )
+            env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_REX_SEND_DELAY": "0"}
+            res = self.run_host(["send", "work-worker", "Check status."], env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("status=sent", res.stdout)
+
+            # Two-pane split window must refuse bare window label targeting
+            split_wins = [{
+                "window_id": "window:w2",
+                "label": "work:split",
+                "focused_block_id": "block:b3",
+                "layers": [{"blocks": [
+                    {"block_id": "block:b2", "label": "work-split"},
+                    {"block_id": "block:b3", "label": "shell"},
+                ]}],
+            }]
+            mock_split = make_mock_rex(
+                tmp_path / "mock-split", tmp_path / "split.log", existing_windows=split_wins
+            )
+            res_split = self.run_host(["send", "work:split", "hi"], {**env, "REX_BIN": str(mock_split)})
+            self.assertEqual(res_split.returncode, 1)
+            self.assertIn("multiple split panes", res_split.stderr)
 
 
 if __name__ == "__main__":

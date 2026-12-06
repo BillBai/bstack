@@ -402,6 +402,58 @@ class TestBstackReview(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
             self.assertIn("status=completed", res2.stdout)
             self.assertIn("git_status_verified=unchanged", res2.stdout)
+            self.assertFalse((out_dir / "review-state.json").exists())
+
+    def test_long_branch_disambiguation_and_non_utf8_patch(self) -> None:
+        from test_bstack_host import make_mock_rex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            out_dir = tmp_path / "out"
+            base, _ = make_test_repo(repo)
+            git(repo, "config", "core.autocrlf", "false")
+            git(repo, "checkout", "-b", "feat/coordinator-handoff-and-monitoring-v2")
+            (repo / "latin1.txt").write_bytes(b"caf\xe9\r\n")
+            git(repo, "add", "latin1.txt")
+            git(repo, "commit", "-m", "add latin1 crlf file")
+            cand = git(repo, "rev-parse", "HEAD")
+
+            occupied_name = "rev-astra-coordinator-handoff-an"
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                tmp_path / "rex.log",
+                emit_osc=True,
+                stay_open=True,
+                write_report=out_dir / "report.md",
+                existing_windows=[{
+                    "window_id": "window:w1",
+                    "label": "rev:astra:coordinator-handoff-and-monitoring-v2",
+                    "focused_block_id": "block:b1",
+                    "layers": [{"blocks": [{"block_id": "block:b1", "label": occupied_name}]}],
+                }],
+            )
+            res = self.run_review(
+                [
+                    "--host", "rex",
+                    "--session", "session:s1",
+                    "--runner", "codex",
+                    "--model", "gpt-6.2-astra",
+                    "--effort", "xhigh",
+                    "--range", f"{base}..{cand}",
+                    "--repo", str(repo),
+                    "--out-dir", str(out_dir),
+                ],
+                env={
+                    "REX_BIN": str(mock_rex),
+                    "REX_BLOCK": "block:b0",
+                    "BSTACK_REX_SEND_DELAY": "0",
+                    "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("agent_name=rev-astra-coordinator-handoff-2", res.stdout)
+            self.assertIn(b"caf\xe9\r\n", (out_dir / "diff.patch").read_bytes())
 
 
 if __name__ == "__main__":

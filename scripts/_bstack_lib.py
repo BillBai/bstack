@@ -428,19 +428,70 @@ class HerdrBackend:
         pane_id = _extract_herdr_pane_id(tab_data)
         tab_id = _extract_herdr_field(tab_data, "tab", "tab_id")
 
-        _run([self.bin, "agent", "start", name, "--kind", runner, "--pane", pane_id, "--", *runner_args])
+        start_res = _run(
+            [self.bin, "agent", "start", name, "--kind", runner, "--pane", pane_id, "--", *runner_args],
+            check=False,
+        )
+        if start_res.returncode != 0:
+            detail = (start_res.stderr or start_res.stdout).strip()
+            if "agent_not_ready" in detail or "agent_blocked" in detail:
+                return {
+                    "host": "herdr",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "submitted": False,
+                    "workspace_id": ws,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "label": label,
+                    "name": name,
+                    "runner": runner,
+                }
+            raise BstackError(f"Herdr agent start failed ({start_res.returncode}): {detail}")
+
         if first_cmd:
-            _run(first_cmd)
-        end_state = ""
-        if prompt_cmd:
-            res = _run(prompt_cmd, check=False)
-            if res.returncode != 0:
-                detail = (res.stderr or res.stdout).strip()
+            f_res = _run(first_cmd, check=False)
+            if f_res.returncode != 0:
+                detail = (f_res.stderr or f_res.stdout).strip()
                 if "agent_blocked" in detail:
                     return {
                         "host": "herdr",
                         "status": "blocked",
                         "state": "blocked",
+                        "submitted": False,
+                        "workspace_id": ws,
+                        "tab_id": tab_id,
+                        "pane_id": pane_id,
+                        "label": label,
+                        "name": name,
+                        "runner": runner,
+                    }
+                raise BstackError(f"Command failed ({f_res.returncode}): {shlex.join(first_cmd)}\n{detail}")
+            if self._parse_status(f_res.stdout) == "blocked":
+                return {
+                    "host": "herdr",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "submitted": False,
+                    "workspace_id": ws,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "label": label,
+                    "name": name,
+                    "runner": runner,
+                }
+        end_state = ""
+        submitted = False
+        if prompt_cmd:
+            res = _run(prompt_cmd, check=False)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                if "agent_blocked" in detail or "agent_not_ready" in detail:
+                    return {
+                        "host": "herdr",
+                        "status": "blocked",
+                        "state": "blocked",
+                        "submitted": False,
                         "workspace_id": ws,
                         "tab_id": tab_id,
                         "pane_id": pane_id,
@@ -449,15 +500,19 @@ class HerdrBackend:
                         "runner": runner,
                     }
                 raise BstackError(f"Command failed ({res.returncode}): {shlex.join(prompt_cmd)}\n{detail}")
+            submitted = True
             end_state = self._parse_status(res.stdout)
 
         status = "launched"
         if prompt and wait:
             status = "blocked" if end_state == "blocked" else "completed"
+        elif end_state == "blocked":
+            status = "blocked"
 
         out: dict[str, Any] = {
             "host": "herdr",
             "status": status,
+            "submitted": submitted,
             "workspace_id": ws,
             "tab_id": tab_id,
             "pane_id": pane_id,
@@ -529,9 +584,57 @@ class HerdrBackend:
         if tab_id:
             _run([self.bin, "tab", "rename", tab_id, tab_label], check=False)
 
-        _run([self.bin, "agent", "start", name, "--kind", runner, "--pane", pane_id, "--", *runner_args])
+        start_res = _run(
+            [self.bin, "agent", "start", name, "--kind", runner, "--pane", pane_id, "--", *runner_args],
+            check=False,
+        )
+        if start_res.returncode != 0:
+            detail = (start_res.stderr or start_res.stdout).strip()
+            if "agent_not_ready" in detail or "agent_blocked" in detail:
+                return {
+                    "host": "herdr",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "label": ws_label,
+                    "tab_label": tab_label,
+                    "name": name,
+                    "role": role,
+                }
+            raise BstackError(f"Herdr agent start failed ({start_res.returncode}): {detail}")
         if first_cmd:
-            _run(first_cmd)
+            f_res = _run(first_cmd, check=False)
+            if f_res.returncode != 0:
+                detail = (f_res.stderr or f_res.stdout).strip()
+                if "agent_blocked" in detail:
+                    return {
+                        "host": "herdr",
+                        "status": "blocked",
+                        "state": "blocked",
+                        "workspace_id": ws_id,
+                        "tab_id": tab_id,
+                        "pane_id": pane_id,
+                        "label": ws_label,
+                        "tab_label": tab_label,
+                        "name": name,
+                        "role": role,
+                    }
+                raise BstackError(f"Command failed ({f_res.returncode}): {shlex.join(first_cmd)}\n{detail}")
+            if self._parse_status(f_res.stdout) == "blocked":
+                return {
+                    "host": "herdr",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "workspace_id": ws_id,
+                    "tab_id": tab_id,
+                    "pane_id": pane_id,
+                    "label": ws_label,
+                    "tab_label": tab_label,
+                    "name": name,
+                    "role": role,
+                }
         _run(role_cmd)
 
         return {
@@ -563,8 +666,8 @@ class HerdrBackend:
             items.append({
                 "name": str(a.get("name") or a.get("agent_name") or a.get("pane_id") or ""),
                 "label": str(a.get("tab_label") or a.get("name") or ""),
-                "runner": str(a.get("kind") or a.get("agent_kind") or ""),
-                "state": str(a.get("status") or a.get("agent_status") or "unknown"),
+                "runner": str(a.get("agent") or a.get("kind") or a.get("agent_kind") or ""),
+                "state": str(a.get("agent_status") or a.get("status") or "unknown"),
                 "pane_id": str(a.get("pane_id") or ""),
                 "tab_id": str(a.get("tab_id") or ""),
                 "workspace_id": ws,
@@ -574,11 +677,16 @@ class HerdrBackend:
     def _parse_status(self, raw: str) -> str:
         try:
             payload = json.loads(raw)
-            st = (payload.get("result") or {}).get("status") or (
-                (payload.get("result") or {}).get("agent") or {}
-            ).get("status")
-            if isinstance(st, str) and st:
-                return st
+            res = payload.get("result") or {}
+            agent = res.get("agent") if isinstance(res.get("agent"), dict) else {}
+            for cand in (
+                agent.get("agent_status"),
+                agent.get("status"),
+                res.get("agent_status"),
+                res.get("status"),
+            ):
+                if isinstance(cand, str) and cand:
+                    return cand
         except Exception:
             pass
         return ""
@@ -641,16 +749,7 @@ class HerdrBackend:
         else:
             raise BstackError(f"Unsupported --until state '{until}'")
 
-        state = until
-        try:
-            payload = json.loads(res.stdout)
-            st = (payload.get("result") or {}).get("status") or (
-                (payload.get("result") or {}).get("agent") or {}
-            ).get("status")
-            if isinstance(st, str) and st:
-                state = st
-        except Exception:
-            pass
+        state = self._parse_status(res.stdout) or until
         return {"host": "herdr", "target": target, "state": state}
 
     def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
@@ -667,15 +766,21 @@ class HerdrBackend:
         return _run([self.bin, "agent", "read", target, "--source", "visible"]).stdout
 
     def close(self, *, target: str, workspace_id: str = "") -> dict[str, str]:
-        del workspace_id
         self.ensure_available()
         tab_id = target
         if not HERDR_TAB_ID_RE.match(target):
             data = _parse_json(_run([self.bin, "agent", "get", target]).stdout, "herdr agent get")
             agent = (data.get("result") or {}).get("agent") or data.get("result") or {}
+            agent_ws = str(agent.get("workspace_id") or "")
+            if workspace_id and agent_ws and agent_ws != workspace_id:
+                raise BstackError(
+                    f"Herdr target '{target}' belongs to workspace '{agent_ws}', not '{workspace_id}'."
+                )
             tab_id = str(agent.get("tab_id") or "")
             if not tab_id:
                 raise BstackError(f"Could not resolve Herdr tab_id for '{target}'")
+        elif workspace_id and not target.startswith(f"{workspace_id}:"):
+            raise BstackError(f"Herdr tab '{target}' does not belong to workspace '{workspace_id}'.")
         _run([self.bin, "tab", "close", tab_id])
         return {"host": "herdr", "closed": tab_id}
 
@@ -754,6 +859,10 @@ class RexBackend:
     def _capture_text(self, block_id: str) -> str:
         return _run([self.bin, "capture", "-b", block_id, "--trim", "--unwrap"], check=False).stdout
 
+    def _capture_dialog_tail(self, block_id: str, lines: int = 25) -> str:
+        raw = self._capture_text(block_id)
+        return "\n".join(raw.splitlines()[-lines:])
+
     def _iter_window_blocks(self, win: dict[str, Any]) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         for layer in win.get("layers") or []:
@@ -790,6 +899,12 @@ class RexBackend:
                     })
                     matched_block = True
             if not matched_block and (target == win_id or (win_label and target.lower() == win_label.lower())):
+                if len(blocks) > 1:
+                    ids = ", ".join(str(b.get("block_id") or "") for b in blocks)
+                    raise BstackError(
+                        f"Rex window '{win_label or win_id}' has multiple split panes ({ids}); "
+                        "target a specific agent name or block ID."
+                    )
                 matches.append({
                     "session_id": resolved_session,
                     "window_id": win_id,
@@ -802,7 +917,7 @@ class RexBackend:
         if len(matches) > 1:
             ids = ", ".join(m["block_id"] for m in matches)
             raise BstackError(f"Ambiguous Rex target '{target}' matches multiple panes ({ids}); pass a full block ID.")
-        if target.startswith("block:"):
+        if target.startswith("block:") and not session_id:
             return {"session_id": resolved_session, "window_id": "", "block_id": target, "label": target}
         raise BstackError(f"Rex target not found: '{target}'")
 
@@ -865,7 +980,7 @@ class RexBackend:
                             if st == "blocked":
                                 return "blocked", "program_status=blocked"
                             if st in ("idle", "done"):
-                                if TRUST_DIALOG_RE.search(self._capture_text(block_id)):
+                                if TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id)):
                                     return "blocked", "trust/approval dialog detected"
                                 return "ready", ""
 
@@ -875,8 +990,8 @@ class RexBackend:
                     tail = "\n".join(self._capture_text(block_id).splitlines()[-5:])
                     return "exited", f"last_exit={proc.get('last_exit')}" + (f"\n{tail}" if tail else "")
 
-                # 3. Check screen for trust/approval dialogs before accepting any ready signal
-                cap = self._capture_text(block_id)
+                # 3. Check bottom dialog region for trust/approval prompts before accepting any ready signal
+                cap = self._capture_dialog_tail(block_id)
                 if TRUST_DIALOG_RE.search(cap):
                     return "blocked", "trust/approval dialog detected"
 
@@ -988,25 +1103,50 @@ class RexBackend:
             )
 
         if first_prompt:
-            self.send(target=block_id, text=first_prompt, wait=True, timeout_ms=timeout_ms, workspace_id=session_id)
+            fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id) is not None
+            fp_res = self._send_to_block(
+                block_id=block_id,
+                session_id=session_id,
+                text=first_prompt,
+                wait=fp_wait,
+                timeout_ms=timeout_ms if timeout_ms is not None else 15000,
+            )
+            if fp_res.get("status") == "blocked" or fp_res.get("state") == "blocked":
+                return {
+                    "host": "rex",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "submitted": False,
+                    "workspace_id": session_id,
+                    "tab_id": window_id,
+                    "pane_id": block_id,
+                    "label": label,
+                    "name": name,
+                    "runner": runner,
+                }
+            if not fp_wait and self.send_delay_s > 0:
+                time.sleep(min(1.0, self.send_delay_s * 5))
 
         final_status = "launched"
         end_state = ""
+        submitted = False
         if prompt:
-            res = self.send(
-                target=block_id,
+            res = self._send_to_block(
+                block_id=block_id,
+                session_id=session_id,
                 text=prompt,
                 wait=wait,
                 timeout_ms=timeout_ms,
                 report_file=report_file,
-                workspace_id=session_id,
             )
-            if wait:
+            submitted = bool(res.get("submitted", res.get("status") != "blocked"))
+            if res.get("status") == "blocked" or res.get("state") == "blocked":
+                final_status = "blocked"
+                end_state = "blocked"
+            elif wait:
                 end_state = str(res.get("state") or "")
                 if end_state in ("idle", "done"):
                     final_status = "completed"
-                elif end_state == "blocked":
-                    final_status = "blocked"
                 else:
                     raise BstackError(
                         f"Rex runner '{name}' ended in unexpected state '{end_state}' before completing."
@@ -1015,6 +1155,7 @@ class RexBackend:
         out: dict[str, Any] = {
             "host": "rex",
             "status": final_status,
+            "submitted": submitted,
             "workspace_id": session_id,
             "tab_id": window_id,
             "pane_id": block_id,
@@ -1107,8 +1248,43 @@ class RexBackend:
             )
 
         if first_prompt:
-            self.send(target=block_id, text=first_prompt, wait=True, workspace_id=session_id)
-        self._send_line(block_id, skill_cmd)
+            fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id) is not None
+            fp_res = self._send_to_block(
+                block_id=block_id,
+                session_id=session_id,
+                text=first_prompt,
+                wait=fp_wait,
+                timeout_ms=15000,
+            )
+            if fp_res.get("status") == "blocked" or fp_res.get("state") == "blocked":
+                return {
+                    "host": "rex",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "workspace_id": session_id,
+                    "tab_id": window_id,
+                    "pane_id": block_id,
+                    "label": ws_label,
+                    "tab_label": tab_label,
+                    "name": name,
+                    "role": role,
+                }
+            if not fp_wait and self.send_delay_s > 0:
+                time.sleep(min(1.0, self.send_delay_s * 5))
+        role_res = self._send_to_block(block_id=block_id, session_id=session_id, text=skill_cmd, wait=False)
+        if role_res.get("status") == "blocked" or role_res.get("state") == "blocked":
+            return {
+                "host": "rex",
+                "status": "blocked",
+                "state": "blocked",
+                "workspace_id": session_id,
+                "tab_id": window_id,
+                "pane_id": block_id,
+                "label": ws_label,
+                "tab_label": tab_label,
+                "name": name,
+                "role": role,
+            }
 
         return {
             "host": "rex",
@@ -1143,76 +1319,74 @@ class RexBackend:
                 win_id = str(win.get("window_id") or "")
                 win_label = str(win.get("label") or "")
                 blocks = self._iter_window_blocks(win)
-                block_id = str(win.get("focused_block_id") or "") or (
-                    str(blocks[0].get("block_id") or "") if blocks else ""
-                )
-                if not block_id:
-                    continue
-
-                blk_label = ""
+                if not blocks:
+                    fb = str(win.get("focused_block_id") or "")
+                    if fb:
+                        blocks = [{"block_id": fb, "label": ""}]
                 for blk in blocks:
-                    if str(blk.get("block_id") or "") == block_id:
-                        blk_label = str(blk.get("label") or "")
-                        break
-                display_name = blk_label if (blk_label and blk_label.lower() != "shell") else (win_label or block_id)
+                    block_id = str(blk.get("block_id") or "")
+                    if not block_id:
+                        continue
+                    blk_label = str(blk.get("label") or "")
+                    display_name = blk_label if (blk_label and blk_label.lower() != "shell") else (win_label or block_id)
 
-                ps = self._block_program_status(block_id)
-                proc = self._block_process(block_id)
-                fg = str((proc.get("foreground") or {}).get("name") or "")
-                if ps:
-                    state = str(ps.get("state") or "unknown")
-                    app = str(ps.get("effective_app") or ps.get("app") or fg or "unknown")
-                elif proc.get("last_exit") is not None:
-                    state = "exited"
-                    app = fg or "exited"
-                else:
-                    state = "running" if fg else "unknown"
-                    app = fg or "unknown"
+                    ps = self._block_program_status(block_id)
+                    proc = self._block_process(block_id)
+                    fg = str((proc.get("foreground") or {}).get("name") or "")
+                    if ps:
+                        state = str(ps.get("state") or "unknown")
+                        app = str(ps.get("effective_app") or ps.get("app") or fg or "unknown")
+                    elif proc.get("last_exit") is not None:
+                        state = "exited"
+                        app = fg or "exited"
+                    else:
+                        state = "running" if fg else "unknown"
+                        app = fg or "unknown"
 
-                items.append({
-                    "name": display_name,
-                    "label": win_label,
-                    "runner": app,
-                    "state": state,
-                    "pane_id": block_id,
-                    "tab_id": win_id,
-                    "workspace_id": real_sid,
-                })
+                    items.append({
+                        "name": display_name,
+                        "label": win_label,
+                        "runner": app,
+                        "state": state,
+                        "pane_id": block_id,
+                        "tab_id": win_id,
+                        "workspace_id": real_sid,
+                    })
         return items
 
     def _is_blocked(self, block_id: str) -> bool:
         ps = self._block_program_status(block_id)
-        if ps and str(ps.get("state") or "") == "blocked":
-            return True
-        return bool(TRUST_DIALOG_RE.search(self._capture_text(block_id)))
+        if ps:
+            st = str(ps.get("state") or "")
+            if st == "blocked":
+                return True
+            if st in ("idle", "done", "working"):
+                return False
+        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id)))
 
-    def send(
+    def _send_to_block(
         self,
         *,
-        target: str,
+        block_id: str,
+        session_id: str,
         text: str,
         wait: bool = False,
         timeout_ms: int | None = None,
         report_file: str = "",
-        workspace_id: str = "",
     ) -> dict[str, Any]:
-        self.ensure_available()
-        resolved = self._resolve_target(target, workspace_id)
-        block_id = resolved["block_id"]
-        session_id = resolved["session_id"]
-
         if self._is_blocked(block_id):
             return {
                 "host": "rex",
                 "target": block_id,
                 "status": "blocked",
                 "state": "blocked",
+                "submitted": False,
                 "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
             }
 
         if not wait:
             self._send_line(block_id, text)
-            return {"host": "rex", "target": block_id, "status": "sent"}
+            return {"host": "rex", "target": block_id, "status": "sent", "submitted": True}
 
         # Subscribe FIRST, then snapshot, then send — prevents missing fast turns
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
@@ -1234,9 +1408,31 @@ class RexBackend:
                 "target": block_id,
                 "status": "blocked" if st == "blocked" else "settled",
                 "state": st,
+                "submitted": True,
             }
         finally:
             stream.close()
+
+    def send(
+        self,
+        *,
+        target: str,
+        text: str,
+        wait: bool = False,
+        timeout_ms: int | None = None,
+        report_file: str = "",
+        workspace_id: str = "",
+    ) -> dict[str, Any]:
+        self.ensure_available()
+        resolved = self._resolve_target(target, workspace_id)
+        return self._send_to_block(
+            block_id=resolved["block_id"],
+            session_id=resolved["session_id"],
+            text=text,
+            wait=wait,
+            timeout_ms=timeout_ms,
+            report_file=report_file,
+        )
 
     def wait(
         self,
@@ -1284,9 +1480,11 @@ class RexBackend:
         cur_snap = self._block_program_status(block_id)
         if cur_snap:
             cur_state = str(cur_snap.get("state") or "")
+            cur_upd = str(cur_snap.get("updated_at") or "")
             if cur_state:
                 last_osc_state = cur_state
-            if not ignore_updated_at:
+            is_fresh = (not ignore_updated_at) or (cur_upd and cur_upd != ignore_updated_at)
+            if is_fresh:
                 if phase == "working" and cur_state == "working":
                     if until == "working":
                         return {"host": "rex", "target": block_id, "state": "working"}
@@ -1334,16 +1532,24 @@ class RexBackend:
                         return {"host": "rex", "target": block_id, "state": "exited"}
 
             elif stream.eof:
+                cur = self._block_program_status(block_id)
+                if cur:
+                    cur_st = str(cur.get("state") or "")
+                    cur_upd = str(cur.get("updated_at") or "")
+                    is_fresh = (not ignore_updated_at) or (cur_upd and cur_upd != ignore_updated_at)
+                    if is_fresh:
+                        if phase == "settled" and cur_st in SETTLED_STATES:
+                            return {"host": "rex", "target": block_id, "state": cur_st}
+                        if phase == cur_st:
+                            return {"host": "rex", "target": block_id, "state": cur_st}
                 if (
                     report_path
+                    and phase in ("settled", "done")
                     and last_osc_state != "working"
                     and report_path.is_file()
                     and report_path.stat().st_size > 0
                 ):
                     return {"host": "rex", "target": block_id, "state": "done"}
-                cur = self._block_program_status(block_id)
-                if cur and str(cur.get("state") or "") in SETTLED_STATES:
-                    return {"host": "rex", "target": block_id, "state": str(cur["state"])}
                 err = stream.stderr_text()
                 detail = f": {err}" if err else ""
                 raise BstackError(f"Rex event stream ended before block '{block_id}' reached '{until}'{detail}")

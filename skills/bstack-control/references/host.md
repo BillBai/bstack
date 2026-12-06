@@ -60,8 +60,10 @@ agent name is already live. Tell the owner to switch to `<label>`; your part end
 
 When this coordinator's context window gets heavy or the owner asks for a `handoff`:
 
-1. Flush the latest state, to-dos, default work-session selection, and operating mode into
-   `status.md` (`control/status.md` or chief `status.md`).
+1. Stop or cancel any outstanding background wait loops and recurring refresh jobs in this
+   old coordinator first (so the old session cannot overwrite `status.md` after transfer),
+   then flush the latest state, to-dos, default work-session selection, and operating mode
+   into `status.md` (`control/status.md` or chief `status.md`).
 2. Spawn a fresh coordinator tab in the **same** workspace/session (pick a fresh topic such
    as `<project>-2` or `chief-2`, formatted as `ctrl:<topic>`):
    ```bash
