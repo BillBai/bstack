@@ -26,6 +26,10 @@ personal preferences automatically on every session without tracking them in Git
    ever committed.
 3. When creating a Git worktree for a work session, symlink `AGENTS.local.md` and (when
    present) `CLAUDE.local.md` into the worktree root.
+4. *(Optional, reduces Claude Code `--add-dir` prompts)* Add `~/.cache/bstack/reviews` and
+   your `<project>_workspace` roots to `permissions.additionalDirectories` in
+   `~/.claude/settings.json`; `bstack-host` and `bstack-review` automatically skip passing
+   redundant `--add-dir` CLI flags to Claude Code for directories already listed there.
 
 ## 2. Skills and helper tools
 

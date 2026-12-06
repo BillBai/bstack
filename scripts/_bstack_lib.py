@@ -131,6 +131,42 @@ def runner_binary(runner: str) -> str:
     )
 
 
+def _claude_additional_dirs(env: dict[str, str] | None = None) -> tuple[str, ...]:
+    e = os.environ if env is None else env
+    home = e.get("HOME", "")
+    if not home:
+        return ()
+    settings_path = Path(home) / ".claude" / "settings.json"
+    if not settings_path.is_file():
+        return ()
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ()
+    perms = data.get("permissions") if isinstance(data, dict) else None
+    raw_dirs = perms.get("additionalDirectories") if isinstance(perms, dict) else None
+    if not isinstance(raw_dirs, list):
+        return ()
+    resolved: list[str] = []
+    for item in raw_dirs:
+        if isinstance(item, str) and item.strip():
+            expanded = os.path.expanduser(item.strip())
+            if item.strip().startswith("~/"):
+                expanded = str(Path(home) / item.strip()[2:])
+            resolved.append(os.path.realpath(expanded))
+    return tuple(resolved)
+
+
+def _path_covered_by(path: str, roots: tuple[str, ...]) -> bool:
+    if not roots:
+        return False
+    rp = os.path.realpath(path)
+    for root in roots:
+        if rp == root or rp.startswith(root + os.sep):
+            return True
+    return False
+
+
 def build_runner_args(
     runner: str,
     model: str | None = None,
@@ -139,6 +175,7 @@ def build_runner_args(
     add_dirs: list[str] | tuple[str, ...] = (),
     extra_args: list[str] | tuple[str, ...] = (),
     require_model: bool = False,
+    env: dict[str, str] | None = None,
 ) -> list[str]:
     """Build canonical CLI arguments for a runner."""
     if runner not in SUPPORTED_RUNNERS:
@@ -150,8 +187,11 @@ def build_runner_args(
     if model and runner in ("claude", "codex", "agy", "pi") and not effort:
         raise BstackError(f"--effort is required for runner '{runner}' when --model is set")
 
+    claude_roots = _claude_additional_dirs(env) if runner == "claude" else ()
     add_dir_flags: list[str] = []
     for d in add_dirs:
+        if runner == "claude" and _path_covered_by(d, claude_roots):
+            continue
         add_dir_flags.extend(["--add-dir", d])
 
     args: list[str] = []

@@ -74,6 +74,13 @@ def _branch_topic(repo: Path, cand_ref: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _default_review_root() -> Path:
+    override = os.environ.get("BSTACK_REVIEW_ROOT", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return Path.home() / ".cache" / "bstack" / "reviews"
+
+
 def _is_inside(path: Path, parent: Path) -> bool:
     p = os.path.realpath(path)
     r = os.path.realpath(parent)
@@ -323,10 +330,17 @@ def main(argv: list[str]) -> int:
             out_dir = Path(args.out_dir)
             if not args.dry_run:
                 out_dir.mkdir(parents=True, exist_ok=True)
-        elif args.dry_run:
-            out_dir = Path("/tmp/bstack-review-dry-run")
         else:
-            out_dir = Path(tempfile.mkdtemp(prefix="bstack-review.", dir="/tmp"))
+            review_root = _default_review_root()
+            if args.dry_run:
+                out_dir = review_root / "dry-run"
+            else:
+                review_root.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(review_root, 0o700)
+                except OSError:
+                    pass
+                out_dir = Path(tempfile.mkdtemp(prefix="rev-", dir=str(review_root)))
 
         if _is_inside(out_dir, repo_dir):
             raise lib.BstackError(f"--out-dir ({out_dir}) must be outside the repository ({repo_dir})")

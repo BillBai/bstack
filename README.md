@@ -59,7 +59,7 @@ Installed into `~/.local/bin/` by `install.sh` (backed by the shared [`scripts/_
 | Script | Description |
 | --- | --- |
 | [`bstack-host`](./scripts/bstack-host) | Unified Herdr / Rex host and runner CLI (`detect`, `spawn`, `open-coordinator`, `list`, `send`, `wait`, `read`, `close`, `models`) used by all `bstack` skills and `bstack-review`. |
-| [`bstack-review`](./scripts/bstack-review) | Validate a pinned `base..candidate` range, export diff and commit list to `/tmp`, launch a read-only cross-family review in a new Herdr or Rex tab, and verify `git status --porcelain`, `HEAD`, and the output report. |
+| [`bstack-review`](./scripts/bstack-review) | Validate a pinned `base..candidate` range, export diff and commit list to `~/.cache/bstack/reviews/` (override with `BSTACK_REVIEW_ROOT` or `--out-dir`), launch a read-only cross-family review in a new Herdr or Rex tab, and verify `git status --porcelain`, `HEAD`, and the output report. |
 | [`bstack-check-acceptance`](./scripts/bstack-check-acceptance) | Check `work-docs/<change>/` for cross-line `pending owner confirmation` markers, residual `grill.md`, and unchecked checkboxes in completed tickets. |
 
 An optional cross-tool pre-shell destructive-git guard template lives under [`skills/bstack-setup/references/hooks/`](./skills/bstack-setup/references/hooks/).

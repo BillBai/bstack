@@ -455,6 +455,51 @@ class TestBstackReview(unittest.TestCase):
             self.assertIn("agent_name=rev-astra-coordinator-handoff-2", res.stdout)
             self.assertIn(b"caf\xe9\r\n", (out_dir / "diff.patch").read_bytes())
 
+    def test_default_review_root_and_claude_additional_directories_dedup(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".claude" / "settings.json").write_text(
+                json.dumps({"permissions": {"additionalDirectories": ["~/.cache/bstack/reviews"]}}),
+                encoding="utf-8",
+            )
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+            env = {"HOME": str(fake_home), "BSTACK_REVIEW_ROOT": ""}
+
+            # Claude omits redundant --add-dir when covered by ~/.claude/settings.json
+            r_claude = self.run_review(
+                ["--runner", "claude", "--model", "opus", "--effort", "xhigh",
+                 "--range", f"{base}..{cand}", "--repo", str(repo), "--dry-run"],
+                env=env,
+            )
+            self.assertEqual(r_claude.returncode, 0, r_claude.stdout + r_claude.stderr)
+            self.assertIn(f"out_dir={fake_home / '.cache' / 'bstack' / 'reviews' / 'dry-run'}", r_claude.stdout)
+            self.assertNotIn("--add-dir", r_claude.stdout)
+
+            # Claude still passes --add-dir for an uncovered directory
+            extra = tmp_path / "other-dir"
+            r_claude_extra = self.run_review(
+                ["--runner", "claude", "--model", "opus", "--effort", "xhigh",
+                 "--range", f"{base}..{cand}", "--repo", str(repo),
+                 "--add-dir", str(extra), "--dry-run"],
+                env=env,
+            )
+            self.assertEqual(r_claude_extra.returncode, 0, r_claude_extra.stdout + r_claude_extra.stderr)
+            self.assertIn(f"--add-dir {extra}", r_claude_extra.stdout)
+
+            # Codex still receives --add-dir even when Claude settings cover the review root
+            r_codex = self.run_review(
+                ["--runner", "codex", "--model", "gpt-6.2-astra", "--effort", "xhigh",
+                 "--range", f"{base}..{cand}", "--repo", str(repo), "--dry-run"],
+                env=env,
+            )
+            self.assertEqual(r_codex.returncode, 0, r_codex.stdout + r_codex.stderr)
+            self.assertIn("--add-dir", r_codex.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
