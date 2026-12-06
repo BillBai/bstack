@@ -39,9 +39,15 @@ TRUST_DIALOG_RE = re.compile(
     r"|one you trust\?"
     r"|hooks need review"
     r"|trust all and continue"
-    r"|yes,\s*add it)",
+    r"|yes,\s*add it"
+    r"|yes,\s*proceed"
+    r"|yes,\s*just this once"
+    r"|don't ask again for this command"
+    r"|new mcp server found"
+    r"|use this and all future mcp servers)",
     re.IGNORECASE,
 )
+OSC_READY_RUNNERS = frozenset({"claude", "agy"})
 
 MODELS_TABLE = """\
 Canonical runners and model identifiers (docs/agents/agent-environment.md):
@@ -425,12 +431,33 @@ class HerdrBackend:
         _run([self.bin, "agent", "start", name, "--kind", runner, "--pane", pane_id, "--", *runner_args])
         if first_cmd:
             _run(first_cmd)
+        end_state = ""
         if prompt_cmd:
-            _run(prompt_cmd)
+            res = _run(prompt_cmd, check=False)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                if "agent_blocked" in detail:
+                    return {
+                        "host": "herdr",
+                        "status": "blocked",
+                        "state": "blocked",
+                        "workspace_id": ws,
+                        "tab_id": tab_id,
+                        "pane_id": pane_id,
+                        "label": label,
+                        "name": name,
+                        "runner": runner,
+                    }
+                raise BstackError(f"Command failed ({res.returncode}): {shlex.join(prompt_cmd)}\n{detail}")
+            end_state = self._parse_status(res.stdout)
 
-        return {
+        status = "launched"
+        if prompt and wait:
+            status = "blocked" if end_state == "blocked" else "completed"
+
+        out: dict[str, Any] = {
             "host": "herdr",
-            "status": "completed" if (prompt and wait) else "launched",
+            "status": status,
             "workspace_id": ws,
             "tab_id": tab_id,
             "pane_id": pane_id,
@@ -438,6 +465,9 @@ class HerdrBackend:
             "name": name,
             "runner": runner,
         }
+        if end_state:
+            out["state"] = end_state
+        return out
 
     def open_coordinator(
         self,
@@ -541,6 +571,18 @@ class HerdrBackend:
             })
         return items
 
+    def _parse_status(self, raw: str) -> str:
+        try:
+            payload = json.loads(raw)
+            st = (payload.get("result") or {}).get("status") or (
+                (payload.get("result") or {}).get("agent") or {}
+            ).get("status")
+            if isinstance(st, str) and st:
+                return st
+        except Exception:
+            pass
+        return ""
+
     def send(
         self,
         *,
@@ -553,8 +595,22 @@ class HerdrBackend:
     ) -> dict[str, Any]:
         del report_file, workspace_id
         self.ensure_available()
-        _run(self._prompt_cmd(target, text, wait, timeout_ms))
-        return {"host": "herdr", "target": target, "status": "settled" if wait else "sent", "state": "done" if wait else "sent"}
+        cmd = self._prompt_cmd(target, text, wait, timeout_ms)
+        res = _run(cmd, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            if "agent_blocked" in detail:
+                return {"host": "herdr", "target": target, "status": "blocked", "state": "blocked"}
+            raise BstackError(f"Command failed ({res.returncode}): {shlex.join(cmd)}\n{detail}")
+        st = self._parse_status(res.stdout) if wait else "sent"
+        if wait and not st:
+            st = "done"
+        return {
+            "host": "herdr",
+            "target": target,
+            "status": "blocked" if st == "blocked" else ("settled" if wait else "sent"),
+            "state": st,
+        }
 
     def wait(
         self,
@@ -784,58 +840,67 @@ class RexBackend:
             return None
         return str(bpay.get("name") or ""), (bpay.get("payload") or {})
 
-    def _wait_for_startup(self, block_id: str, session_id: str) -> str:
-        """Fail-closed startup gate: returns 'ready', 'blocked', 'exited', or 'timeout'."""
+    def _wait_for_startup(self, block_id: str, session_id: str, runner: str) -> tuple[str, str]:
+        """Fail-closed startup gate: returns (state, detail) where state is ready/blocked/exited/timeout."""
         deadline = time.monotonic() + self.startup_timeout_s
         paste_seen_at: float | None = None
+        require_osc = runner in OSC_READY_RUNNERS
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
             while time.monotonic() < deadline:
-                # 1. Check process exit first (fail closed on immediate crash / missing binary)
-                proc = self._block_process(block_id)
-                if proc.get("last_exit") is not None:
-                    return "exited"
-
-                # 2. Check screen for trust/approval dialogs before accepting any ready signal
-                cap = self._capture_text(block_id)
-                if TRUST_DIALOG_RE.search(cap):
-                    return "blocked"
-
-                # 3. Positive OSC 7501 signal
-                status = self._block_program_status(block_id)
-                if status:
-                    st = str(status.get("state") or "")
-                    if st == "blocked":
-                        return "blocked"
-                    if st in ("idle", "done"):
-                        return "ready"
-
-                # 4. Positive TUI signal for non-OSC-7501 runners (requires paste mode + settle + no dialog)
-                if self._block_bracketed_paste(block_id) and cap.strip():
-                    if paste_seen_at is None:
-                        paste_seen_at = time.monotonic()
-                    elif (time.monotonic() - paste_seen_at) >= self.paste_settle_s:
-                        return "ready"
-                else:
-                    paste_seen_at = None
-
-                # 5. Drain any queued events briefly instead of blind sleeping
-                ev = stream.next_event(min(0.2, max(0.02, deadline - time.monotonic())))
-                if ev:
+                # 1. Drain any already-queued events without spinning on client_connected noise
+                while True:
+                    ev = stream.next_event(0.0)
+                    if ev is None:
+                        break
                     parsed = self._parse_block_event(ev, block_id)
                     if parsed:
                         ev_name, epay = parsed
                         if ev_name == "child_exited":
-                            return "exited"
+                            code = epay.get("exit_code")
+                            tail = "\n".join(self._capture_text(block_id).splitlines()[-5:])
+                            return "exited", f"exit_code={code}" + (f"\n{tail}" if tail else "")
                         if ev_name == "program_status_changed":
                             st = str((epay.get("record") or {}).get("state") or "")
                             if st == "blocked":
-                                return "blocked"
+                                return "blocked", "program_status=blocked"
                             if st in ("idle", "done"):
                                 if TRUST_DIALOG_RE.search(self._capture_text(block_id)):
-                                    return "blocked"
-                                return "ready"
-            return "timeout"
+                                    return "blocked", "trust/approval dialog detected"
+                                return "ready", ""
+
+                # 2. Check process exit (fail closed on immediate crash / missing binary)
+                proc = self._block_process(block_id)
+                if proc.get("last_exit") is not None:
+                    tail = "\n".join(self._capture_text(block_id).splitlines()[-5:])
+                    return "exited", f"last_exit={proc.get('last_exit')}" + (f"\n{tail}" if tail else "")
+
+                # 3. Check screen for trust/approval dialogs before accepting any ready signal
+                cap = self._capture_text(block_id)
+                if TRUST_DIALOG_RE.search(cap):
+                    return "blocked", "trust/approval dialog detected"
+
+                # 4. Positive OSC 7501 signal
+                status = self._block_program_status(block_id)
+                if status:
+                    st = str(status.get("state") or "")
+                    if st == "blocked":
+                        return "blocked", "program_status=blocked"
+                    if st in ("idle", "done"):
+                        return "ready", ""
+
+                # 5. Bracketed-paste TUI fallback only for runners without native OSC 7501 ready
+                if not require_osc:
+                    if self._block_bracketed_paste(block_id) and cap.strip():
+                        if paste_seen_at is None:
+                            paste_seen_at = time.monotonic()
+                        elif (time.monotonic() - paste_seen_at) >= self.paste_settle_s:
+                            return "ready", ""
+                    else:
+                        paste_seen_at = None
+
+                time.sleep(min(0.25, max(0.02, deadline - time.monotonic())))
+            return "timeout", f"timed out after {self.startup_timeout_s}s"
         finally:
             stream.close()
 
@@ -865,6 +930,7 @@ class RexBackend:
             label,
             "-c", cwd,
             "--focus=false",
+            "--interactive",
             "--keep-open",
             "--json",
             "--", *self._launch_argv(runner, runner_args),
@@ -901,11 +967,12 @@ class RexBackend:
         block_id = str(block_ids[0])
         _run([self.bin, "block", "rename", block_id, name], check=False)
 
-        ready_state = self._wait_for_startup(block_id, session_id)
+        ready_state, ready_detail = self._wait_for_startup(block_id, session_id, runner)
         if ready_state == "blocked":
             return {
                 "host": "rex",
                 "status": "blocked",
+                "state": "blocked",
                 "workspace_id": session_id,
                 "tab_id": window_id,
                 "pane_id": block_id,
@@ -915,8 +982,9 @@ class RexBackend:
                 "note": "Runner paused on a trust/approval prompt; approve it directly in the Rex tab.",
             }
         if ready_state != "ready":
+            suffix = f" ({ready_detail})" if ready_detail else ""
             raise BstackError(
-                f"Runner '{runner}' failed to reach ready state in Rex tab '{label}' ({ready_state})."
+                f"Runner '{runner}' failed to reach ready state in Rex tab '{label}': {ready_state}{suffix}"
             )
 
         if first_prompt:
@@ -977,6 +1045,7 @@ class RexBackend:
             self.bin, "new", ws_label,
             "-c", cwd,
             "--window", tab_label,
+            "--interactive",
             "--keep-open",
             "--json",
             "--", *self._launch_argv(runner, runner_args),
@@ -1016,11 +1085,12 @@ class RexBackend:
         block_id = str(block_ids[0])
         _run([self.bin, "block", "rename", block_id, name], check=False)
 
-        ready_state = self._wait_for_startup(block_id, session_id)
+        ready_state, ready_detail = self._wait_for_startup(block_id, session_id, runner)
         if ready_state == "blocked":
             return {
                 "host": "rex",
                 "status": "blocked",
+                "state": "blocked",
                 "workspace_id": session_id,
                 "tab_id": window_id,
                 "pane_id": block_id,
@@ -1031,8 +1101,9 @@ class RexBackend:
                 "note": "Coordinator paused on a trust/approval prompt; approve it directly in Rex.",
             }
         if ready_state != "ready":
+            suffix = f" ({ready_detail})" if ready_detail else ""
             raise BstackError(
-                f"Coordinator '{name}' failed to reach ready state in Rex session '{ws_label}' ({ready_state})."
+                f"Coordinator '{name}' failed to reach ready state in Rex session '{ws_label}': {ready_state}{suffix}"
             )
 
         if first_prompt:
@@ -1109,6 +1180,12 @@ class RexBackend:
                 })
         return items
 
+    def _is_blocked(self, block_id: str) -> bool:
+        ps = self._block_program_status(block_id)
+        if ps and str(ps.get("state") or "") == "blocked":
+            return True
+        return bool(TRUST_DIALOG_RE.search(self._capture_text(block_id)))
+
     def send(
         self,
         *,
@@ -1123,6 +1200,15 @@ class RexBackend:
         resolved = self._resolve_target(target, workspace_id)
         block_id = resolved["block_id"]
         session_id = resolved["session_id"]
+
+        if self._is_blocked(block_id):
+            return {
+                "host": "rex",
+                "target": block_id,
+                "status": "blocked",
+                "state": "blocked",
+                "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
+            }
 
         if not wait:
             self._send_line(block_id, text)
@@ -1142,7 +1228,13 @@ class RexBackend:
                 report_file=report_file,
                 ignore_updated_at=before_updated,
             )
-            return {"host": "rex", "target": block_id, "status": "settled", "state": res["state"]}
+            st = str(res["state"])
+            return {
+                "host": "rex",
+                "target": block_id,
+                "status": "blocked" if st == "blocked" else "settled",
+                "state": st,
+            }
         finally:
             stream.close()
 
@@ -1187,11 +1279,14 @@ class RexBackend:
 
         deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         phase = "working" if until == "working-then-settled" else until
+        last_osc_state: str | None = None
 
-        if not ignore_updated_at:
-            cur = self._block_program_status(block_id)
-            if cur:
-                cur_state = str(cur.get("state") or "")
+        cur_snap = self._block_program_status(block_id)
+        if cur_snap:
+            cur_state = str(cur_snap.get("state") or "")
+            if cur_state:
+                last_osc_state = cur_state
+            if not ignore_updated_at:
                 if phase == "working" and cur_state == "working":
                     if until == "working":
                         return {"host": "rex", "target": block_id, "state": "working"}
@@ -1223,6 +1318,8 @@ class RexBackend:
                         upd = str(rec.get("updated_at") or "")
                         if ignore_updated_at and upd == ignore_updated_at:
                             continue
+                        if st:
+                            last_osc_state = st
                         if phase == "working":
                             if st == "working":
                                 if until == "working":
@@ -1237,7 +1334,12 @@ class RexBackend:
                         return {"host": "rex", "target": block_id, "state": "exited"}
 
             elif stream.eof:
-                if report_path and report_path.is_file() and report_path.stat().st_size > 0:
+                if (
+                    report_path
+                    and last_osc_state != "working"
+                    and report_path.is_file()
+                    and report_path.stat().st_size > 0
+                ):
                     return {"host": "rex", "target": block_id, "state": "done"}
                 cur = self._block_program_status(block_id)
                 if cur and str(cur.get("state") or "") in SETTLED_STATES:
@@ -1246,8 +1348,8 @@ class RexBackend:
                 detail = f": {err}" if err else ""
                 raise BstackError(f"Rex event stream ended before block '{block_id}' reached '{until}'{detail}")
 
-            # Secondary completion check via report file (works even if OSC 7501 is absent or quiet)
-            if report_path and phase in ("settled", "done"):
+            # Report-file fallback ONLY when block has never emitted OSC 7501 or is not actively working
+            if report_path and phase in ("settled", "done") and last_osc_state != "working":
                 if report_path.is_file():
                     st_info = report_path.stat()
                     if st_info.st_size > 0:

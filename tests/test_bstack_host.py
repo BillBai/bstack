@@ -21,6 +21,7 @@ def make_mock_rex(
     emit_osc: bool = True,
     write_report: Path | None = None,
     stay_open: bool = False,
+    always_working: bool = False,
     capture_text: str = "line1\nline2\nready prompt",
     last_exit: int | None = None,
     existing_windows: list[dict] | None = None,
@@ -84,6 +85,26 @@ if args[:1] in (["send"], ["send-key"]):
 
 if args[:1] == ["events"]:
     report = {str(write_report) if write_report else None!r}
+    if {always_working!r}:
+        for i in range(10):
+            sys.stdout.write(json.dumps({{
+                "type": "session_event",
+                "payload": {{
+                    "session_id": "session:s1",
+                    "event": {{
+                        "type": "block_event",
+                        "payload": {{
+                            "block_id": "block:b2",
+                            "creator_name": "com.superlogical.terminal",
+                            "name": "program_status_changed",
+                            "payload": {{"id": "", "record": {{"state": "working", "updated_at": f"w{{i}}"}}}},
+                        }},
+                    }},
+                }},
+            }}) + "\\n")
+            sys.stdout.flush()
+            time.sleep(0.1)
+        sys.exit(0)
     if {emit_osc!r}:
         if report:
             Path(report).write_text("## Blockers\\n\\nNone.\\n", encoding="utf-8")
@@ -189,6 +210,7 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("status=completed", sp.stdout)
             calls = log_file.read_text(encoding="utf-8")
             self.assertIn("DISABLE_AUTO_UPDATE=true", calls)
+            self.assertIn("--interactive", calls)
             self.assertIn("--keep-open", calls)
             self.assertIn('"--", "- fix the bug"', calls)
             self.assertIn('"rename", "block:b2", "work-worker"', calls)
@@ -298,6 +320,49 @@ class TestBstackHost(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("state=done", res.stdout)
+
+    def test_rex_report_file_does_not_end_wait_while_agent_still_working(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            report = tmp_path / "report.md"
+            report.write_text("partial draft\n", encoding="utf-8")
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", tmp_path / "rex.log", emit_osc=True, always_working=True
+            )
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REPORT_SETTLE_SEC": "0.05",
+            }
+            res = self.run_host(
+                ["wait", "work-worker", "--until", "working-then-settled", "--report-file", str(report), "--timeout", "400"],
+                env,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Timed out", res.stderr)
+
+    def test_rex_send_refuses_blocked_approval_dialog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "rex.log"
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                log_file,
+                emit_osc=False,
+                capture_text="Approve command?\n> Yes, proceed\n  Yes, just this once\n",
+            )
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+            }
+            res = self.run_host(["send", "work-worker", "Continue the task."], env)
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertIn("status=blocked", res.stdout)
+            calls = log_file.read_text(encoding="utf-8")
+            self.assertNotIn('"send"', calls)
+            self.assertNotIn('"send-key"', calls)
 
 
 if __name__ == "__main__":

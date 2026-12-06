@@ -191,7 +191,7 @@ def main(argv: list[str]) -> int:
                 dry_run=args.dry_run,
             )
             _emit(res, args.json)
-            return 2 if res.get("status") == "blocked" else 0
+            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
         if args.cmd == "open-coordinator":
             cwd = os.path.abspath(args.cwd)
@@ -221,7 +221,7 @@ def main(argv: list[str]) -> int:
                 dry_run=args.dry_run,
             )
             _emit(res, args.json)
-            return 2 if res.get("status") == "blocked" else 0
+            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
         if args.cmd == "list":
             items = backend.list_sessions(workspace_id=args.workspace, all_workspaces=args.all)
@@ -241,7 +241,7 @@ def main(argv: list[str]) -> int:
                 workspace_id=args.workspace,
             )
             _emit(res, args.json)
-            return 2 if res.get("status") == "blocked" else 0
+            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
         if args.cmd == "wait":
             res = backend.wait(
@@ -252,7 +252,7 @@ def main(argv: list[str]) -> int:
                 workspace_id=args.workspace,
             )
             _emit(res, args.json)
-            return 2 if res.get("status") == "blocked" else 0
+            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
         if args.cmd == "read":
             sys.stdout.write(
@@ -263,7 +263,7 @@ def main(argv: list[str]) -> int:
         if args.cmd == "close":
             res = backend.close(target=args.target, workspace_id=args.workspace)
             _emit(res, args.json)
-            return 2 if res.get("status") == "blocked" else 0
+            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
     except lib.BstackError as exc:
         print(f"Error: {exc}", file=sys.stderr)

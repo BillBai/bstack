@@ -338,7 +338,7 @@ class TestBstackReview(unittest.TestCase):
             self.assertTrue((out_dir / "diff.patch").is_file())
             self.assertIn("DISABLE_AUTO_UPDATE=true", log_file.read_text(encoding="utf-8"))
 
-    def test_rex_review_returns_exit_2_with_next_action_when_blocked(self) -> None:
+    def test_rex_review_blocked_exits_2_and_resume_runs_post_checks(self) -> None:
         from test_bstack_host import make_mock_rex
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -373,9 +373,35 @@ class TestBstackReview(unittest.TestCase):
                 },
             )
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
-            self.assertIn("status=blocked", res.stderr)
-            self.assertIn("next_action=", res.stderr)
-            self.assertIn("bstack-host send rev-opus-main", res.stderr)
+            self.assertIn("status=blocked", res.stdout)
+            self.assertIn("bstack-review --resume", res.stdout)
+            self.assertTrue((out_dir / "review-state.json").is_file())
+
+            # After owner approves dialog, --resume delivers, waits, and verifies HEAD & git status
+            mock_rex_ready = make_mock_rex(
+                tmp_path / "mock-rex-ready",
+                tmp_path / "rex-ready.log",
+                emit_osc=True,
+                stay_open=True,
+                write_report=out_dir / "report.md",
+                existing_windows=[{
+                    "window_id": "window:w2",
+                    "label": "rev:opus:main",
+                    "focused_block_id": "block:b2",
+                    "layers": [{"blocks": [{"block_id": "block:b2", "label": "rev-opus-main"}]}],
+                }],
+            )
+            res2 = self.run_review(
+                ["--resume", str(out_dir)],
+                env={
+                    "REX_BIN": str(mock_rex_ready),
+                    "REX_BLOCK": "block:b0",
+                    "BSTACK_REX_SEND_DELAY": "0",
+                },
+            )
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertIn("status=completed", res2.stdout)
+            self.assertIn("git_status_verified=unchanged", res2.stdout)
 
 
 if __name__ == "__main__":

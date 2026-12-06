@@ -27,7 +27,8 @@ which validates the pinned `base..candidate` range, exports inputs outside the r
 a background tab (`rev:<model>:<topic>`), and verifies `git status --porcelain`, `HEAD`,
 and `<out-dir>/report.md`. If `bstack-review` exits `2` (`status=blocked` on a trust or
 approval dialog), ask the owner to approve the dialog in that tab and then run the
-printed `next_action` command (never send keys to bypass it). Outside Herdr and Rex,
+printed `bstack-review --resume <out-dir>` command (never send keys to bypass it; resume
+runs the same `HEAD`, `git status`, and report checks). Outside Herdr and Rex,
 perform the same pinned export and post-run checks manually.
 
 ## Review criteria and report structure
