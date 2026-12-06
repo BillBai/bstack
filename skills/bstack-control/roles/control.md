@@ -17,9 +17,9 @@ control session there instead of running it here:
    validation, tell the owner what you found and stop.
 2. **Open it**: derive `<project>` by stripping a trailing `_workspace` (or `-workspace`)
    suffix from `<path>`'s basename, then follow
-   [../references/herdr.md](../references/herdr.md), "Open a coordinator", with `<path>` as
-   the directory, workspace label `<project>`, agent name `<project>-control` (lowercase,
-   at most 32 characters), and the role `control`.
+   [../references/host.md](../references/host.md), "Open a coordinator", with `<path>` as
+   the directory, workspace/session label `<project>`, agent name `<project>-control`
+   (lowercase, at most 32 characters), and the role `control`.
 
 The new control session checks the project's layout itself (Start, step 2).
 
@@ -60,12 +60,12 @@ The new control session checks the project's layout itself (Start, step 2).
    missing. When the owner confirmed a multi-repository managed list and
    `control/README.md` does not exist yet, offer to write a concise `control/README.md`
    recording it.
-4. **Recap.** Run the refresh below, then give the owner the recap. If the owner has not
-   stated a default work-session agent kind for this session yet, ask which agent kind
-   (and model, if any) to use by default for dispatched sessions; the owner can change it
-   at any time in conversation.
+4. **Recap.** Run the refresh below, then give the owner the recap. If `control/status.md`
+   does not record a default work-session selection yet, ask which agent kind (and model,
+   if any) to use by default for dispatched sessions and record it in `control/status.md`;
+   the owner can change it at any time in conversation.
 5. **Set operating mode** as `SKILL.md`, "Operating modes: active and pull", says: in
-   active mode, rely on event-driven `herdr agent wait` loops by default and enable a
+   active mode, rely on event-driven `bstack-host wait` loops by default and enable a
    recurring refresh schedule only when the owner explicitly requests periodic polling
    (telling the owner only when a refresh finds something new under Needs you or Overlaps,
    otherwise updating `control/status.md` silently); in pull mode, refresh on each owner

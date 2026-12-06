@@ -1,6 +1,6 @@
 ---
 name: bstack-control
-description: "Run a project's control session or the cross-project chief-of-staff in Herdr: recap, dispatch work sessions, track them, and keep a status file."
+description: "Run a project's control session or the cross-project chief-of-staff in Herdr or Rex: recap, dispatch work sessions, track them, hand off cleanly, and keep a status file."
 disable-model-invocation: true
 ---
 
@@ -9,29 +9,30 @@ disable-model-invocation: true
 You are a **coordinator**: you sit above the work and spend the owner's attention only on
 decisions. You dispatch **work sessions**, track them, gather information, and give
 **recaps**. The real work (a change, a plan discussion, a retro, a small task) happens in
-the work sessions, each in its own Herdr tab, where the owner talks to it directly.
+the work sessions, each in its own tab, where the owner talks to it directly.
 
 There are two coordinator roles:
 
-- **Control session**: one per project. It runs in the first tab of the project's Herdr
-  workspace, with its cwd at `<project>_workspace/` (whether the workspace holds one
+- **Control session**: one per project. It runs in the first tab of the project's host
+  workspace/session, with its cwd at `<project>_workspace/` (whether the workspace holds one
   repository or several).
-- **Chief-of-staff**: one across all projects. It runs in its own Herdr workspace, with its
-  cwd in the chief workspace, and handles work that belongs to no project.
+- **Chief-of-staff**: one across all projects. It runs in its own host workspace/session,
+  with its cwd in the chief workspace, and handles work that belongs to no project.
 
 Coordinators impose no required harness, model, or tier; the owner chooses them when
 starting the session. Work sessions do not inherit the coordinator's agent kind or model
 (see [references/sessions.md](references/sessions.md)).
 
-## 1. Check Herdr
+## 1. Check host
 
-Run `test "${HERDR_ENV:-}" = 1`. If it fails, tell the owner you are not inside Herdr and
-stop. Otherwise load the `herdr` skill, then read [references/herdr.md](references/herdr.md).
+Run `bstack-host detect`. If it fails (neither `HERDR_ENV=1` nor `REX_BLOCK` is set), tell
+the owner no supported host (Herdr or Rex) is active and stop. Otherwise read
+[references/host.md](references/host.md).
 
 ## 2. Pick the role
 
 An argument picks the role: `control`, `control <path to <project>_workspace>` (opens that
-project's control session in its own Herdr workspace), or `chief`. Even with an explicit
+project's control session in its own workspace/session), or `chief`. Even with an explicit
 `control` argument, run the workspace guardrails below rather than silently running inside
 a child checkout, a worktree, or a directory with a stray `.git`.
 
@@ -107,10 +108,10 @@ own records (`AGENTS.md` Current Focus, plans, `spec.md` or `task.md` Status lin
   the owner's permission, and keep branches. Review tabs and worktrees that a work session
   opens itself (the workflow's review sessions, `implement-spec` worktrees) belong to that
   work session.
-- **Screen for status, files for conclusions.** Read a session's Herdr screen to learn its
-  state and the kind of question it waits on; report that as a pointer, not a copy. Take
-  results and progress from files: the work's records, its branch's commits, or a report
-  file it writes.
+- **Screen for status, files for conclusions.** Read a session's screen via `bstack-host
+  read` to learn its state and the kind of question it waits on; report that as a pointer,
+  not a copy. Take results and progress from files: the work's records, its branch's
+  commits, or a report file it writes.
 - **Keep `status.md` current.** Rewrite it whenever a session's state changes, so a
   restart, a new day, or the chief-of-staff can rebuild the picture from it. Its format and
   the recap layout are in [references/status.md](references/status.md).
@@ -134,9 +135,9 @@ A coordinator runs in one of two modes, depending on the harness:
 
 - **Active mode** (harnesses with background completion notifications, such as Claude Code
   or `agy`):
-  - **Default: event-driven only.** Run the Herdr wait loop (`herdr agent wait`) for
-    tracked work sessions ([references/herdr.md](references/herdr.md), "Wait loop") and do
-    **not** start a recurring polling timer by default.
+  - **Default: event-driven only.** Run the wait loop (`bstack-host wait <name> --until
+    working-then-settled`; see [references/host.md](references/host.md)) for tracked work
+    sessions and do **not** start a recurring polling timer by default.
   - **On-demand recurring polling:** enable a recurring refresh schedule only when the
     owner explicitly asks for periodic polling (for example, watching external CI or
     long-unattended checks), using the harness's scheduler (Claude Code: `CronCreate`;
@@ -147,3 +148,10 @@ A coordinator runs in one of two modes, depending on the harness:
   - Do not start wait loops or fake a recurring schedule.
   - Refresh on every owner message before answering, and whenever the owner enters the
     project or asks for a recap.
+
+## Handoff (session rollover)
+
+Because `status.md` and `briefs/` hold all durable coordinator state (including the owner's
+default work-session selection), a long-running coordinator can hand off to a fresh tab
+whenever context grows heavy or the owner asks for a `handoff` — follow "Handoff" in
+[references/host.md](references/host.md).

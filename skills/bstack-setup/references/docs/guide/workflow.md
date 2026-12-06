@@ -11,7 +11,7 @@ current stage.
 | Stage / need | Read |
 | --- | --- |
 | Milestone or iteration planning, Discussion, Grill, `spec.md`, Spec Design Review, Tickets, or Briefing | [`workflow/planning.md`](workflow/planning.md) |
-| `/implement`, `/implement-spec`, `/implement-crew`, working a ticket, test gate, probes, or stopping points | [`workflow/implementation.md`](workflow/implementation.md) |
+| `/implement`, `/implement-spec`, `/bstack-imp-crew`, working a ticket, test gate, probes, or stopping points | [`workflow/implementation.md`](workflow/implementation.md) |
 | Code review (`bstack-review`), `review.md` template, CI gate, acceptance (`bstack-check-acceptance`), landing, or Retro | [`workflow/review-and-landing.md`](workflow/review-and-landing.md) |
 
 ## 1. Planning levels and records
@@ -74,11 +74,11 @@ Project skill configurations:
 - [triage-labels.md](../agents/triage-labels.md) — canonical triage labels.
 - [domain.md](../agents/domain.md) — `GLOSSARY.md` and ADR conventions.
 - [agent-environment.md](../agents/agent-environment.md) — runner, model, effort, and
-  `bstack-review` dispatch.
+  `bstack-host` / `bstack-review` dispatch.
 
 Use installed original skills (`mattpocock-skills` and `pstack`); never copy them into the
 repository. Skills declaring `disable-model-invocation: true` (`grill-with-docs`,
-`to-spec`, `to-tickets`, `implement`, `implement-spec`, `implement-crew`, `talk-to`,
+`to-spec`, `to-tickets`, `implement`, `implement-spec`, `bstack-imp-crew`, `bstack-drive`,
 `poteto-mode`, `interrogate`) stay out of automatic tool lists by design. Once the owner
 authorizes a stage or track, read its `SKILL.md` directly and follow it. Skill
 availability never authorizes advancing stages.
@@ -108,9 +108,9 @@ Match each task to one of three tracks:
    - Complete the single file `task.md` (under ~40 lines; optional `## Decisions`,
      `## Verification`, `## Review`; no `spec.md`, `tickets/`, or separate `review.md`),
      run `bstack-check-acceptance work-docs/<change>/`, pass the CI gate, and open the
-     acceptance report with the **three-part background structure** (current code behavior
-     -> existing problem -> how this change fixes it, plus a one-line flow sketch) before
-     waiting for the owner's landing instruction.
+     acceptance report with the three-part background structure
+     ([planning.md](workflow/planning.md#full-change-planning-stages)) before waiting for
+     the owner's landing instruction.
 3. **Full change (Matt Pocock workflow):** cross-module vertical slice, core architecture
    change, or change to a public API, format, or ABI contract.
    - Uses `work-docs/<change>/` (`m<x>-i<y>-<slug>` inside an iteration, `m0-i0-<slug>`

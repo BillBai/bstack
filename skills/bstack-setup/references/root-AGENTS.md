@@ -41,14 +41,12 @@ Read every item that matches your task:
 
 ## Working rules
 
-- **Workflow and stopping points.** Route each task through
+- **Workflow and stopping points.** Route every task through
   [workflow](docs/guide/workflow.md) and read only the phase sub-document for the current
-  stage. Stop before each review stage (spec design review and post-implementation code
-  review) so the owner decides whether to run it and which model(s) to use. Full
-  autonomous execution never overrides the 2-round hard cap on spec design review or code
-  review. Pushing a working branch (normal push, never force) to trigger CI needs no
-  confirmation; landing on `main`, pushing `main`, force-pushing, and deleting remote refs
-  require explicit owner instruction.
+  stage. Honor its human gates (owner confirmation before each review stage, the 2-round
+  review hard cap, and explicit owner instruction before landing on `main`, pushing
+  `main`, force-pushing, or deleting remote refs); normal working-branch pushes to trigger
+  CI need no confirmation.
 - **Work records.** Record planning and design decisions in their owning document under
   `docs/plans/`, a research note (`research/` or `docs/topics/`), or the change's
   `spec.md` / `task.md`; keep concise verification evidence in ticket `Comments` (or

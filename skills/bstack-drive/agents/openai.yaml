@@ -1,0 +1,6 @@
+interface:
+  display_name: "bstack Drive"
+  short_description: "Bridge the communication gap with a capable but hard-to-read coding agent in Herdr or Rex"
+  default_prompt: "Start bstack-drive: confirm which target agent to connect or attach to in Herdr or Rex, then drive the task in plain language."
+policy:
+  allow_implicit_invocation: false

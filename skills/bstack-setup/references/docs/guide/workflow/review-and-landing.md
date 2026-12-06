@@ -20,13 +20,12 @@ and effort(s) from [agent-environment.md](../../agents/agent-environment.md) to 
   sequential Regular-then-Expert stages. If skipped, record `Skipped by owner` in
   `work-docs/<change>/review.md`.
 
-Inside Herdr (`HERDR_ENV=1`), launch cross-family reviewers with the single command
-`bstack-review` ([agent-environment.md](../../agents/agent-environment.md#launching-cross-family-reviews-bstack-review)).
-It validates the pinned `base..candidate` range, exports `commits.txt`, `diff-stat.txt`,
-and `diff.patch` to `/tmp`, launches the reviewer in a new Herdr tab, and verifies
-`git status --porcelain`, `git rev-parse HEAD`, and the output report after completion.
-Outside Herdr, perform the same pinned export to `<dir>` outside the repo and verify
-`git status --porcelain` and `HEAD` manually after the run.
+Inside Herdr or Rex (`HERDR_ENV=1` or `REX_BLOCK`), launch cross-family reviewers with
+`bstack-review`
+([agent-environment.md](../../agents/agent-environment.md#dispatching-cross-family-tasks-and-reviews)),
+which validates the pinned `base..candidate` range, exports inputs outside the repo, opens
+a background tab, and verifies `git status --porcelain`, `HEAD`, and `<out-dir>/report.md`.
+Outside Herdr and Rex, perform the same pinned export and post-run checks manually.
 
 ## Review criteria and report structure
 
@@ -58,7 +57,8 @@ correctness review) use the same scope and two-bucket format:
 
 ## Convergence and review records
 
-- **Default 1 round, hard cap of 2 rounds (never bypassed by autonomous execution):**
+- **Default 1 round, 2-round hard cap**
+  ([workflow.md](../workflow.md#4-autonomous-execution-guardrail)):
   - When Round 1 repairs fix localized defects with failing-then-passing tests and leave
     core control flow, concurrency, and memory ownership unchanged, **converge immediately
     after Round 1**.
@@ -66,8 +66,8 @@ correctness review) use the same scope and two-bucket format:
     memory safety, or high-risk contracts (or when the owner requests it). Scope Round 2
     strictly to verifying Round 1 dispositions and reviewing the **incremental diff of
     Round 1 repairs**; reviewers do not re-roam unchanged files for new style points.
-  - **Never run a third round automatically**, even when the owner authorizes full
-    autonomous execution; bring any remaining dispute after Round 2 to the owner.
+  - Never run a third round automatically; bring any remaining dispute after Round 2 to
+    the owner.
 - **Static/read-only routine reviews, runnable repros only for contested claims:** routine
   reviews stay static/read-only (with optional targeted read-only commands). Invoke
   `pstack`'s `interrogate` skill (minimal runnable reproduction) only when a high-risk
@@ -115,9 +115,9 @@ Before presenting final acceptance:
 
 Present the final acceptance summary:
 
-- **For lightweight tasks and side-branch acceptance reports**, open with the **three-part
-  background structure plus a one-line flow sketch**: (1) current code behavior, (2)
-  existing problem, (3) how this change fixes it, plus a one-line flow sketch.
+- **For lightweight tasks and side-branch acceptance reports**, open with the three-part
+  background structure plus one-line flow sketch
+  ([planning.md](planning.md#full-change-planning-stages)).
 - Cover delivered behavior, verification and CI results, review outcome, selected
   `Suggestions & Alternatives` worth the owner's decision, deferred items, and every
   decision marked `pending owner confirmation` for the owner to confirm one by one.

@@ -17,7 +17,7 @@
   "skills": [
     "./skills/bstack-setup",
     "./skills/bstack-control",
-    "./skills/implement-crew",
-    "./skills/talk-to"
+    "./skills/bstack-imp-crew",
+    "./skills/bstack-drive"
   ]
 }

@@ -56,7 +56,7 @@ do not prepare later stages' code in advance.
    - **Stop and wait for the owner to approve the ticket breakdown** before publishing
      `tickets/<NN>-<slug>.md` using `to-tickets`'s native local template (step 5). After
      publishing tickets, **stop before implementation** so the owner selects the
-     implementation mode (`/implement`, `/implement-spec`, or `/implement-crew`);
+     implementation mode (`/implement`, `/implement-spec`, or `/bstack-imp-crew`);
      approving both the breakdown and an implementation mode in the same reply publishes
      tickets and starts implementation.
 
@@ -101,7 +101,7 @@ quotes.
 
 When the owner approves running a design review, dispatch the confirmed Large/XL model
 (recommending a family other than the spec author's) with fresh context and read-only
-repository boundaries via `bstack-review` inside Herdr (or writing its report to
+repository boundaries via `bstack-review` inside Herdr or Rex (or writing its report to
 `<dir>/<report>.md` outside the repository; see
 [agent-environment.md](../../agents/agent-environment.md)). Pass `spec.md`, cited plan or
 design documents, `docs/arch/architecture.md`, and `GLOSSARY.md`.
@@ -111,12 +111,12 @@ ownership, maintainability), architecture invariants, and internal consistency u
 shared two-bucket structure (`Blockers` and `Suggestions & Alternatives` in
 [review-and-landing.md](review-and-landing.md#review-criteria-and-report-structure)).
 
-Default to **1 round**, with a **hard cap of 2 rounds** (this cap still holds even when
-the owner authorizes full autonomous execution). Fix clear `Blockers` directly; bring any
-finding that alters an approved decision or complicates the architecture to the owner. Run
-Round 2 only when Round 1 materially changed the core design, scoping Round 2 strictly to
-revised sections and Round 1 dispositions. Record the concise summary in
-`work-docs/<change>/review.md` using the
+Default to **1 round** (subject to the
+[2-round hard cap](../workflow.md#4-autonomous-execution-guardrail)). Fix clear `Blockers`
+directly; bring any finding that alters an approved decision or complicates the
+architecture to the owner. Run Round 2 only when Round 1 materially changed the core
+design, scoping Round 2 strictly to revised sections and Round 1 dispositions. Record the
+concise summary in `work-docs/<change>/review.md` using the
 [compact `review.md` template](review-and-landing.md#compact-reviewmd-template).
 
 ## Briefing on a spec or tickets

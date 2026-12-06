@@ -15,7 +15,7 @@ When the cwd holds no `projects.md`, set the chief workspace up first:
 2. **The cwd is that directory** (empty or new): continue with Start below, which creates
    the files.
 3. **The cwd is elsewhere**, for example a project's main checkout: create the directory,
-   then open the chief there ([../references/herdr.md](../references/herdr.md), "Open a
+   then open the chief there ([../references/host.md](../references/host.md), "Open a
    coordinator"): label `chief`, agent name `chief`, role `chief`.
 
 ## Start
@@ -28,12 +28,12 @@ When the cwd holds no `projects.md`, set the chief workspace up first:
 2. **Check `projects.md`.** Each entry names the project, its `<project>_workspace` path
    (the control session's cwd), and its managed repository checkout(s) (or notes a simple
    standalone repository with no workspace). Tell the owner about any path missing on disk.
-3. **Summarize.** Run the refresh below, then give the owner the summary. If the owner has
-   not stated a default work-session agent kind for this session yet, ask which agent
-   kind (and model, if any) to use by default for dispatched sessions; the owner can
-   change it at any time in conversation.
+3. **Summarize.** Run the refresh below, then give the owner the summary. If `status.md`
+   does not record a default work-session selection yet, ask which agent kind (and model,
+   if any) to use by default for dispatched sessions and record it in `status.md`; the owner
+   can change it at any time in conversation.
 4. **Set operating mode** as `SKILL.md`, "Operating modes: active and pull", says: in
-   active mode, use event-driven `herdr agent wait` loops by default and schedule a
+   active mode, use event-driven `bstack-host wait` loops by default and schedule a
    recurring refresh only when the owner asks for periodic polling; in pull mode, refresh
    on each owner message.
 
@@ -43,12 +43,12 @@ A refresh is done when every project in `projects.md`, every source in `sources.
 your own work sessions have been read, and `status.md` holds the result.
 
 1. **Projects.** Read each project's `control/status.md`. Note its update time; if it is
-   stale, check `herdr agent list` and say whether that project's control session is
+   stale, check `bstack-host list --all` and say whether that project's control session is
    running. You read control sessions' files and their sessions' state; you send them no
    messages.
-2. **Project sessions.** Check `herdr agent list` against the sessions named in those
-   files, and read a session's screen ([../references/herdr.md](../references/herdr.md),
-   "Read a screen") when a file and the live state disagree.
+2. **Project sessions.** Check `bstack-host list --all` against the sessions named in those
+   files, and read a session's screen ([../references/host.md](../references/host.md),
+   "List, wait loop, read, and close") when a file and the live state disagree.
 3. **Sources.** Read each source in `sources.md` the way its entry says, and note new
    items that need the owner. An empty `sources.md` means the summary covers the projects
    alone.
@@ -63,15 +63,15 @@ project or source.
 ## Outside work
 
 Customer questions, consultations, ad-hoc ideas, file organization, agent configuration,
-and other work that belongs to no project come to you. Dispatch it in your own Herdr
-workspace, using `work/<name>/` for the work's notes and outputs. When a piece of work
+and other work that belongs to no project come to you. Dispatch it in your own host
+workspace/session, using `work/<name>/` for the work's notes and outputs. When a piece of work
 needs a project's repository changed, recommend that the owner hand it to that project's
 control session.
 
 ## Open a project's control session
 
 When the owner asks, or a refresh finds a project in `projects.md` whose control session
-is not running, offer to open it ([../references/herdr.md](../references/herdr.md), "Open a
+is not running, offer to open it ([../references/host.md](../references/host.md), "Open a
 coordinator"), with the project's `<project>_workspace` path as the directory, the label
 `<project>`, the agent name `<project>-control`, and the role `control`.
 

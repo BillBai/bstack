@@ -1,6 +1,6 @@
 # bstack
 
-Personal user-invoked agent skills for bootstrapping, migrating, and maintaining multi-agent engineering repositories.
+Personal user-invoked agent skills for bootstrapping, migrating, and maintaining multi-agent engineering repositories across **Herdr** and **Rex**.
 
 Every skill in `bstack` sets `disable-model-invocation: true` (and `allow_implicit_invocation: false` for Codex) so it consumes **zero context tokens** during normal sessions and loads only when explicitly invoked by the user.
 
@@ -8,7 +8,7 @@ Every skill in `bstack` sets `disable-model-invocation: true` (and `allow_implic
 
 ### Recommended: Local checkout + symlinks (instant updates across all agents)
 
-Clone the repository and run `install.sh` to symlink `skills/*` into your local user skill directories (`~/.claude/skills/` for Claude Code, `~/.tclaude/skills/` for `tclaude`, `~/.agents/skills/` for Codex and `pi`, and `~/.gemini/config/skills/` for Antigravity) and symlink `scripts/*` into `~/.local/bin/` (override with `--bin-dir`):
+Clone the repository and run `install.sh` to symlink `skills/*` into your local user skill directories (`~/.claude/skills/` for Claude Code, `~/.tclaude/skills/` for `tclaude`, `~/.agents/skills/` for Codex and `pi`, and `~/.gemini/config/skills/` for Antigravity) and symlink executable `scripts/*` into `~/.local/bin/` (override with `--bin-dir`):
 
 ```bash
 git clone https://github.com/BillBai/bstack.git ~/Workspace/bstack
@@ -44,9 +44,9 @@ Pick either `install.sh` symlinks or plugin installation per agent, not both, to
 | Command | Mode | Description |
 | --- | --- | --- |
 | [`/bstack-setup`](./skills/bstack-setup/SKILL.md) | User-invoked only | Bootstrap a new repository, migrate an existing repository, or incrementally update an already-adopted repository to the `bstack` engineering workflow and multi-agent configuration. |
-| [`/bstack-control`](./skills/bstack-control/SKILL.md) | User-invoked only | Run a project's control session or the cross-project chief-of-staff in Herdr: recap the state, dispatch work sessions into their own worktrees and tabs, track them, and keep a status file. |
-| [`/implement-crew`](./skills/implement-crew/SKILL.md) | User-invoked only | Implement a spec and its tickets wave-by-wave along the task-graph frontier across a mixed crew of local work and external agents (`codex`, `agy`, `claude`) in isolated worktrees and live Herdr tabs. |
-| [`/talk-to`](./skills/talk-to/SKILL.md) | User-invoked only | Act as a plain-language mediator between the owner and another live agent (such as Codex Astra) in a managed terminal tab: translate prompts, monitor progress, verify diffs, and explain dense output. |
+| [`/bstack-control`](./skills/bstack-control/SKILL.md) | User-invoked only | Run a project's control session or the cross-project chief-of-staff in Herdr or Rex: recap the state, dispatch work sessions into their own worktrees and tabs, track them, hand off cleanly, and keep a status file. |
+| [`/bstack-imp-crew`](./skills/bstack-imp-crew/SKILL.md) | User-invoked only | Implement a spec and its tickets wave-by-wave along the task-graph frontier across local work and external agents (`codex`, `agy`, `claude`) in isolated worktrees and live Herdr/Rex tabs. |
+| [`/bstack-drive`](./skills/bstack-drive/SKILL.md) | User-invoked only | Bridge the communication gap with a capable but hard-to-read live coding agent (such as Codex Astra) in a Herdr or Rex tab: unpack dense output into plain language while letting the worker do the heavy thinking and coding. |
 
 ### Companion skills
 
@@ -54,11 +54,12 @@ Pick either `install.sh` symlinks or plugin installation per agent, not both, to
 
 ## Helper scripts
 
-Installed into `~/.local/bin/` by `install.sh`:
+Installed into `~/.local/bin/` by `install.sh` (backed by the shared [`scripts/_bstack_lib.py`](./scripts/_bstack_lib.py) module, which is kept non-executable so `install.sh` leaves it in place):
 
 | Script | Description |
 | --- | --- |
-| [`bstack-review`](./scripts/bstack-review) | Validate a pinned `base..candidate` range, export diff and commit list to `/tmp`, launch a read-only cross-family review in a new Herdr tab per `agent-environment.md`, and verify `git status --porcelain` and `HEAD` stay unchanged. |
+| [`bstack-host`](./scripts/bstack-host) | Unified Herdr / Rex host and runner CLI (`detect`, `spawn`, `open-coordinator`, `list`, `send`, `wait`, `read`, `close`, `models`) used by all `bstack` skills and `bstack-review`. |
+| [`bstack-review`](./scripts/bstack-review) | Validate a pinned `base..candidate` range, export diff and commit list to `/tmp`, launch a read-only cross-family review in a new Herdr or Rex tab, and verify `git status --porcelain`, `HEAD`, and the output report. |
 | [`bstack-check-acceptance`](./scripts/bstack-check-acceptance) | Check `work-docs/<change>/` for cross-line `pending owner confirmation` markers, residual `grill.md`, and unchecked checkboxes in completed tickets. |
 
 An optional cross-tool pre-shell destructive-git guard template lives under [`skills/bstack-setup/references/hooks/`](./skills/bstack-setup/references/hooks/).

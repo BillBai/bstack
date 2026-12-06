@@ -15,9 +15,9 @@ explain the work and token tradeoff:
 - **`/implement-spec` (native subagents):** parallel unblocked frontier tickets within the
   active harness. Fresh implementer subagents work in isolated worktrees, and a merger
   subagent integrates them on the integration branch before running full tests.
-- **`/implement-crew` (mixed local + external crew):** runs `implement-spec` while
+- **`/bstack-imp-crew` (mixed local + external crew):** runs `implement-spec` while
   dispatching frontier tickets or exploration to external agents (`codex`, `agy`,
-  `claude`) in isolated worktrees and live Herdr tabs alongside local work.
+  `claude`) in isolated worktrees and live Herdr/Rex tabs alongside local work.
 
 Each subagent, external helper, and merger starts with fresh context by default (reusing
 an external helper's warm tab for a closely coupled next-wave ticket requires owner
@@ -119,8 +119,8 @@ and consult the owner for:
 - contradictory requirements in `spec.md` or `tickets/`, a weaker acceptance criterion, or
   required verification that cannot run;
 - a new user-facing name;
-- exhausted review rounds: **even when full autonomous execution is authorized, never
-  exceed the 2-round hard cap on spec design review or code review**; stop and bring
-  unresolved blockers after Round 2 to the owner;
+- exhausted review rounds (the
+  [2-round hard cap](../workflow.md#4-autonomous-execution-guardrail) — bring unresolved
+  blockers after Round 2 to the owner);
 - landing on `main`, pushing `main`, force pushes, or any destructive or hard-to-reverse
   action.

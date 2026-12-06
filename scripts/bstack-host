@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Unified host CLI for bstack across Herdr and Rex.
+
+Auto-detects the active terminal host (HERDR_ENV=1 -> Herdr, REX_BLOCK -> Rex)
+and exposes a single verb set for skills and scripts:
+  detect | spawn | open-coordinator | list | send | wait | read | close | models
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _bstack_lib as lib  # noqa: E402
+
+
+def _add_host_arg(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--host",
+        choices=("auto", "herdr", "rex"),
+        default="auto",
+        help="Target host backend (default: auto-detect HERDR_ENV / REX_BLOCK)",
+    )
+
+
+def _add_runner_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--runner", "--kind", required=True, choices=lib.SUPPORTED_RUNNERS)
+    p.add_argument("--model", default="", help="Exact runner/provider model ID")
+    p.add_argument("--effort", default="", help="Reasoning/thinking effort level")
+    p.add_argument("--add-dir", action="append", default=[], help="Extra directory access (repeatable)")
+    p.add_argument("--extra-arg", action="append", default=[], help="Extra native runner arg (repeatable)")
+
+
+def _emit(data: dict | list, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(v, list):
+                for item in v:
+                    print(f"[dry-run] {item}" if k == "planned_commands" else f"{k}={item}")
+            elif v != "":
+                print(f"{k}={v}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bstack-host",
+        description="Unified Herdr / Rex host and runner CLI for bstack skills.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_det = sub.add_parser("detect", help="Detect active host and current workspace/tab/pane")
+    _add_host_arg(p_det)
+    p_det.add_argument("--json", action="store_true")
+
+    p_models = sub.add_parser("models", help="Show canonical runner/model table")
+    p_models.set_defaults(_models=True)
+
+    p_spawn = sub.add_parser("spawn", help="Open a background tab and launch a runner")
+    _add_host_arg(p_spawn)
+    _add_runner_args(p_spawn)
+    p_spawn.add_argument("--cwd", default=os.getcwd(), help="Working directory (default: cwd)")
+    p_spawn.add_argument(
+        "--type",
+        dest="tab_type",
+        choices=lib.TAB_TYPES,
+        default="",
+        help="Optional tab purpose prefix (formats label as <type>:<label>, e.g. work:fix-login)",
+    )
+    p_spawn.add_argument("--label", required=True, help="Tab/window topic or full label")
+    p_spawn.add_argument("--name", default="", help="Agent/pane name (default: sanitized label)")
+    p_spawn.add_argument("--workspace", "--session", dest="workspace", default="", help="Target workspace/session ID")
+    p_spawn.add_argument("--first-prompt", default="", help="Initial prompt (e.g. slash command) sent alone first")
+    p_spawn.add_argument("--prompt", default="", help="Prompt to send after startup")
+    p_spawn.add_argument("--wait", action="store_true", help="Wait for --prompt to settle")
+    p_spawn.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
+    p_spawn.add_argument("--report-file", default="", help="Fallback output file path for non-OSC-7501 Rex waits")
+    p_spawn.add_argument("--dry-run", action="store_true")
+    p_spawn.add_argument("--json", action="store_true")
+
+    p_coord = sub.add_parser("open-coordinator", help="Open a new Herdr workspace or Rex session for a coordinator")
+    _add_host_arg(p_coord)
+    _add_runner_args(p_coord)
+    p_coord.add_argument("--cwd", required=True, help="Coordinator workspace directory")
+    p_coord.add_argument("--label", required=True, help="Workspace/session label (e.g. tater or chief)")
+    p_coord.add_argument("--name", default="", help="Coordinator agent/pane name (default: ctrl-<label>)")
+    p_coord.add_argument("--role", required=True, choices=("control", "chief"))
+    p_coord.add_argument("--first-prompt", default="", help="Optional first prompt before /bstack-control")
+    p_coord.add_argument("--dry-run", action="store_true")
+    p_coord.add_argument("--json", action="store_true")
+
+    p_list = sub.add_parser("list", help="List live sessions/tabs concisely")
+    _add_host_arg(p_list)
+    p_list.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_list.add_argument("--all", action="store_true", help="List across all workspaces/sessions")
+    p_list.add_argument("--json", action="store_true")
+
+    p_send = sub.add_parser("send", help="Send a prompt to a live agent/tab")
+    _add_host_arg(p_send)
+    p_send.add_argument("target", help="Agent name, tab/window label, or pane/block ID")
+    p_send.add_argument("text", help="Prompt text to send")
+    p_send.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_send.add_argument("--wait", action="store_true")
+    p_send.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
+    p_send.add_argument("--report-file", default="")
+    p_send.add_argument("--json", action="store_true")
+
+    p_wait = sub.add_parser("wait", help="Wait for an agent/tab state transition")
+    _add_host_arg(p_wait)
+    p_wait.add_argument("target", help="Agent name, tab/window label, or pane/block ID")
+    p_wait.add_argument(
+        "--until",
+        default="settled",
+        choices=("settled", "working", "idle", "done", "blocked", "error", "working-then-settled"),
+        help="Target state (use working-then-settled for active coordinator wait loops)",
+    )
+    p_wait.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_wait.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
+    p_wait.add_argument("--report-file", default="")
+    p_wait.add_argument("--json", action="store_true")
+
+    p_read = sub.add_parser("read", help="Read trimmed output from a live agent/tab")
+    _add_host_arg(p_read)
+    p_read.add_argument("target", help="Agent name, tab/window label, or pane/block ID")
+    p_read.add_argument("--mode", choices=("recent", "visible"), default="recent")
+    p_read.add_argument("--lines", type=int, default=40, help="Tail line count (default: 40)")
+    p_read.add_argument("--workspace", "--session", dest="workspace", default="")
+
+    p_close = sub.add_parser("close", help="Close a tab/window you created")
+    _add_host_arg(p_close)
+    p_close.add_argument("target", help="Agent name, tab/window label, or tab/window/pane ID")
+    p_close.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_close.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.cmd == "models":
+            sys.stdout.write(lib.MODELS_TABLE)
+            return 0
+
+        if args.cmd == "detect":
+            host = lib.detect_host(args.host)
+            if host == "none":
+                data = lib.HostContext(host="none").to_dict()
+                _emit(data, args.json)
+                return 1
+            backend = lib.get_backend(host)
+            _emit(backend.detect().to_dict(), args.json)
+            return 0
+
+        backend = lib.get_backend(args.host)
+
+        if args.cmd == "spawn":
+            cwd = os.path.abspath(args.cwd)
+            tab_label = lib.format_tab_label(args.label, args.tab_type)
+            name = (
+                lib.validate_agent_name(args.name)
+                if args.name
+                else lib.sanitize_agent_name(tab_label, f"agent-{args.runner}")
+            )
+            runner_args = lib.build_runner_args(
+                args.runner,
+                model=args.model or None,
+                effort=args.effort or None,
+                cwd=cwd,
+                add_dirs=args.add_dir,
+                extra_args=args.extra_arg,
+            )
+            res = backend.spawn(
+                cwd=cwd,
+                label=tab_label,
+                name=name,
+                runner=args.runner,
+                runner_args=runner_args,
+                workspace_id=args.workspace,
+                first_prompt=args.first_prompt,
+                prompt=args.prompt,
+                wait=args.wait,
+                timeout_ms=args.timeout,
+                report_file=args.report_file,
+                dry_run=args.dry_run,
+            )
+            _emit(res, args.json)
+            return 0
+
+        if args.cmd == "open-coordinator":
+            cwd = os.path.abspath(args.cwd)
+            ws_label = lib.format_workspace_label(args.label)
+            tab_label = lib.format_tab_label(ws_label, "ctrl")
+            name = (
+                lib.validate_agent_name(args.name)
+                if args.name
+                else lib.sanitize_agent_name(tab_label, f"ctrl-{args.role}")
+            )
+            runner_args = lib.build_runner_args(
+                args.runner,
+                model=args.model or None,
+                effort=args.effort or None,
+                cwd=cwd,
+                add_dirs=args.add_dir,
+                extra_args=args.extra_arg,
+            )
+            res = backend.open_coordinator(
+                cwd=cwd,
+                label=ws_label,
+                name=name,
+                runner=args.runner,
+                runner_args=runner_args,
+                role=args.role,
+                first_prompt=args.first_prompt,
+                dry_run=args.dry_run,
+            )
+            _emit(res, args.json)
+            return 0
+
+        if args.cmd == "list":
+            items = backend.list_sessions(workspace_id=args.workspace, all_workspaces=args.all)
+            if args.json:
+                print(json.dumps(items, indent=2))
+            else:
+                print(lib.format_list_table(items))
+            return 0
+
+        if args.cmd == "send":
+            res = backend.send(
+                target=args.target,
+                text=args.text,
+                wait=args.wait,
+                timeout_ms=args.timeout,
+                report_file=args.report_file,
+                workspace_id=args.workspace,
+            )
+            _emit(res, args.json)
+            return 0
+
+        if args.cmd == "wait":
+            res = backend.wait(
+                target=args.target,
+                until=args.until,
+                timeout_ms=args.timeout,
+                report_file=args.report_file,
+                workspace_id=args.workspace,
+            )
+            _emit(res, args.json)
+            return 0
+
+        if args.cmd == "read":
+            sys.stdout.write(
+                backend.read(target=args.target, mode=args.mode, lines=args.lines, workspace_id=args.workspace)
+            )
+            return 0
+
+        if args.cmd == "close":
+            res = backend.close(target=args.target, workspace_id=args.workspace)
+            _emit(res, args.json)
+            return 0
+
+    except lib.BstackError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

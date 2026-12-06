@@ -10,6 +10,7 @@ content shown to the owner. Both keep one order, so the owner can read either in
 # Status: <project or chief workspace>
 
 Updated: <YYYY-MM-DD HH:MM>
+Host: <herdr | rex> | Default work-session: <runner/model/effort or unset> | Mode: <active (event-driven) | active (polling) | pull>
 
 ## Needs you
 1. `<session>` (tab `<label>`): <pointer, see "Pointers">.

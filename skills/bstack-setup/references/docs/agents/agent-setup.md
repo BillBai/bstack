@@ -8,8 +8,8 @@ Daily model tiers, provider IDs, and task-routing rules are maintained in
 
 Set up the primary interactive agents you use — **Claude Code**, **Codex**, and **`agy`
 (Antigravity)** — along with **Cursor CLI (`agent` / `cursor-agent`)** and **`pi`** for
-supplementary and backup model providers, and **`herdr`** (recommended) for launching and
-observing delegated cross-family sessions in separate tabs.
+supplementary and backup model providers, and **`herdr`** or **`rex`** (recommended) for
+launching and observing delegated cross-family sessions in separate tabs.
 
 Keep API credentials and authentication tokens in user-global configuration rather than
 committing them to this repository.
@@ -35,13 +35,13 @@ personal preferences automatically on every session without tracking them in Git
   `interrogate`, `setup-pstack`) for prototypes, lightweight tasks, and contested-claim
   repros, made available to every active agent harness (`codex`, `agy`, `claude`, and
   `pi`).
-- **Recommended helper tools:** **`herdr`** (terminal multiplexer for watching delegated
-  agent sessions in separate tabs) and **`bstack`** (running `bstack/install.sh` symlinks
-  `bstack` skills and installs `bstack-review` and `bstack-check-acceptance` into
-  `~/.local/bin/`). Keep shared user-level skills aligned across harnesses; note that
-  `agy` scans `~/.gemini/config/skills/` globally rather than `~/.agents/skills/`, so
-  symlink shared skills such as `herdr` into `~/.gemini/config/skills/` (or register
-  `~/.agents/skills` in `~/.gemini/config/skills.json`).
+- **Recommended helper tools:** **`herdr`** or **`rex`** (terminal multiplexer for
+  watching delegated agent sessions in separate tabs) and **`bstack`** (running
+  `bstack/install.sh` symlinks `bstack` skills and installs `bstack-host`, `bstack-review`,
+  and `bstack-check-acceptance` into `~/.local/bin/`). Keep shared user-level skills
+  aligned across harnesses (for example, run `rex skill setup` for Rex, and symlink shared
+  skills into `~/.gemini/config/skills/` or register `~/.agents/skills` in
+  `~/.gemini/config/skills.json` for `agy`).
 
 Project-specific skill settings live in [domain.md](domain.md),
 [issue-tracker.md](issue-tracker.md), and [triage-labels.md](triage-labels.md).
@@ -78,6 +78,7 @@ Before starting a change on a new setup, verify that:
 1. Your primary agent CLIs run cleanly and can access the models listed in
    [agent-environment.md](agent-environment.md).
 2. The required Matt Pocock `SKILL.md` files and templates are readable from your active
-   harness, and `bstack-review` / `bstack-check-acceptance` are on your `PATH`.
+   harness, and `bstack-host` / `bstack-review` / `bstack-check-acceptance` are on your
+   `PATH`.
 3. `AGENTS.local.md` and (for Claude Code) `CLAUDE.local.md` are ignored by Git.
 4. Git author identity is configured for this repository.

@@ -7,13 +7,13 @@ its role.
 
 On the owner's word to start a piece of work:
 
-1. **Propose.** Give the owner the name (`[a-z][a-z0-9_-]{0,31}`, also the Herdr agent name
-   and tab label), the agent kind and explicit model and effort (using the default the
-   owner chose for this coordinator session, or asking the owner if none is set; never
-   inherit the coordinator's own kind and do not rely on a repository-hardcoded default),
-   the stage you take the owner to authorize, and, for the control session, the owning
-   repository (in a multi-repository workspace), the branch in that repository's
-   convention, and its base. Wait for agreement or corrections.
+1. **Propose.** Give the owner the name (`[a-z][a-z0-9_-]{0,31}`, also the tab label and
+   agent name), the agent kind and explicit model and effort (using the default recorded in
+   `status.md` for this coordinator, or asking the owner if unset; never inherit the
+   coordinator's own kind and do not rely on a repository-hardcoded default), the stage you
+   take the owner to authorize, and, for the control session, the owning repository (in a
+   multi-repository workspace), the branch in that repository's convention, and its base.
+   Wait for agreement or corrections.
 2. **Create the place it works.**
    - *Control session (repository work):*
      - `mkdir -p worktrees/<repo>`, then
@@ -38,18 +38,18 @@ On the owner's word to start a piece of work:
    - *Chief-of-staff:* `mkdir work/<name>`, a plain directory.
 3. **Write the brief** to `control/briefs/<name>.md` (control session) or
    `briefs/<name>.md` (chief-of-staff) from [work-brief.md](work-brief.md).
-4. **Open the session** ([herdr.md](herdr.md), "Open a work session").
+4. **Open the session** ([host.md](host.md), "Open a work session").
 5. **Record and track.** Add the row to `control/status.md` (control session) or
    `status.md` (chief-of-staff), recording the agent name and tab label. In active mode,
-   start the wait loop ([herdr.md](herdr.md), "Wait loop"); in pull mode, skip the wait
-   loop. Tell the owner which tab holds the session.
+   start the wait loop ([host.md](host.md), "List, wait loop, read, and close"); in pull
+   mode, skip the wait loop. Tell the owner which tab holds the session.
 
 ## Settle
 
 Active mode only. The wait loop notifies you when a session settles. Read its screen
-([herdr.md](herdr.md), "Read a screen"), classify it ([status.md](status.md), "Needs
-you"), update `status.md`, and tell the owner only when it needs them, as a **pointer**
-([status.md](status.md), "Pointers"). Then restart the wait loop for that session.
+([host.md](host.md)), classify it ([status.md](status.md), "Needs you"), update `status.md`,
+and tell the owner only when it needs them, as a **pointer** ([status.md](status.md),
+"Pointers"). Then restart the wait loop for that session.
 
 ## Check
 
@@ -58,14 +58,14 @@ or work directory and live session you can see has been accounted for, in both d
 
 1. **Rows to reality.** Check each row of `status.md` against `git -C <repo> worktree list`
    across each managed repository (control session) or `work/` (chief-of-staff), and
-   `herdr agent list`. A session that is gone while its worktree or directory remains
+   `bstack-host list`. A session that is gone while its worktree or directory remains
    becomes "session closed; worktree kept" under Needs you, with the offer to reopen it.
-2. **Reality to rows.** List every worktree or work directory, and every Herdr session in
-   your workspace, that has no row. Show them to the owner and add a row only on the
+2. **Reality to rows.** List every worktree or work directory, and every live session in
+   your workspace/session, that has no row. Show them to the owner and add a row only on the
    owner's word; review tabs and worktrees a work session opened itself join that
    session's row. On a first run this is how existing work enters the table.
-3. **State.** For each live session, read its screen ([herdr.md](herdr.md), "Read a
-   screen") and classify it ([status.md](status.md), "Needs you").
+3. **State.** For each live session, read its screen ([host.md](host.md)) when needed to
+   classify it ([status.md](status.md), "Needs you").
 4. **Progress.** For each work item, read its records and branch: `git -C <repo> log` on
    the branch since the main branch, the Status and Stage lines of its `spec.md` or
    `task.md`, its tickets, and its review notes; for outside or workspace-wide work, the

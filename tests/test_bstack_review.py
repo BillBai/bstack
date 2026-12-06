@@ -294,6 +294,44 @@ class TestBstackReview(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("outside the repository", res.stderr)
 
+    def test_rex_end_to_end_export_launch_and_verify(self) -> None:
+        from test_bstack_host import make_mock_rex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            out_dir = tmp_path / "out"
+            log_file = tmp_path / "rex.log"
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", log_file, emit_osc=True, write_report=out_dir / "report.md"
+            )
+            base, cand = make_test_repo(repo)
+
+            res = self.run_review(
+                [
+                    "--host", "rex",
+                    "--session", "session:s1",
+                    "--runner", "agy",
+                    "--model", "gemini-4-neon",
+                    "--effort", "xhigh",
+                    "--range", f"{base}..{cand}",
+                    "--repo", str(repo),
+                    "--out-dir", str(out_dir),
+                ],
+                env={
+                    "REX_BIN": str(mock_rex),
+                    "REX_BLOCK": "block:b0",
+                    "BSTACK_REX_SEND_DELAY": "0",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("status=completed", res.stdout)
+            self.assertIn("host=rex", res.stdout)
+            self.assertIn(f"agent_name=rev-agy-{cand[:8]}", res.stdout)
+            self.assertIn("git_status_verified=unchanged", res.stdout)
+            self.assertTrue((out_dir / "diff.patch").is_file())
+            self.assertIn("DISABLE_AUTO_UPDATE=true", log_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

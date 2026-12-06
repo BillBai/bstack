@@ -129,10 +129,14 @@ class TestInstallScript(unittest.TestCase):
                 capture_output=True, text=True, env=env, check=False,
             )
             self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
+            self.assertTrue((bin_dir / "bstack-host").is_symlink())
             self.assertTrue((bin_dir / "bstack-review").is_symlink())
             self.assertTrue((bin_dir / "bstack-check-acceptance").is_symlink())
+            self.assertFalse((bin_dir / "_bstack_lib.py").exists())
             self.assertTrue((fake_home / ".claude" / "skills" / "bstack-setup").is_symlink())
             self.assertTrue((fake_home / ".agents" / "skills" / "bstack-control").is_symlink())
+            self.assertTrue((fake_home / ".agents" / "skills" / "bstack-drive").is_symlink())
+            self.assertTrue((fake_home / ".agents" / "skills" / "bstack-imp-crew").is_symlink())
             self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "bstack-setup").is_symlink())
 
             # Check passes
