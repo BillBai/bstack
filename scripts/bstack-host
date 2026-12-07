@@ -99,6 +99,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_host_arg(p_list)
     p_list.add_argument("--workspace", "--session", dest="workspace", default="")
     p_list.add_argument("--all", action="store_true", help="List across all workspaces/sessions")
+    p_list.add_argument(
+        "--all-panes",
+        action="store_true",
+        help="Include unnamed/shell companion split panes (Rex)",
+    )
     p_list.add_argument("--json", action="store_true")
 
     p_send = sub.add_parser("send", help="Send a prompt to a live agent/tab")
@@ -224,7 +229,11 @@ def main(argv: list[str]) -> int:
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
         if args.cmd == "list":
-            items = backend.list_sessions(workspace_id=args.workspace, all_workspaces=args.all)
+            items = backend.list_sessions(
+                workspace_id=args.workspace,
+                all_workspaces=args.all,
+                all_panes=args.all_panes,
+            )
             if args.json:
                 print(json.dumps(items, indent=2))
             else:

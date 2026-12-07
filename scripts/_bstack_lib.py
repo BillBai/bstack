@@ -689,7 +689,13 @@ class HerdrBackend:
             "role": role,
         }
 
-    def list_sessions(self, workspace_id: str = "", all_workspaces: bool = False) -> list[dict[str, str]]:
+    def list_sessions(
+        self,
+        workspace_id: str = "",
+        all_workspaces: bool = False,
+        all_panes: bool = False,
+    ) -> list[dict[str, str]]:
+        del all_panes
         self.ensure_available()
         data = _parse_json(_run([self.bin, "agent", "list"]).stdout, "herdr agent list")
         raw = (data.get("result") or {}).get("agents")
@@ -864,15 +870,29 @@ class RexBackend:
         cmd = [self.bin, "window", "ls", *self._session_arg(session_id), "--json"]
         return _parse_json(_run(cmd).stdout, "rex window ls")
 
-    def _block_program_status(self, block_id: str, session_id: str = "") -> dict[str, Any] | None:
+    def _query_block_program_status(
+        self, block_id: str, session_id: str = ""
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Return (ok, record) where ok=False indicates the status lookup failed."""
         res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "program_status"], check=False)
         if res.returncode != 0 or not res.stdout.strip():
-            return None
+            return False, None
         try:
-            records = json.loads(res.stdout).get("records") or []
-            return records[0] if records and isinstance(records[0], dict) else None
+            payload = json.loads(res.stdout)
         except json.JSONDecodeError:
-            return None
+            return False, None
+        if not isinstance(payload, dict) or not isinstance(payload.get("records"), list):
+            return False, None
+        records = payload["records"]
+        if not records:
+            return True, None
+        if not isinstance(records[0], dict):
+            return False, None
+        return True, records[0]
+
+    def _block_program_status(self, block_id: str, session_id: str = "") -> dict[str, Any] | None:
+        _, record = self._query_block_program_status(block_id, session_id)
+        return record
 
     def _block_process(self, block_id: str, session_id: str = "") -> dict[str, Any]:
         res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "process"], check=False)
@@ -911,6 +931,11 @@ class RexBackend:
                     found.append(blk)
         return found
 
+    @staticmethod
+    def _is_named_block_label(label: str) -> bool:
+        norm = label.strip()
+        return bool(norm) and norm.lower() != "shell"
+
     def _resolve_target(self, target: str, session_id: str = "") -> dict[str, str]:
         data = self._window_ls(session_id)
         resolved_session = str(data.get("session_id") or session_id or self.env.get("REX_BLOCK", ""))
@@ -921,16 +946,26 @@ class RexBackend:
                 continue
             win_id = str(win.get("window_id") or "")
             win_label = str(win.get("label") or "")
-            blocks = self._iter_window_blocks(win)
+            blocks = [b for b in self._iter_window_blocks(win) if str(b.get("block_id") or "")]
             focused_block = str(win.get("focused_block_id") or "") or (
                 str(blocks[0].get("block_id") or "") if blocks else ""
             )
+            is_multi_pane = len(blocks) > 1
 
             matched_block = False
+            matched_explicit_block = False
             for blk in blocks:
                 blk_id = str(blk.get("block_id") or "")
                 blk_label = str(blk.get("label") or "")
-                if target == blk_id or (blk_label and target.lower() == blk_label.lower()):
+                is_named = self._is_named_block_label(blk_label)
+                if is_named:
+                    effective_label = blk_label
+                elif is_multi_pane:
+                    effective_label = "shell"
+                else:
+                    effective_label = blk_label
+                is_explicit_match = target == blk_id or (is_named and target.lower() == blk_label.lower())
+                if is_explicit_match or (effective_label and target.lower() == effective_label.lower()):
                     matches.append({
                         "session_id": resolved_session,
                         "window_id": win_id,
@@ -938,19 +973,23 @@ class RexBackend:
                         "label": win_label or blk_label,
                     })
                     matched_block = True
-            if not matched_block and (target == win_id or (win_label and target.lower() == win_label.lower())):
-                if len(blocks) > 1:
+                    if is_explicit_match:
+                        matched_explicit_block = True
+            matches_window = target == win_id or (win_label and target.lower() == win_label.lower())
+            if matches_window:
+                if is_multi_pane and not matched_explicit_block:
                     ids = ", ".join(str(b.get("block_id") or "") for b in blocks)
                     raise BstackError(
                         f"Rex window '{win_label or win_id}' has multiple split panes ({ids}); "
                         "target a specific agent name or block ID."
                     )
-                matches.append({
-                    "session_id": resolved_session,
-                    "window_id": win_id,
-                    "block_id": focused_block,
-                    "label": win_label,
-                })
+                if not matched_block:
+                    matches.append({
+                        "session_id": resolved_session,
+                        "window_id": win_id,
+                        "block_id": focused_block,
+                        "label": win_label,
+                    })
 
         if len(matches) == 1:
             return matches[0]
@@ -1340,7 +1379,12 @@ class RexBackend:
             "role": role,
         }
 
-    def list_sessions(self, workspace_id: str = "", all_workspaces: bool = False) -> list[dict[str, str]]:
+    def list_sessions(
+        self,
+        workspace_id: str = "",
+        all_workspaces: bool = False,
+        all_panes: bool = False,
+    ) -> list[dict[str, str]]:
         self.ensure_available()
         sessions_to_inspect: list[str] = []
         if all_workspaces:
@@ -1360,19 +1404,32 @@ class RexBackend:
                     continue
                 win_id = str(win.get("window_id") or "")
                 win_label = str(win.get("label") or "")
-                blocks = self._iter_window_blocks(win)
+                blocks = [b for b in self._iter_window_blocks(win) if str(b.get("block_id") or "")]
                 if not blocks:
                     fb = str(win.get("focused_block_id") or "")
                     if fb:
                         blocks = [{"block_id": fb, "label": ""}]
+                is_multi_pane = len(blocks) > 1
+                has_named_pane = any(
+                    self._is_named_block_label(str(b.get("label") or ""))
+                    for b in blocks
+                )
                 for blk in blocks:
                     block_id = str(blk.get("block_id") or "")
-                    if not block_id:
-                        continue
                     blk_label = str(blk.get("label") or "")
-                    display_name = blk_label if (blk_label and blk_label.lower() != "shell") else (win_label or block_id)
+                    is_named = self._is_named_block_label(blk_label)
 
-                    ps = self._block_program_status(block_id, real_sid)
+                    ps_ok, ps = self._query_block_program_status(block_id, real_sid)
+                    if not all_panes and is_multi_pane and has_named_pane and not is_named and ps_ok and ps is None:
+                        continue
+
+                    if is_named:
+                        display_name = blk_label
+                    elif is_multi_pane:
+                        display_name = "shell"
+                    else:
+                        display_name = win_label or block_id
+
                     proc = self._block_process(block_id, real_sid)
                     fg = str((proc.get("foreground") or {}).get("name") or "")
                     if ps:

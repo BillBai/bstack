@@ -82,7 +82,8 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
 ## List, wait loop, read, and close
 
 - **List live sessions:** `bstack-host list` (current workspace/session) or
-  `bstack-host list --all` (chief-of-staff across all projects).
+  `bstack-host list --all` (chief-of-staff across all projects); pass `--all-panes`
+  to include unnamed/shell companion split panes in Rex.
 - **Wait loop (active mode only):** run in a background shell:
   ```bash
   bstack-host wait <name> --until working-then-settled
@@ -95,8 +96,9 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
 - **Resume after machine sleep (Claude Code):** if a session stopped with
   `"API Error: Your computer went to sleep mid-response"`, run
   `bstack-host send <name> "Continue the task."` and note the stop under Host in `status.md`.
-- **Close a work session (owner permission only):** `bstack-host close <name>`. Leave
-  review tabs or worktrees opened by a work session itself untouched unless asked.
+- **Close a work session (owner permission only):** `bstack-host close <name>` (in Rex,
+  closes the entire tab/window including any companion split pane). Leave review tabs or
+  worktrees opened by a work session itself untouched unless asked.
 - **Remove a worktree (owner permission only):** confirm the worktree and any initialized
   submodule are clean and submodule commits are on their remote; a worktree with an
   initialized submodule needs `git -C <repo> worktree remove --force <worktree>`.

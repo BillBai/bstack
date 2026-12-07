@@ -25,6 +25,9 @@ def make_mock_rex(
     capture_text: str = "line1\nline2\nready prompt",
     last_exit: int | None = None,
     existing_windows: list[dict] | None = None,
+    block_program_status: dict[str, list[dict] | None] | None = None,
+    block_processes: dict[str, dict] | None = None,
+    block_captures: dict[str, str] | None = None,
 ) -> Path:
     wins = existing_windows if existing_windows is not None else [
         {
@@ -34,6 +37,9 @@ def make_mock_rex(
             "layers": [{"blocks": [{"block_id": "block:b2", "label": "work-worker"}]}],
         }
     ]
+    per_block_status = block_program_status or {}
+    per_block_proc = block_processes or {}
+    per_block_cap = block_captures or {}
     script = f"""#!/usr/bin/env python3
 import json, sys, time
 from pathlib import Path
@@ -42,6 +48,9 @@ log_file = Path({str(log_file)!r})
 args = sys.argv[1:]
 with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
+
+def _flag_val(flag: str) -> str:
+    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else ""
 
 if args[:2] == ["whoami", "--json"]:
     print(json.dumps({{
@@ -65,19 +74,31 @@ if args[:2] == ["block", "rename"]:
 
 if args[:2] == ["block", "call"]:
     method = args[-1]
+    bid = _flag_val("-b")
+    per_status = {per_block_status!r}
+    per_proc = {per_block_proc!r}
     if method == "program_status":
-        if {emit_osc!r}:
+        if bid in per_status:
+            if per_status[bid] is None:
+                sys.exit(1)
+            print(json.dumps({{"records": per_status[bid]}}))
+        elif {emit_osc!r}:
             print(json.dumps({{"records": [{{"state": "idle", "app": "antigravity", "updated_at": "t0"}}]}}))
         else:
             print(json.dumps({{"records": []}}))
     elif method == "process":
-        print(json.dumps({{"last_exit": {last_exit!r}, "foreground": {{"name": "agy", "pid": 123}}}}))
+        if bid in per_proc:
+            print(json.dumps(per_proc[bid]))
+        else:
+            print(json.dumps({{"last_exit": {last_exit!r}, "foreground": {{"name": "agy", "pid": 123}}}}))
     elif method == "modes":
         print(json.dumps({{"modes": [{{"name": "bracketed_paste", "set": True}}]}}))
     sys.exit(0)
 
 if args[:1] == ["capture"]:
-    print({capture_text!r})
+    bid = _flag_val("-b")
+    per_cap = {per_block_cap!r}
+    print(per_cap.get(bid, {capture_text!r}))
     sys.exit(0)
 
 if args[:1] in (["send"], ["send-key"]):
@@ -425,6 +446,423 @@ class TestBstackHost(unittest.TestCase):
             res_split = self.run_host(["send", "work:split", "hi"], {**env, "REX_BIN": str(mock_split)})
             self.assertEqual(res_split.returncode, 1)
             self.assertIn("multiple split panes", res_split.stderr)
+
+    def test_rex_list_hides_companion_shell_panes_by_default_and_shows_with_all_panes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wins = [
+                {
+                    "window_id": "window:w2",
+                    "label": "work:foo",
+                    "focused_block_id": "block:b3",
+                    "layers": [{"blocks": [
+                        {"block_id": "block:b2", "label": "work-foo"},
+                        {"block_id": "block:b3", "label": "shell"},
+                        {"block_id": "block:b4", "label": ""},
+                    ]}],
+                },
+            ]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                tmp_path / "rex.log",
+                existing_windows=wins,
+                block_program_status={
+                    "block:b2": [{"state": "idle", "app": "codex", "updated_at": "t0"}],
+                    "block:b3": [],
+                    "block:b4": [],
+                },
+                block_processes={
+                    "block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 100}},
+                    "block:b3": {"last_exit": None, "foreground": {"name": "lazygit", "pid": 101}},
+                    "block:b4": {"last_exit": None, "foreground": {"name": "zsh", "pid": 102}},
+                },
+            )
+            env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex)}
+
+            # Default list hides unnamed/"shell" companion panes without OSC program_status
+            ls_default = self.run_host(["list", "--json"], env)
+            self.assertEqual(ls_default.returncode, 0, ls_default.stderr)
+            items = json.loads(ls_default.stdout)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["name"], "work-foo")
+            self.assertEqual(items[0]["label"], "work:foo")
+            self.assertEqual(items[0]["pane_id"], "block:b2")
+
+            # --all-panes shows companion panes with NAME="shell" (never falling back to win_label)
+            ls_all = self.run_host(["list", "--all-panes", "--json"], env)
+            self.assertEqual(ls_all.returncode, 0, ls_all.stderr)
+            all_items = json.loads(ls_all.stdout)
+            self.assertEqual(len(all_items), 3)
+            by_pane = {i["pane_id"]: i for i in all_items}
+            self.assertEqual(by_pane["block:b2"]["name"], "work-foo")
+            self.assertEqual(by_pane["block:b3"]["name"], "shell")
+            self.assertEqual(by_pane["block:b3"]["label"], "work:foo")
+            self.assertEqual(by_pane["block:b3"]["runner"], "lazygit")
+            self.assertEqual(by_pane["block:b4"]["name"], "shell")
+            self.assertEqual(by_pane["block:b4"]["label"], "work:foo")
+            self.assertEqual(by_pane["block:b4"]["runner"], "zsh")
+
+    def test_rex_list_keeps_split_pane_with_osc_status_and_preserves_single_or_unnamed_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wins = [
+                {
+                    "window_id": "window:w2",
+                    "label": "work:foo",
+                    "focused_block_id": "block:b3",
+                    "layers": [{"blocks": [
+                        {"block_id": "block:b2", "label": "work-foo"},
+                        {"block_id": "block:b3", "label": "shell"},
+                        {"block_id": "block:b4", "label": "shell"},
+                    ]}],
+                },
+                {
+                    "window_id": "window:w3",
+                    "label": "scratch",
+                    "focused_block_id": "block:b5",
+                    "layers": [{"blocks": [
+                        {"block_id": "block:b5", "label": "shell"},
+                    ]}],
+                },
+                {
+                    "window_id": "window:w4",
+                    "label": "",
+                    "focused_block_id": "block:b6",
+                    "layers": [{"blocks": [
+                        {"block_id": "block:b6", "label": ""},
+                    ]}],
+                },
+                {
+                    "window_id": "window:w5",
+                    "label": "two-shells",
+                    "focused_block_id": "block:b7",
+                    "layers": [{"blocks": [
+                        {"block_id": "block:b7", "label": "shell"},
+                        {"block_id": "block:b8", "label": ""},
+                    ]}],
+                },
+            ]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                tmp_path / "rex.log",
+                existing_windows=wins,
+                block_program_status={
+                    "block:b2": [{"state": "idle", "app": "codex", "updated_at": "t0"}],
+                    "block:b3": [{"state": "working", "app": "claude", "updated_at": "t1"}],
+                    "block:b4": [],
+                    "block:b5": [],
+                    "block:b6": [],
+                    "block:b7": [],
+                    "block:b8": [],
+                },
+                block_processes={
+                    "block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 100}},
+                    "block:b3": {"last_exit": None, "foreground": {"name": "claude", "pid": 101}},
+                    "block:b4": {"last_exit": None, "foreground": {"name": "lazygit", "pid": 102}},
+                    "block:b5": {"last_exit": None, "foreground": {"name": "zsh", "pid": 103}},
+                    "block:b6": {"last_exit": None, "foreground": {"name": "zsh", "pid": 104}},
+                    "block:b7": {"last_exit": None, "foreground": {"name": "zsh", "pid": 105}},
+                    "block:b8": {"last_exit": None, "foreground": {"name": "htop", "pid": 106}},
+                },
+            )
+            env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex)}
+
+            ls = self.run_host(["list", "--json"], env)
+            self.assertEqual(ls.returncode, 0, ls.stderr)
+            items = json.loads(ls.stdout)
+            by_pane = {i["pane_id"]: i for i in items}
+
+            # Named agent pane and OSC-reporting split agent pane stay visible; lazygit companion is hidden
+            self.assertIn("block:b2", by_pane)
+            self.assertEqual(by_pane["block:b2"]["name"], "work-foo")
+            self.assertIn("block:b3", by_pane)
+            self.assertEqual(by_pane["block:b3"]["name"], "shell")
+            self.assertEqual(by_pane["block:b3"]["runner"], "claude")
+            self.assertEqual(by_pane["block:b3"]["state"], "working")
+            self.assertNotIn("block:b4", by_pane)
+
+            # Single-pane unnamed windows preserve win_label / block_id fallback
+            self.assertEqual(by_pane["block:b5"]["name"], "scratch")
+            self.assertEqual(by_pane["block:b6"]["name"], "block:b6")
+
+            # Multi-pane window with no named panes stays visible, using "shell" (not win_label)
+            self.assertEqual(by_pane["block:b7"]["name"], "shell")
+            self.assertEqual(by_pane["block:b8"]["name"], "shell")
+
+    def test_rex_read_send_wait_close_target_named_pane_with_companion_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "rex.log"
+            split_wins = [{
+                "window_id": "window:w2",
+                "label": "work:foo",
+                "focused_block_id": "block:b3",
+                "layers": [{"blocks": [
+                    {"block_id": "block:b2", "label": "work-foo"},
+                    {"block_id": "block:b3", "label": "shell"},
+                ]}],
+            }]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                log_file,
+                emit_osc=True,
+                existing_windows=split_wins,
+                block_program_status={
+                    "block:b2": [{"state": "idle", "app": "codex", "updated_at": "t0"}],
+                    "block:b3": [],
+                },
+                block_processes={
+                    "block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 100}},
+                    "block:b3": {"last_exit": None, "foreground": {"name": "lazygit", "pid": 101}},
+                },
+                block_captures={
+                    "block:b2": "agent output line\nready",
+                    "block:b3": "lazygit status pane",
+                },
+            )
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+            }
+
+            # Named agent pane works cleanly for read, send, wait, and close
+            rd = self.run_host(["read", "work-foo", "--lines", "10"], env)
+            self.assertEqual(rd.returncode, 0, rd.stderr)
+            self.assertIn("agent output line", rd.stdout)
+            self.assertNotIn("lazygit", rd.stdout)
+
+            sd = self.run_host(["send", "work-foo", "Continue."], env)
+            self.assertEqual(sd.returncode, 0, sd.stdout + sd.stderr)
+            self.assertIn("target=block:b2", sd.stdout)
+            self.assertIn("status=sent", sd.stdout)
+            logged = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            send_calls = [c for c in logged if c[:1] == ["send"]]
+            key_calls = [c for c in logged if c[:1] == ["send-key"]]
+            self.assertEqual(len(send_calls), 1)
+            self.assertEqual(len(key_calls), 1)
+            self.assertEqual(send_calls[0][send_calls[0].index("-b") + 1], "block:b2")
+            self.assertEqual(key_calls[0][key_calls[0].index("-b") + 1], "block:b2")
+
+            wt = self.run_host(["wait", "work-foo", "--until", "working-then-settled", "--timeout", "3000"], env)
+            self.assertEqual(wt.returncode, 0, wt.stdout + wt.stderr)
+            self.assertIn("target=block:b2", wt.stdout)
+            self.assertIn("state=done", wt.stdout)
+
+            # Bare window label still fails closed across read/send/wait
+            for cmd in (
+                ["read", "work:foo"],
+                ["send", "work:foo", "hi"],
+                ["wait", "work:foo", "--until", "settled", "--timeout", "1000"],
+            ):
+                res = self.run_host(cmd, env)
+                self.assertEqual(res.returncode, 1, f"expected fail-closed for {cmd}")
+                self.assertIn("multiple split panes", res.stderr)
+
+            cl = self.run_host(["close", "work-foo"], env)
+            self.assertEqual(cl.returncode, 0, cl.stderr)
+            self.assertIn("closed=window:w2", cl.stdout)
+
+    def test_rex_resolve_target_rejects_ambiguous_shell_across_empty_and_hidden_panes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "rex.log"
+            wins = [{
+                "window_id": "window:w2",
+                "label": "work:foo",
+                "focused_block_id": "block:b4",
+                "layers": [{"blocks": [
+                    {"block_id": "block:b2", "label": "work-foo"},
+                    {"block_id": "block:b3", "label": ""},
+                    {"block_id": "block:b4", "label": "shell"},
+                ]}],
+            }]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                log_file,
+                existing_windows=wins,
+                block_program_status={
+                    "block:b2": [{"state": "idle", "app": "codex", "updated_at": "t0"}],
+                    "block:b3": [{"state": "working", "app": "claude", "updated_at": "t1"}],
+                    "block:b4": [],
+                },
+                block_processes={
+                    "block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 100}},
+                    "block:b3": {"last_exit": None, "foreground": {"name": "claude", "pid": 101}},
+                    "block:b4": {"last_exit": None, "foreground": {"name": "zsh", "pid": 102}},
+                },
+                block_captures={
+                    "block:b2": "codex pane",
+                    "block:b3": "claude agent output",
+                    "block:b4": "hidden zsh prompt",
+                },
+            )
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+            }
+
+            # Default list displays block:b3 as NAME=shell while hiding block:b4
+            ls = self.run_host(["list", "--json"], env)
+            self.assertEqual(ls.returncode, 0, ls.stderr)
+            items = json.loads(ls.stdout)
+            self.assertEqual({i["pane_id"]: i["name"] for i in items}, {"block:b2": "work-foo", "block:b3": "shell"})
+
+            # Targeting "shell" must fail closed as ambiguous across both block:b3 and hidden block:b4
+            rd_amb = self.run_host(["read", "shell"], env)
+            self.assertEqual(rd_amb.returncode, 1)
+            self.assertIn("Ambiguous Rex target 'shell'", rd_amb.stderr)
+            self.assertIn("block:b3", rd_amb.stderr)
+            self.assertIn("block:b4", rd_amb.stderr)
+
+            sd_amb = self.run_host(["send", "shell", "Continue."], env)
+            self.assertEqual(sd_amb.returncode, 1)
+            self.assertIn("Ambiguous Rex target 'shell'", sd_amb.stderr)
+            logged_before = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            self.assertFalse(any(c[:1] in (["send"], ["send-key"]) for c in logged_before))
+
+            # Targeting the full block ID reaches the visible Claude pane cleanly
+            rd_ok = self.run_host(["read", "block:b3"], env)
+            self.assertEqual(rd_ok.returncode, 0, rd_ok.stderr)
+            self.assertIn("claude agent output", rd_ok.stdout)
+
+            sd_ok = self.run_host(["send", "block:b3", "Continue."], env)
+            self.assertEqual(sd_ok.returncode, 0, sd_ok.stdout + sd_ok.stderr)
+            logged_after = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            send_calls = [c for c in logged_after if c[:1] == ["send"]]
+            key_calls = [c for c in logged_after if c[:1] == ["send-key"]]
+            self.assertEqual(len(send_calls), 1)
+            self.assertEqual(len(key_calls), 1)
+            self.assertEqual(send_calls[0][send_calls[0].index("-b") + 1], "block:b3")
+            self.assertEqual(key_calls[0][key_calls[0].index("-b") + 1], "block:b3")
+
+    def test_rex_resolve_target_rejects_bare_shell_when_split_tab_is_named_shell(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "rex.log"
+            wins = [{
+                "window_id": "window:w2",
+                "label": "shell",
+                "focused_block_id": "block:b2",
+                "layers": [{"blocks": [
+                    {"block_id": "block:b2", "label": "work-foo"},
+                    {"block_id": "block:b3", "label": ""},
+                ]}],
+            }]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                log_file,
+                existing_windows=wins,
+                block_program_status={
+                    "block:b2": [{"state": "idle", "app": "codex", "updated_at": "t0"}],
+                    "block:b3": [],
+                },
+                block_processes={
+                    "block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 100}},
+                    "block:b3": {"last_exit": None, "foreground": {"name": "zsh", "pid": 101}},
+                },
+                block_captures={
+                    "block:b2": "work-foo output",
+                    "block:b3": "hidden zsh output",
+                },
+            )
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+            }
+
+            ls = self.run_host(["list", "--json"], env)
+            self.assertEqual(ls.returncode, 0, ls.stderr)
+            self.assertEqual([i["pane_id"] for i in json.loads(ls.stdout)], ["block:b2"])
+
+            # Bare "shell" matches the split tab label and generic alias -> must fail closed
+            rd_tab = self.run_host(["read", "shell"], env)
+            self.assertEqual(rd_tab.returncode, 1)
+            self.assertIn("multiple split panes", rd_tab.stderr)
+
+            sd_tab = self.run_host(["send", "shell", "Review marker"], env)
+            self.assertEqual(sd_tab.returncode, 1)
+            self.assertIn("multiple split panes", sd_tab.stderr)
+            logged_before = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line]
+            self.assertFalse(any(c[:1] in (["send"], ["send-key"]) for c in logged_before))
+
+            # Explicit agent name and full block ID continue to work cleanly
+            rd_agent = self.run_host(["read", "work-foo"], env)
+            self.assertEqual(rd_agent.returncode, 0, rd_agent.stderr)
+            self.assertIn("work-foo output", rd_agent.stdout)
+
+            rd_id = self.run_host(["read", "block:b3"], env)
+            self.assertEqual(rd_id.returncode, 0, rd_id.stderr)
+            self.assertIn("hidden zsh output", rd_id.stdout)
+
+    def test_rex_list_retains_companion_pane_when_program_status_lookup_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wins = [{
+                "window_id": "window:w2",
+                "label": "work:foo",
+                "focused_block_id": "block:b2",
+                "layers": [{"blocks": [
+                    {"block_id": "block:b2", "label": "work-foo"},
+                    {"block_id": "block:b3", "label": "shell"},
+                    {"block_id": "block:b4", "label": "shell"},
+                    {"block_id": "block:b5", "label": "shell"},
+                ]}],
+            }]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                tmp_path / "rex.log",
+                existing_windows=wins,
+                block_program_status={
+                    "block:b2": [{"state": "idle", "app": "codex", "updated_at": "t0"}],
+                    "block:b3": None,  # lookup fails (non-zero exit)
+                    "block:b4": [],    # confirmed empty records
+                    "block:b5": [None, {"state": "working"}],  # malformed first record
+                },
+                block_processes={
+                    "block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 100}},
+                    "block:b3": {"last_exit": None, "foreground": {"name": "claude", "pid": 101}},
+                    "block:b4": {"last_exit": None, "foreground": {"name": "lazygit", "pid": 102}},
+                    "block:b5": {"last_exit": None, "foreground": {"name": "claude", "pid": 103}},
+                },
+            )
+            env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex)}
+
+            ls = self.run_host(["list", "--json"], env)
+            self.assertEqual(ls.returncode, 0, ls.stderr)
+            by_pane = {i["pane_id"]: i for i in json.loads(ls.stdout)}
+            self.assertIn("block:b2", by_pane)
+            self.assertIn("block:b3", by_pane)
+            self.assertEqual(by_pane["block:b3"]["name"], "shell")
+            self.assertEqual(by_pane["block:b3"]["runner"], "claude")
+            self.assertNotIn("block:b4", by_pane)
+            self.assertIn("block:b5", by_pane)
+            self.assertEqual(by_pane["block:b5"]["name"], "shell")
+            self.assertEqual(by_pane["block:b5"]["runner"], "claude")
+
+    def test_herdr_list_accepts_all_panes_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_herdr = Path(tmp) / "mock-herdr"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if sys.argv[1:3] == ['agent', 'list']:\n"
+                "    print(json.dumps({'result': {'agents': [{'name': 'work-a', 'tab_label': 'work:a', "
+                "'kind': 'codex', 'agent_status': 'idle', 'pane_id': 'w1:t1:p1', 'tab_id': 'w1:t1', "
+                "'workspace_id': 'w1'}]}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(9)\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr)}
+            res = self.run_host(["list", "--all-panes", "--json"], env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            items = json.loads(res.stdout)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["name"], "work-a")
 
 
 if __name__ == "__main__":
