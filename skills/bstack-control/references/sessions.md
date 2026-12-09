@@ -7,13 +7,18 @@ its role.
 
 On the owner's word to start a piece of work:
 
-1. **Propose.** Give the owner the name (`[a-z][a-z0-9_-]{0,31}`, also the tab label and
-   agent name), the agent kind and explicit model and effort (using the default recorded in
-   `status.md` for this coordinator, or asking the owner if unset; never inherit the
-   coordinator's own kind and do not rely on a repository-hardcoded default), the stage you
-   take the owner to authorize, and, for the control session, the owning repository (in a
-   multi-repository workspace), the branch in that repository's convention, and its base.
-   Wait for agreement or corrections.
+1. **Propose (or direct-dispatch when fully specified).** Check `## Policies`, `Quota:`,
+   and overlaps first.
+   - If the owner already explicitly named the task, runner/model/effort (or confirmed the
+     default), and authorized stage, **and** there is no ambiguity, policy conflict, or
+     unplanned file overlap, dispatch immediately without an extra confirmation turn.
+   - Otherwise, propose the name (`[a-z][a-z0-9_-]{0,31}`, also the tab label and agent
+     name), the agent kind and explicit model and effort (using the default recorded in
+     `status.md` for this coordinator, or asking the owner if unset; never inherit the
+     coordinator's own kind and do not rely on a repository-hardcoded default), the stage
+     you take the owner to authorize, and, for the control session, the owning repository
+     (in a multi-repository workspace), the branch in that repository's convention, and its
+     base. Wait for agreement or corrections.
 2. **Create the place it works.**
    - *Control session (repository work):*
      - `mkdir -p worktrees/<repo>`, then
@@ -40,16 +45,26 @@ On the owner's word to start a piece of work:
    `briefs/<name>.md` (chief-of-staff) from [work-brief.md](work-brief.md).
 4. **Open the session** ([host.md](host.md), "Open a work session").
 5. **Record and track.** Add the row to `control/status.md` (control session) or
-   `status.md` (chief-of-staff), recording the agent name and tab label. In active mode,
-   start the wait loop ([host.md](host.md), "List, wait loop, read, and close"); in pull
-   mode, skip the wait loop. Tell the owner which tab holds the session.
+   `status.md` (chief-of-staff), recording the agent name and tab label, and mark the item
+   `[~]` in `## Queue` if tracked there. In active mode, start the debounced wait loop
+   ([host.md](host.md), "List, wait loop, read, focus, and close"); in pull mode, skip the
+   wait loop. If `spawn` returned `status=blocked` on a trust prompt, tell the owner to
+   approve it in that tab and (in active mode) wait on `--until idle` to deliver the brief
+   automatically once approved. Tell the owner which tab holds the session.
 
 ## Settle
 
-Active mode only. The wait loop notifies you when a session settles. Read its screen
-([host.md](host.md)), classify it ([status.md](status.md), "Needs you"), update `status.md`,
-and tell the owner only when it needs them, as a **pointer** ([status.md](status.md),
-"Pointers"). Then restart the wait loop for that session.
+Active mode only. The debounced wait loop notifies you when a session stays settled (or
+hits `blocked`/`error` immediately).
+
+1. Read its screen ([host.md](host.md)) and classify it ([status.md](status.md),
+   "Needs you").
+2. **Watchdog anomaly check:** also flag if a session crashed/exited unexpectedly, exceeded
+   a workflow review-round hard cap (e.g., >2 review rounds), or stalled with no progress.
+3. **Update `status.md` selectively:** edit `status.md` only if the session's stage,
+   blocker, or completion state changed (skip routine back-and-forth chatter).
+4. Notify the owner **only** when it needs them or hit an anomaly, as a 1-line **pointer**
+   ([status.md](status.md), "Pointers"). Then restart the debounced wait loop.
 
 ## Check
 

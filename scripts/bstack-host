@@ -3,7 +3,7 @@
 
 Auto-detects the active terminal host (HERDR_ENV=1 -> Herdr, REX_BLOCK -> Rex)
 and exposes a single verb set for skills and scripts:
-  detect | spawn | open-coordinator | list | send | wait | read | close | models
+  detect | spawn | open-coordinator | list | send | wait | read | focus | close | board | models
 """
 
 from __future__ import annotations
@@ -100,9 +100,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--workspace", "--session", dest="workspace", default="")
     p_list.add_argument("--all", action="store_true", help="List across all workspaces/sessions")
     p_list.add_argument(
+        "--all-hosts",
+        action="store_true",
+        help="Best-effort list across both Rex and Herdr when both servers are running",
+    )
+    p_list.add_argument(
         "--all-panes",
         action="store_true",
-        help="Include unnamed/shell companion split panes (Rex)",
+        help="Include unnamed/shell and companion board split panes (Rex)",
     )
     p_list.add_argument("--json", action="store_true")
 
@@ -125,6 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("settled", "working", "idle", "done", "blocked", "working-then-settled"),
         help="Target state (use working-then-settled for active coordinator wait loops)",
     )
+    p_wait.add_argument(
+        "--settle-debounce",
+        type=float,
+        default=None,
+        help="Seconds an idle/done state must persist before returning (0s for blocked/error; env: BSTACK_SETTLE_DEBOUNCE_SEC)",
+    )
     p_wait.add_argument("--workspace", "--session", dest="workspace", default="")
     p_wait.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
     p_wait.add_argument("--report-file", default="")
@@ -142,6 +153,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("target", help="Agent name, tab/window label, or tab/window/pane ID")
     p_close.add_argument("--workspace", "--session", dest="workspace", default="")
     p_close.add_argument("--json", action="store_true")
+
+    p_focus = sub.add_parser("focus", help="Focus an agent/tab")
+    _add_host_arg(p_focus)
+    p_focus.add_argument("target", help="Agent name, tab/window label, or pane/block ID")
+    p_focus.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_focus.add_argument("--json", action="store_true")
+
+    p_board = sub.add_parser("board", help="Manage the right-side companion Kanban/Dashboard pane")
+    _add_host_arg(p_board)
+    p_board.add_argument("action", choices=("open", "close", "toggle", "status"))
+    p_board.add_argument("--role", choices=("auto", "control", "chief"), default="auto")
+    p_board.add_argument("--cwd", default=os.getcwd(), help="Coordinator workspace path (default: cwd)")
+    p_board.add_argument("--ratio", type=int, default=45, help="Right-pane split percentage (default: 45)")
+    p_board.add_argument("--min-cols", type=int, default=180, help="Skip auto-open if terminal width < min-cols (default: 180)")
+    p_board.add_argument("--cols", type=int, default=None, help="Explicit terminal width override (for testing)")
+    p_board.add_argument("--force", action="store_true", help="Open even when terminal width < --min-cols")
+    p_board.add_argument("--pane", default="", help="Anchor pane/block ID")
+    p_board.add_argument("--tab", default="", help="Target tab/window ID")
+    p_board.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_board.add_argument("--dry-run", action="store_true")
+    p_board.add_argument("--json", action="store_true")
 
     return parser
 
@@ -161,6 +193,14 @@ def main(argv: list[str]) -> int:
                 return 1
             backend = lib.get_backend(host)
             _emit(backend.detect().to_dict(), args.json)
+            return 0
+
+        if args.cmd == "list" and args.all_hosts:
+            items = lib.list_all_hosts_sessions(all_panes=args.all_panes)
+            if args.json:
+                print(json.dumps(items, indent=2))
+            else:
+                print(lib.format_list_table(items, show_host=True))
             return 0
 
         backend = lib.get_backend(args.host)
@@ -253,12 +293,14 @@ def main(argv: list[str]) -> int:
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
         if args.cmd == "wait":
+            debounce_s = lib.resolve_settle_debounce(args.settle_debounce)
             res = backend.wait(
                 target=args.target,
                 until=args.until,
                 timeout_ms=args.timeout,
                 report_file=args.report_file,
                 workspace_id=args.workspace,
+                settle_debounce_s=debounce_s,
             )
             _emit(res, args.json)
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
@@ -269,10 +311,48 @@ def main(argv: list[str]) -> int:
             )
             return 0
 
+        if args.cmd == "focus":
+            res = backend.focus(target=args.target, workspace_id=args.workspace)
+            _emit(res, args.json)
+            return 0
+
         if args.cmd == "close":
             res = backend.close(target=args.target, workspace_id=args.workspace)
             _emit(res, args.json)
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
+
+        if args.cmd == "board":
+            cwd = os.path.abspath(args.cwd)
+            role = args.role
+            if role == "auto":
+                role = "chief" if (Path(cwd) / "projects.md").is_file() else "control"
+            if args.action == "status":
+                if isinstance(backend, lib.RexBackend):
+                    res = backend.board_status(tab_id=args.tab, pane_id=args.pane, workspace_id=args.workspace)
+                else:
+                    res = backend.board_status(tab_id=args.tab, pane_id=args.pane)
+            elif args.action == "close":
+                if isinstance(backend, lib.RexBackend):
+                    res = backend.board_close(tab_id=args.tab, pane_id=args.pane, workspace_id=args.workspace)
+                else:
+                    res = backend.board_close(tab_id=args.tab, pane_id=args.pane)
+            else:
+                open_kwargs = dict(
+                    cwd=cwd,
+                    role=role,
+                    ratio=args.ratio,
+                    min_cols=args.min_cols,
+                    cols=args.cols,
+                    pane_id=args.pane,
+                    tab_id=args.tab,
+                    force=args.force,
+                    dry_run=args.dry_run,
+                )
+                if isinstance(backend, lib.RexBackend):
+                    open_kwargs["workspace_id"] = args.workspace
+                res = backend.board_open(**open_kwargs) if args.action == "open" else backend.board_toggle(**open_kwargs)
+            _emit(res, args.json)
+            return 0
 
     except lib.BstackError as exc:
         print(f"Error: {exc}", file=sys.stderr)

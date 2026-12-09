@@ -22,19 +22,21 @@ When the cwd holds no `projects.md`, set the chief workspace up first:
 
 1. **Read the workspace.** Read `projects.md`, `sources.md`, `status.md`, and
    `AGENTS.local.md` when each exists. Create whichever of `projects.md`, `sources.md`,
-   `status.md` (from [../references/status.md](../references/status.md)), `briefs/`,
-   `work/`, and `reports/` is missing; for a new `projects.md`, ask the owner for the
-   projects and write them in the format below.
+   `status.md` (from [../references/status.md](../references/status.md)), `archive.md`,
+   `archive/briefs/`, `briefs/`, `work/`, and `reports/` is missing; for a new
+   `projects.md`, ask the owner for the projects and write them in the format below.
 2. **Check `projects.md`.** Each entry names the project, its `<project>_workspace` path
    (the control session's cwd), and its managed repository checkout(s) (or notes a simple
    standalone repository with no workspace). Tell the owner about any path missing on disk.
-3. **Summarize.** Run the refresh below, then give the owner the summary. If `status.md`
-   does not record a default work-session selection yet, ask which agent kind (and model,
-   if any) to use by default for dispatched sessions and record it in `status.md`; the owner
-   can change it at any time in conversation.
+3. **Companion board & summarize.** Run `bstack-host board open --role chief --cwd "$PWD"`
+   (auto-opens the right-side portfolio dashboard when terminal width `>= 180` cols; skips
+   silently on smaller screens). Run the refresh below, then give the owner the summary. If
+   `status.md` does not record a default work-session selection yet, ask which agent kind
+   (and model, if any) to use by default for dispatched sessions and record it in
+   `status.md`; the owner can change it at any time in conversation.
 4. **Set operating mode** as `SKILL.md`, "Operating modes: active and pull", says: in
-   active mode, use event-driven `bstack-host wait` loops by default and schedule a
-   recurring refresh only when the owner asks for periodic polling; in pull mode, refresh
+   active mode, use debounced event-driven `bstack-host wait` loops by default and schedule
+   a recurring refresh only when the owner asks for periodic polling; in pull mode, refresh
    on each owner message.
 
 ## Refresh
@@ -42,19 +44,22 @@ When the cwd holds no `projects.md`, set the chief workspace up first:
 A refresh is done when every project in `projects.md`, every source in `sources.md`, and
 your own work sessions have been read, and `status.md` holds the result.
 
-1. **Projects.** Read each project's `control/status.md`. Note its update time; if it is
-   stale, check `bstack-host list --all` and say whether that project's control session is
-   running. You read control sessions' files and their sessions' state; you send them no
-   messages.
-2. **Project sessions.** Check `bstack-host list --all` against the sessions named in those
+1. **Projects.** Read each project's `control/status.md`. Note its update time and flag any
+   project whose `status.md` is stale relative to live sessions or recent commits on its
+   main branch. You read control sessions' files and their sessions' state; you send them
+   no messages unless the owner explicitly asks you to relay an instruction.
+2. **Project sessions (multi-host).** Run `bstack-host list --all-hosts` (best-effort across
+   both Rex and Herdr when both servers are running) against the sessions named in those
    files, and read a session's screen ([../references/host.md](../references/host.md),
-   "List, wait loop, read, and close") when a file and the live state disagree.
+   "List, wait loop, read, focus, and close") when a file and the live state disagree.
 3. **Sources.** Read each source in `sources.md` the way its entry says, and note new
    items that need the owner. An empty `sources.md` means the summary covers the projects
    alone.
 4. **Own work.** Run "Check" in [../references/sessions.md](../references/sessions.md).
-5. **Write.** Rewrite `status.md`: Needs you grouped by project, then sources, then your
-   own work.
+   Rotate closed outside work beyond the last 5 entries to `archive.md` and move closed
+   briefs into `archive/briefs/`.
+5. **Write.** Update `status.md` in place: Needs you grouped by project, then sources, then
+   your own work.
 
 The summary to the owner uses the recap layout in
 [../references/status.md](../references/status.md), with each item prefixed by its
@@ -75,12 +80,28 @@ is not running, offer to open it ([../references/host.md](../references/host.md)
 coordinator"), with the project's `<project>_workspace` path as the directory, the label
 `<project>`, default name `ctrl-<project>` (tab `ctrl:<project>`), and the role `control`.
 
-## Documents
+## Fleet sync (`bstack` and shared tooling updates)
 
-For documents such as monthly reports, gather from the projects' records (commits on the
-main branch, plans, `spec.md` or `task.md` Status lines, each `control/status.md`) and from `sources.md`.
-Write the draft under `reports/` and show the owner. Publishing it anywhere outside this
-machine is the owner's word.
+When shared workflow tooling (such as `bstack`) lands updates that managed projects should
+adopt:
+
+1. Compare the tooling repo's `main` HEAD against each managed project's recent commits or
+   `control/status.md` / `control/archive.md` to see which projects lag behind.
+2. Report the drift list to the owner and, on the owner's word, prepare consistent update
+   instructions or briefs for each lagging project (relaying to a project's control session
+   only on the owner's explicit instruction).
+
+## Documents and executive reports
+
+For documents such as monthly reports, self-evaluations, or cross-project summaries:
+
+1. Gather ground truth from each project's `git log` on the main branch, plans, `spec.md` /
+   `task.md` Status lines, `control/status.md`, `control/archive.md`, and `sources.md`.
+2. For external or management audiences, translate internal milestone/iteration codes and
+   internal package acronyms into plain product and technical outcomes unless the owner asks
+   to keep internal IDs.
+3. Write the draft under `reports/` and show the owner. Publishing it anywhere outside this
+   machine is the owner's word.
 
 ## `projects.md` and `sources.md`
 

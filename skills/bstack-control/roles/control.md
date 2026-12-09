@@ -55,21 +55,23 @@ The new control session checks the project's layout itself (Start, step 2).
      `AGENTS.local.md` nor `<repo>/AGENTS.local.md` exists: work sessions would see no
      personal preferences, or a repo-level file or link would show as untracked in every
      worktree.
-3. **Prepare.** Create whichever of `worktrees/`, `control/briefs/`, and
-   `control/status.md` (from [../references/status.md](../references/status.md)) is
-   missing. When the owner confirmed a multi-repository managed list and
+3. **Prepare.** Create whichever of `worktrees/`, `control/briefs/`, `control/archive/briefs/`,
+   `control/archive.md`, and `control/status.md` (from [../references/status.md](../references/status.md))
+   is missing. When the owner confirmed a multi-repository managed list and
    `control/README.md` does not exist yet, offer to write a concise `control/README.md`
-   recording it.
-4. **Recap.** Run the refresh below, then give the owner the recap. If `control/status.md`
-   does not record a default work-session selection yet, ask which agent kind (and model,
-   if any) to use by default for dispatched sessions and record it in `control/status.md`;
-   the owner can change it at any time in conversation.
+   recording it (and an optional `Plan:` path if a repo maintains a structured `progress.md`).
+4. **Companion board & recap.** Run `bstack-host board open --role control --cwd "$PWD"`
+   (auto-opens the right-side Kanban/Dashboard pane when terminal width `>= 180` cols;
+   skips silently on narrower screens). Run the refresh below, then give the owner the
+   recap. If `control/status.md` does not record a default work-session selection yet, ask
+   which agent kind (and model, if any) to use by default for dispatched sessions and record
+   it in `control/status.md`; the owner can change it at any time in conversation.
 5. **Set operating mode** as `SKILL.md`, "Operating modes: active and pull", says: in
-   active mode, rely on event-driven `bstack-host wait` loops by default and enable a
-   recurring refresh schedule only when the owner explicitly requests periodic polling
-   (telling the owner only when a refresh finds something new under Needs you or Overlaps,
-   otherwise updating `control/status.md` silently); in pull mode, refresh on each owner
-   message.
+   active mode, rely on debounced event-driven `bstack-host wait` loops by default and
+   enable a recurring refresh schedule only when the owner explicitly requests periodic
+   polling (telling the owner only when a refresh finds something new under Needs you or
+   Overlaps, otherwise updating `control/status.md` silently); in pull mode, refresh on each
+   owner message.
 
 ## Refresh
 
@@ -111,23 +113,40 @@ When the owner considers letting two changes implement at once, report the overl
 result for that pair: the project's workflow allows it only when they change no shared area
 and the plan sets no dependency between them.
 
-## After a landing
+## After a landing (one-shot cleanup)
 
-The owner lands a change in its work session. On the owner's word afterwards:
+The owner lands a change in its work session.
 
-1. **Fast-forward** the owning repository's main checkout to the landed commit:
-   `git -C <repo> merge --ff-only <ref>`, where `<ref>` is the landed change branch or,
-   after `git -C <repo> fetch`, `origin/<main>`. Stop and ask the owner if it cannot
-   fast-forward. If the harness's permission check blocks the command, give the owner the
-   command to run with `!`.
-2. **Propose cleanup**: the tab, the session, and the worktree you created for it. Keep the
-   branch. Before removing a worktree (`git -C <repo> worktree remove <worktree>`), check
-   that it and any initialized submodule are clean and that the submodule's commit is on
-   its remote; a worktree with an initialized submodule needs
-   `git -C <repo> worktree remove --force <worktree>`.
-3. **Remind about a change planned beside it.** When a work session planned the next change
-   while this one was implemented, tell the owner that its session rebases onto the new
-   main branch and checks its spec and tickets against the landed code before it
-   implements. Report it as a pointer to that session; do not message the session unless
-   the owner asks.
-4. **Propose the next work** from the project's plan and `control/status.md`.
+- **One-shot cleanup:** When the owner asks to clean up a landed work item (for example,
+  "clean up `<name>`" or "`<name>` 清理"), treat that single instruction as permission to
+  execute the complete safe post-landing sequence in **one turn** (do not split into extra
+  confirmation turns unless a safety check fails):
+  1. **Verify clean & fast-forward** the owning repository's main checkout to the landed
+     commit: `git -C <repo> merge --ff-only <ref>`, where `<ref>` is the landed change
+     branch or, after `git -C <repo> fetch`, `origin/<main>`. Stop and ask the owner if it
+     cannot fast-forward or if the worktree/submodule has uncommitted or unpushed changes.
+     If the harness's permission check blocks the command, give the owner the command to
+     run with `!`.
+  2. **Close and remove:** close the tab/session you created for it (`bstack-host close`)
+     and remove the clean worktree (`git -C <repo> worktree remove <worktree>`, or
+     `--force` when clean with an initialized submodule whose commit is pushed). **Keep the
+     branch.**
+  3. **Rotate records:** remove the closed row from `## Work`, add a 1-line entry at the
+     top of `## Recently landed` (rotating entries beyond 5 into `control/archive.md`),
+     mark the item `[x]` in `## Queue`, and move `control/briefs/<name>.md` to
+     `control/archive/briefs/`.
+  4. **Remind about parallel work & propose next:** if another work session planned the
+     next change beside it, remind the owner (as a pointer) that it should rebase onto the
+     updated main branch before implementing; then propose the next item from `## Queue`
+     and the project's plan (respecting `## Policies` and `Quota:`).
+- When the owner only reports that a change landed without yet asking to clean up, run step
+  1 (fast-forward) and propose cleanup in one line.
+
+## Explain on demand
+
+By default, keep proactive status updates to 1-line pointers (D20). When the owner asks
+you to unpack a work session's dense output, Grill question, or review finding ("explain
+what `<session>` is saying", "how should I reply?"), read the relevant screen or files and
+give a clear, plain-language explanation with concrete examples and a recommended reply —
+still letting the owner decide and answer in the work session's tab (or relaying only on
+the owner's explicit word).

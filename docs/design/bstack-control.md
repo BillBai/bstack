@@ -287,3 +287,52 @@ The owner, 2026-11-16 (project name omitted): "我发现现在的 <project>-cont
 
 The owner said to write the skill ("写", 2026-11-15). Pushing this repository needs the
 owner's instruction.
+
+---
+
+## Follow-up retro & redesign (2026-12-09)
+
+A historical retro across 17 coordinator sessions (384 owner turns, 1,866 system wakeups,
+1,069 `status.md` writes) identified six high-leverage improvements, approved by the owner
+on 2026-12-09:
+
+### D21. Companion Kanban/Dashboard pane (`bstack-board`)
+A zero-dependency Python 3.12 stdlib `curses` + `select.kqueue()` TUI (`scripts/bstack-board`)
+opens on the right side of `ctrl:<project>` and `ctrl:chief` via `bstack-host board open`
+(`--ratio 45`, `--min-cols 180`, `--focus=false`). It solves both recurring progress/roadmap
+queries (~20% of `control` turns) and wide-monitor readability (`>150` cols) at zero LLM
+token cost. It is a pure view over existing sources (`status.md`, worktree `spec.md`/`task.md`
+and `tickets/*.md`, `git`, `bstack-host list --all-hosts`, and optional repo `progress.md`),
+adding zero extra files for the coordinator LLM to maintain. Both Rex and Herdr filter the
+`bstack-board` pane out of `bstack-host list` and target resolution.
+
+### D22. Active-mode settle debounce & quiet discipline
+`bstack-host wait --until working-then-settled` accepts `--settle-debounce <seconds>`
+(coordinators pass `45`), requiring `idle`/`done` to persist before waking while returning
+immediately (`0s`) on `blocked`/`error`. Combined with in-place `edit_file` updates only on
+real state transitions and ignoring empty harness idle notices, this prevents interactive-chat
+wakeup storms from burning coordinator context.
+
+### D23. Slim `status.md` schema + `archive.md` rotation + `## Queue` & `## Policies`
+`## Work` holds active/paused work only; `## Recently landed` caps at 5 lines and rotates
+older entries to append-only `archive.md` (and closed briefs to `archive/briefs/`). A compact
+`## Queue` checklist (or `Plan:` pointing to a repo's `progress.md`) powers roadmap visibility,
+and `## Policies` + `Quota:` persist durable routing/safety rules across handoffs without
+one-off `handoff-*.md` essays.
+
+### D24. One-shot cleanup & reduced-friction dispatch
+Saying "clean up `<work>`" authorizes the complete safe post-landing sequence (verify clean,
+fast-forward main, close tab, remove worktree, keep branch, rotate to `archive.md`, propose
+next) in one turn. When the owner gives explicit unambiguous dispatch parameters with no
+overlap or policy conflict, the coordinator dispatches immediately. After a `status=blocked`
+trust dialog, active coordinators wait on `--until idle` to deliver the brief once the owner
+approves it manually.
+
+### D25. Multi-host visibility (`--all-hosts`)
+`bstack-host list --all-hosts` best-effort queries both Rex and Herdr when both servers are
+running, eliminating blind spots in `chief` and `bstack-board` during dual-host usage.
+
+### D26. `chief` refocus & `control` explain-on-demand
+`roles/chief.md` adds explicit Fleet Sync and External/Executive Report guidance reflecting
+actual usage; `roles/control.md` pairs D20 (1-line pointers by default) with explicit
+on-demand plain-language explanations when the owner asks to unpack dense work-session output.

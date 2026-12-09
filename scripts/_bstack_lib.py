@@ -23,6 +23,8 @@ from typing import Any
 SUPPORTED_RUNNERS = ("claude", "codex", "agy", "cursor", "pi")
 TAB_TYPES = ("ctrl", "work", "rev", "crew", "drive")
 SETTLED_STATES = frozenset({"idle", "done", "blocked", "error"})
+IMMEDIATE_SETTLED_STATES = frozenset({"blocked", "error", "exited"})
+BOARD_PANE_LABEL = "bstack-board"
 KNOWN_MODEL_TOKENS = (
     "fable", "opus", "sonnet", "haiku",
     "astra", "sol", "terra",
@@ -129,6 +131,32 @@ def runner_binary(runner: str) -> str:
     raise BstackError(
         f"Unsupported runner '{runner}' (expected: {', '.join(SUPPORTED_RUNNERS)})"
     )
+
+
+def board_binary(env: dict[str, str] | None = None) -> str:
+    e = os.environ if env is None else env
+    override = e.get("BSTACK_BOARD_BIN", "").strip()
+    if override:
+        return override
+    sibling = Path(__file__).resolve().parent / "bstack-board"
+    if sibling.is_file():
+        return str(sibling)
+    found = shutil.which("bstack-board")
+    return found or "bstack-board"
+
+
+def resolve_settle_debounce(
+    requested: float | None,
+    env: dict[str, str] | None = None,
+) -> float:
+    if requested is not None:
+        if requested < 0:
+            raise BstackError("--settle-debounce must be >= 0")
+        return float(requested)
+    val = _env_float(os.environ if env is None else env, "BSTACK_SETTLE_DEBOUNCE_SEC", 0.0)
+    if val < 0:
+        raise BstackError("BSTACK_SETTLE_DEBOUNCE_SEC must be >= 0")
+    return val
 
 
 def _claude_additional_dirs(env: dict[str, str] | None = None) -> tuple[str, ...]:
@@ -710,6 +738,7 @@ class HerdrBackend:
             if ws_filter and ws and ws != ws_filter:
                 continue
             items.append({
+                "host": "herdr",
                 "name": str(a.get("name") or a.get("agent_name") or a.get("pane_id") or ""),
                 "label": str(a.get("tab_label") or a.get("name") or ""),
                 "runner": str(a.get("agent") or a.get("kind") or a.get("agent_kind") or ""),
@@ -774,6 +803,7 @@ class HerdrBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         workspace_id: str = "",
+        settle_debounce_s: float = 0.0,
     ) -> dict[str, Any]:
         del report_file, workspace_id
         self.ensure_available()
@@ -796,6 +826,32 @@ class HerdrBackend:
             raise BstackError(f"Unsupported --until state '{until}'")
 
         state = self._parse_status(res.stdout) or until
+        if until in ("settled", "working-then-settled") and settle_debounce_s > 0:
+            while state not in IMMEDIATE_SETTLED_STATES:
+                deb_ms = max(1, int(settle_debounce_s * 1000))
+                if deadline is not None:
+                    rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        break
+                    deb_ms = min(deb_ms, rem_ms)
+                rework = _run(
+                    [self.bin, "agent", "wait", target, "--until", "working", "--timeout", str(deb_ms)],
+                    check=False,
+                )
+                if rework.returncode == 0:
+                    res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
+                    state = self._parse_status(res.stdout) or "settled"
+                    continue
+                cur_res = _run([self.bin, "agent", "get", target], check=False)
+                cur_st = self._parse_status(cur_res.stdout) if cur_res.returncode == 0 else ""
+                if cur_st == "working":
+                    res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
+                    state = self._parse_status(res.stdout) or "settled"
+                    continue
+                if cur_st:
+                    state = cur_st
+                break
+
         return {"host": "herdr", "target": target, "state": state}
 
     def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
@@ -829,6 +885,143 @@ class HerdrBackend:
             raise BstackError(f"Herdr tab '{target}' does not belong to workspace '{workspace_id}'.")
         _run([self.bin, "tab", "close", tab_id])
         return {"host": "herdr", "closed": tab_id}
+
+    def focus(self, *, target: str, workspace_id: str = "") -> dict[str, str]:
+        del workspace_id
+        self.ensure_available()
+        _run([self.bin, "agent", "focus", target])
+        return {"host": "herdr", "focused": target}
+
+    def _herdr_panes_in_tab(self, tab_id: str = "") -> list[dict[str, Any]]:
+        res = _run([self.bin, "pane", "list"], check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return []
+        panes = (data.get("result") or {}).get("panes") or data.get("panes") or []
+        if not isinstance(panes, list):
+            return []
+        if not tab_id:
+            return [p for p in panes if isinstance(p, dict)]
+        return [p for p in panes if isinstance(p, dict) and str(p.get("tab_id") or "") == tab_id]
+
+    def _find_board_pane(self, tab_id: str = "") -> str:
+        tid = tab_id or self.env.get("HERDR_TAB_ID", "")
+        for p in self._herdr_panes_in_tab(tid):
+            label = str(p.get("title") or p.get("label") or p.get("name") or "").strip().lower()
+            if label == BOARD_PANE_LABEL:
+                pid = str(p.get("pane_id") or p.get("id") or "")
+                if pid:
+                    return pid
+        return ""
+
+    def _pane_columns(self, pane_id: str) -> int:
+        if not pane_id:
+            return 0
+        res = _run([self.bin, "pane", "get", pane_id], check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return 0
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return 0
+        pane = (data.get("result") or {}).get("pane") or data.get("result") or data
+        if isinstance(pane, dict):
+            for key in ("cols", "columns", "width"):
+                val = pane.get(key)
+                if isinstance(val, int) and val > 0:
+                    return val
+        return 0
+
+    def board_status(self, *, tab_id: str = "", pane_id: str = "") -> dict[str, Any]:
+        del pane_id
+        self.ensure_available()
+        bp = self._find_board_pane(tab_id)
+        return {"host": "herdr", "open": bool(bp), "pane_id": bp}
+
+    def board_open(
+        self,
+        *,
+        cwd: str,
+        role: str,
+        ratio: int = 45,
+        min_cols: int = 180,
+        cols: int | None = None,
+        pane_id: str = "",
+        tab_id: str = "",
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        anchor = pane_id or self.env.get("HERDR_PANE_ID", "")
+        tid = tab_id or self.env.get("HERDR_TAB_ID", "")
+        ratio_f = max(0.2, min(0.7, ratio / 100.0))
+        board_cmd = [board_binary(self.env), "--role", role, "--cwd", cwd]
+        split_cmd = [
+            self.bin, "pane", "split",
+            *(["--pane", anchor] if anchor else ["--current"]),
+            "--direction", "right",
+            "--ratio", f"{ratio_f:.2f}",
+            "--cwd", cwd,
+            "--no-focus",
+        ]
+        if dry_run:
+            planned = [
+                split_cmd,
+                [self.bin, "pane", "rename", "<board-pane>", BOARD_PANE_LABEL],
+                [self.bin, "pane", "run", "<board-pane>", "--", *board_cmd],
+            ]
+            return {
+                "host": "herdr",
+                "status": "dry-run",
+                "role": role,
+                "cwd": cwd,
+                "planned_commands": [shlex.join(c) for c in planned],
+            }
+
+        self.ensure_available()
+        existing = self._find_board_pane(tid)
+        if existing:
+            return {"host": "herdr", "status": "already-open", "pane_id": existing}
+
+        detected_cols = cols if cols is not None else self._pane_columns(anchor)
+        if not force and min_cols > 0 and detected_cols > 0 and detected_cols < min_cols:
+            return {
+                "host": "herdr",
+                "status": "skipped",
+                "reason": f"terminal width {detected_cols} < min_cols {min_cols}",
+                "cols": detected_cols,
+            }
+
+        sp_data = _parse_json(_run(split_cmd).stdout, "herdr pane split")
+        res_obj = sp_data.get("result") if isinstance(sp_data, dict) else {}
+        new_pane = ""
+        if isinstance(res_obj, dict):
+            pane_obj = res_obj.get("pane") if isinstance(res_obj.get("pane"), dict) else res_obj
+            new_pane = str(pane_obj.get("pane_id") or res_obj.get("pane_id") or "")
+        if not new_pane:
+            raise BstackError(f"Failed to parse pane_id from herdr pane split: {sp_data}")
+
+        _run([self.bin, "pane", "rename", new_pane, BOARD_PANE_LABEL], check=False)
+        _run([self.bin, "pane", "run", new_pane, "--", *board_cmd])
+        return {"host": "herdr", "status": "opened", "pane_id": new_pane, "role": role}
+
+    def board_close(self, *, tab_id: str = "", pane_id: str = "") -> dict[str, Any]:
+        del pane_id
+        self.ensure_available()
+        existing = self._find_board_pane(tab_id)
+        if not existing:
+            return {"host": "herdr", "status": "not-open"}
+        _run([self.bin, "pane", "close", existing])
+        return {"host": "herdr", "status": "closed", "pane_id": existing}
+
+    def board_toggle(self, **kwargs: Any) -> dict[str, Any]:
+        self.ensure_available()
+        existing = self._find_board_pane(kwargs.get("tab_id", ""))
+        if existing:
+            return self.board_close(tab_id=kwargs.get("tab_id", ""))
+        return self.board_open(**kwargs)
 
 
 class RexBackend:
@@ -936,6 +1129,23 @@ class RexBackend:
         norm = label.strip()
         return bool(norm) and norm.lower() != "shell"
 
+    @staticmethod
+    def _is_board_block_label(label: str) -> bool:
+        return label.strip().lower() == BOARD_PANE_LABEL
+
+    def _block_columns(self, block_id: str, session_id: str = "") -> int:
+        if not block_id:
+            return 0
+        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "size"], check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return 0
+        try:
+            data = json.loads(res.stdout)
+            cols = data.get("columns")
+            return int(cols) if isinstance(cols, int) and cols > 0 else 0
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return 0
+
     def _resolve_target(self, target: str, session_id: str = "") -> dict[str, str]:
         data = self._window_ls(session_id)
         resolved_session = str(data.get("session_id") or session_id or self.env.get("REX_BLOCK", ""))
@@ -947,10 +1157,15 @@ class RexBackend:
             win_id = str(win.get("window_id") or "")
             win_label = str(win.get("label") or "")
             blocks = [b for b in self._iter_window_blocks(win) if str(b.get("block_id") or "")]
+            non_board_blocks = [
+                b for b in blocks if not self._is_board_block_label(str(b.get("label") or ""))
+            ]
             focused_block = str(win.get("focused_block_id") or "") or (
-                str(blocks[0].get("block_id") or "") if blocks else ""
+                str(non_board_blocks[0].get("block_id") or "")
+                if non_board_blocks
+                else (str(blocks[0].get("block_id") or "") if blocks else "")
             )
-            is_multi_pane = len(blocks) > 1
+            is_multi_pane = len(non_board_blocks) > 1
 
             matched_block = False
             matched_explicit_block = False
@@ -978,16 +1193,21 @@ class RexBackend:
             matches_window = target == win_id or (win_label and target.lower() == win_label.lower())
             if matches_window:
                 if is_multi_pane and not matched_explicit_block:
-                    ids = ", ".join(str(b.get("block_id") or "") for b in blocks)
+                    ids = ", ".join(str(b.get("block_id") or "") for b in non_board_blocks)
                     raise BstackError(
                         f"Rex window '{win_label or win_id}' has multiple split panes ({ids}); "
                         "target a specific agent name or block ID."
                     )
                 if not matched_block:
+                    chosen_block = (
+                        str(non_board_blocks[0].get("block_id") or "")
+                        if len(non_board_blocks) == 1
+                        else focused_block
+                    )
                     matches.append({
                         "session_id": resolved_session,
                         "window_id": win_id,
-                        "block_id": focused_block,
+                        "block_id": chosen_block,
                         "label": win_label,
                     })
 
@@ -1417,6 +1637,9 @@ class RexBackend:
                 for blk in blocks:
                     block_id = str(blk.get("block_id") or "")
                     blk_label = str(blk.get("label") or "")
+                    is_board = self._is_board_block_label(blk_label)
+                    if not all_panes and is_board:
+                        continue
                     is_named = self._is_named_block_label(blk_label)
 
                     ps_ok, ps = self._query_block_program_status(block_id, real_sid)
@@ -1443,6 +1666,7 @@ class RexBackend:
                         app = fg or "unknown"
 
                     items.append({
+                        "host": "rex",
                         "name": display_name,
                         "label": win_label,
                         "runner": app,
@@ -1542,6 +1766,7 @@ class RexBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         workspace_id: str = "",
+        settle_debounce_s: float = 0.0,
     ) -> dict[str, Any]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
@@ -1556,6 +1781,7 @@ class RexBackend:
                 until=until,
                 timeout_ms=timeout_ms,
                 report_file=report_file,
+                settle_debounce_s=settle_debounce_s,
             )
         finally:
             stream.close()
@@ -1570,6 +1796,7 @@ class RexBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         ignore_updated_at: str = "",
+        settle_debounce_s: float = 0.0,
     ) -> dict[str, Any]:
         valid = ("settled", "working", "idle", "done", "blocked", "working-then-settled")
         if until not in valid:
@@ -1578,6 +1805,9 @@ class RexBackend:
         deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         phase = "working" if until == "working-then-settled" else until
         last_osc_state: str | None = None
+        pending_settled_state: str | None = None
+        pending_settled_since: float | None = None
+        use_debounce = settle_debounce_s > 0 and until in ("settled", "working-then-settled")
 
         cur_snap = self._block_program_status(block_id, session_id)
         if cur_snap:
@@ -1592,7 +1822,10 @@ class RexBackend:
                         return {"host": "rex", "target": block_id, "state": "working"}
                     phase = "settled"
                 elif phase == "settled" and cur_state in SETTLED_STATES and until != "working-then-settled":
-                    return {"host": "rex", "target": block_id, "state": cur_state}
+                    if not use_debounce or cur_state in IMMEDIATE_SETTLED_STATES:
+                        return {"host": "rex", "target": block_id, "state": cur_state}
+                    pending_settled_state = cur_state
+                    pending_settled_since = time.monotonic()
                 elif phase == cur_state:
                     return {"host": "rex", "target": block_id, "state": cur_state}
 
@@ -1602,10 +1835,27 @@ class RexBackend:
 
         while True:
             now = time.monotonic()
+            if pending_settled_state is not None and pending_settled_since is not None:
+                if (now - pending_settled_since) >= settle_debounce_s:
+                    cur = self._block_program_status(block_id, session_id)
+                    cur_st = str(cur.get("state") or "") if cur else ""
+                    if cur_st == "working":
+                        pending_settled_state = None
+                        pending_settled_since = None
+                        last_osc_state = "working"
+                    else:
+                        final_st = cur_st if cur_st in SETTLED_STATES else pending_settled_state
+                        return {"host": "rex", "target": block_id, "state": final_st}
+
             if deadline is not None and now >= deadline:
+                if pending_settled_state is not None:
+                    return {"host": "rex", "target": block_id, "state": pending_settled_state}
                 raise BstackError(f"Timed out waiting for Rex block '{block_id}' ({until})")
 
-            poll_s = 0.5 if deadline is None else min(0.5, max(0.05, deadline - now))
+            poll_s = 0.5 if deadline is None else min(0.5, max(0.02, deadline - now))
+            if pending_settled_since is not None:
+                rem_deb = max(0.02, settle_debounce_s - (now - pending_settled_since))
+                poll_s = min(poll_s, rem_deb)
             ev = stream.next_event(poll_s)
 
             if ev is not None:
@@ -1626,14 +1876,34 @@ class RexBackend:
                                     return {"host": "rex", "target": block_id, "state": "working"}
                                 phase = "settled"
                         elif phase == "settled":
-                            if st in SETTLED_STATES:
-                                return {"host": "rex", "target": block_id, "state": st}
+                            if st == "working":
+                                pending_settled_state = None
+                                pending_settled_since = None
+                            elif st in SETTLED_STATES:
+                                if not use_debounce or st in IMMEDIATE_SETTLED_STATES:
+                                    return {"host": "rex", "target": block_id, "state": st}
+                                pending_settled_state = st
+                                pending_settled_since = time.monotonic()
                         elif st == phase:
                             return {"host": "rex", "target": block_id, "state": st}
                     elif ev_name == "child_exited":
                         return {"host": "rex", "target": block_id, "state": "exited"}
 
             elif stream.eof:
+                if pending_settled_state is not None and pending_settled_since is not None:
+                    rem = settle_debounce_s - (time.monotonic() - pending_settled_since)
+                    if rem > 0:
+                        if deadline is not None:
+                            rem = min(rem, max(0.0, deadline - time.monotonic()))
+                        if rem > 0:
+                            time.sleep(rem)
+                    cur = self._block_program_status(block_id, session_id)
+                    cur_st = str(cur.get("state") or "") if cur else ""
+                    return {
+                        "host": "rex",
+                        "target": block_id,
+                        "state": cur_st if cur_st in SETTLED_STATES else pending_settled_state,
+                    }
                 cur = self._block_program_status(block_id, session_id)
                 if cur:
                     cur_st = str(cur.get("state") or "")
@@ -1692,6 +1962,152 @@ class RexBackend:
         _run([self.bin, "block", "close", *s_args, resolved["block_id"]])
         return {"host": "rex", "closed": resolved["block_id"]}
 
+    def focus(self, *, target: str, workspace_id: str = "") -> dict[str, str]:
+        self.ensure_available()
+        resolved = self._resolve_target(target, workspace_id)
+        s_args = self._session_arg(resolved["session_id"])
+        if resolved["window_id"]:
+            _run([self.bin, "window", "focus", *s_args, resolved["window_id"]])
+        if resolved["block_id"]:
+            _run([self.bin, "block", "focus", *s_args, resolved["block_id"]], check=False)
+        return {"host": "rex", "focused": resolved["window_id"] or resolved["block_id"]}
+
+    def _find_board_in_window(self, *, window_id: str = "", block_id: str = "", session_id: str = "") -> tuple[str, str, str]:
+        """Return (resolved_session_id, resolved_window_id, existing_board_block_id)."""
+        ctx = self.detect()
+        sid = session_id or ctx.workspace_id or self.env.get("REX_BLOCK", "")
+        wid = window_id or ctx.tab_id
+        bid = block_id or ctx.pane_id or self.env.get("REX_BLOCK", "")
+        data = self._window_ls(sid)
+        real_sid = str(data.get("session_id") or sid)
+        target_win: dict[str, Any] | None = None
+        for win in data.get("windows") or []:
+            if not isinstance(win, dict):
+                continue
+            w_id = str(win.get("window_id") or "")
+            blocks = self._iter_window_blocks(win)
+            if wid and w_id == wid:
+                target_win = win
+                break
+            if bid and any(str(b.get("block_id") or "") == bid for b in blocks):
+                target_win = win
+                wid = w_id
+                break
+        if target_win is None:
+            return real_sid, wid, ""
+        for blk in self._iter_window_blocks(target_win):
+            if self._is_board_block_label(str(blk.get("label") or "")):
+                return real_sid, wid, str(blk.get("block_id") or "")
+        return real_sid, wid, ""
+
+    def board_status(self, *, tab_id: str = "", pane_id: str = "", workspace_id: str = "") -> dict[str, Any]:
+        self.ensure_available()
+        sid, wid, board_bid = self._find_board_in_window(window_id=tab_id, block_id=pane_id, session_id=workspace_id)
+        return {"host": "rex", "open": bool(board_bid), "pane_id": board_bid, "tab_id": wid, "workspace_id": sid}
+
+    def board_open(
+        self,
+        *,
+        cwd: str,
+        role: str,
+        ratio: int = 45,
+        min_cols: int = 180,
+        cols: int | None = None,
+        pane_id: str = "",
+        tab_id: str = "",
+        workspace_id: str = "",
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        anchor = pane_id or self.env.get("REX_BLOCK", "")
+        pct = max(20, min(70, int(ratio)))
+        board_cmd = [board_binary(self.env), "--role", role, "--cwd", cwd]
+        split_cmd = [
+            self.bin, "split",
+            *(["-s", workspace_id] if workspace_id else []),
+            *(["-b", anchor] if anchor else []),
+            "--split=right",
+            "--ratio", str(pct),
+            "--label", BOARD_PANE_LABEL,
+            "--focus=false",
+            "-c", cwd,
+            "--json",
+            "--", *board_cmd,
+        ]
+        if dry_run:
+            return {
+                "host": "rex",
+                "status": "dry-run",
+                "role": role,
+                "cwd": cwd,
+                "planned_commands": [shlex.join(split_cmd)],
+            }
+
+        self.ensure_available()
+        sid, wid, existing = self._find_board_in_window(window_id=tab_id, block_id=anchor, session_id=workspace_id)
+        if existing:
+            return {"host": "rex", "status": "already-open", "pane_id": existing, "tab_id": wid, "workspace_id": sid}
+
+        detected_cols = cols if cols is not None else self._block_columns(anchor, sid)
+        if not force and min_cols > 0 and detected_cols > 0 and detected_cols < min_cols:
+            return {
+                "host": "rex",
+                "status": "skipped",
+                "reason": f"terminal width {detected_cols} < min_cols {min_cols}",
+                "cols": detected_cols,
+            }
+
+        real_split = [
+            self.bin, "split",
+            *self._session_arg(sid),
+            *(["-b", anchor] if anchor else []),
+            "--split=right",
+            "--ratio", str(pct),
+            "--label", BOARD_PANE_LABEL,
+            "--focus=false",
+            "-c", cwd,
+            "--json",
+            "--", *board_cmd,
+        ]
+        created = _parse_json(_run(real_split).stdout, "rex split")
+        new_bid = str(
+            created.get("block_id")
+            or (created.get("block") or {}).get("block_id")
+            or ((created.get("block_ids") or [""])[0])
+            or ""
+        )
+        return {
+            "host": "rex",
+            "status": "opened",
+            "pane_id": new_bid,
+            "tab_id": wid,
+            "workspace_id": sid,
+            "role": role,
+        }
+
+    def board_close(self, *, tab_id: str = "", pane_id: str = "", workspace_id: str = "") -> dict[str, Any]:
+        self.ensure_available()
+        sid, wid, existing = self._find_board_in_window(window_id=tab_id, block_id=pane_id, session_id=workspace_id)
+        if not existing:
+            return {"host": "rex", "status": "not-open", "tab_id": wid, "workspace_id": sid}
+        _run([self.bin, "block", "close", *self._session_arg(sid), existing])
+        return {"host": "rex", "status": "closed", "pane_id": existing, "tab_id": wid, "workspace_id": sid}
+
+    def board_toggle(self, **kwargs: Any) -> dict[str, Any]:
+        self.ensure_available()
+        _, _, existing = self._find_board_in_window(
+            window_id=kwargs.get("tab_id", ""),
+            block_id=kwargs.get("pane_id", ""),
+            session_id=kwargs.get("workspace_id", ""),
+        )
+        if existing:
+            return self.board_close(
+                tab_id=kwargs.get("tab_id", ""),
+                pane_id=kwargs.get("pane_id", ""),
+                workspace_id=kwargs.get("workspace_id", ""),
+            )
+        return self.board_open(**kwargs)
+
 
 def get_backend(host: str = "auto", env: dict[str, str] | None = None) -> HerdrBackend | RexBackend:
     resolved = detect_host(host, env=env)
@@ -1705,14 +2121,36 @@ def get_backend(host: str = "auto", env: dict[str, str] | None = None) -> HerdrB
     )
 
 
-def format_list_table(items: list[dict[str, str]]) -> str:
+def list_all_hosts_sessions(
+    *,
+    all_panes: bool = False,
+    env: dict[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Best-effort query live sessions across both Rex and Herdr when reachable."""
+    combined: list[dict[str, str]] = []
+    for backend in (RexBackend(env=env), HerdrBackend(env=env)):
+        try:
+            combined.extend(backend.list_sessions(all_workspaces=True, all_panes=all_panes))
+        except BstackError:
+            continue
+    return combined
+
+
+def format_list_table(items: list[dict[str, str]], show_host: bool = False) -> str:
     if not items:
         return "(no live sessions)"
-    headers = ("NAME", "TAB", "RUNNER", "STATE", "PANE")
-    rows = [
-        (i["name"], i["label"], i["runner"], i["state"], i["pane_id"])
-        for i in items
-    ]
+    if show_host:
+        headers = ("HOST", "NAME", "TAB", "RUNNER", "STATE", "PANE")
+        rows = [
+            (i.get("host", ""), i["name"], i["label"], i["runner"], i["state"], i["pane_id"])
+            for i in items
+        ]
+    else:
+        headers = ("NAME", "TAB", "RUNNER", "STATE", "PANE")
+        rows = [
+            (i["name"], i["label"], i["runner"], i["state"], i["pane_id"])
+            for i in items
+        ]
     widths = [max(len(headers[c]), *(len(r[c]) for r in rows)) for c in range(len(headers))]
     fmt = "  ".join(f"{{:<{w}}}" for w in widths)
     lines = [fmt.format(*headers), fmt.format(*("-" * w for w in widths))]

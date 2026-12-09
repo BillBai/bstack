@@ -37,7 +37,10 @@ bstack-host spawn \
   and workspace-level `AGENTS.local.md`.
 - **Directory trust dialogs (strict):** never send keys to bypass a trust or approval
   prompt. If `bstack-host spawn` reports `status=blocked` (or a screen read shows a trust
-  prompt), notify the owner to approve it directly in that tab before sending the brief.
+  prompt), notify the owner to approve it directly in that tab, and in active mode start a
+  background wait (`bstack-host wait <name> --until idle`) so that as soon as the owner
+  approves the trust dialog manually, you can confirm readiness and deliver `"Read <brief
+  path> and follow it."` without waiting for the owner to report back.
 - **Check it arrived:** if unsure a freshly started agent received the prompt, run
   `bstack-host read <name> --lines 20` and resend via `bstack-host send <name> "<text>"`
   only if it did not appear.
@@ -79,20 +82,44 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
 4. Stop starting new wait loops in the old session and tell the owner the new tab label;
    leave closing the old tab to the owner (or close only on their explicit word).
 
-## List, wait loop, read, and close
+## Companion board pane (`bstack-board`)
 
-- **List live sessions:** `bstack-host list` (current workspace/session) or
-  `bstack-host list --all` (chief-of-staff across all projects); pass `--all-panes`
-  to include unnamed/shell companion split panes in Rex.
+Open, toggle, or close the right-side live Kanban/Dashboard pane in the coordinator's tab:
+
+```bash
+bstack-host board open --role <control|chief> --cwd "$PWD"
+bstack-host board toggle --role <control|chief> --cwd "$PWD"
+bstack-host board close
+bstack-host board status
+```
+
+- **Auto-width guard:** `board open` defaults to `--ratio 45 --min-cols 180`: it splits on
+  the right without stealing focus (`--focus=false` / `--no-focus`) on wide monitors
+  (`>= 180` cols) and skips cleanly on narrower laptop screens (pass `--force` to open
+  anyway).
+- **Zero interference:** `bstack-host list` and target resolution automatically ignore the
+  `bstack-board` pane (pass `--all-panes` to include it). `board close` closes only the
+  board pane, leaving the coordinator running.
+
+## List, wait loop, read, focus, and close
+
+- **List live sessions:** `bstack-host list` (current workspace/session),
+  `bstack-host list --all` (all workspaces on the active host), or
+  `bstack-host list --all-hosts` (best-effort across both Rex and Herdr when both servers
+  are running — recommended for `chief` and multi-host transitions); pass `--all-panes`
+  to include unnamed/shell and companion board split panes in Rex.
 - **Wait loop (active mode only):** run in a background shell:
   ```bash
-  bstack-host wait <name> --until working-then-settled
+  bstack-host wait <name> --until working-then-settled --settle-debounce 45
   ```
-  Restart after each wakeup while tracking the session. A session can become `working`
-  without user input (idle compaction or its own background task finishing), so check its
-  screen before reporting progress.
+  Restart after each wakeup while tracking the session. `--settle-debounce 45` requires an
+  `idle`/`done` state to persist for 45 seconds before waking the coordinator (resetting if
+  the session resumes `working` during interactive owner Q&A), while `blocked`/`error`
+  wake immediately (`0s`). A session can still become `working` without user input (idle
+  compaction or its own background task finishing), so check its screen before reporting.
 - **Read a screen:** `bstack-host read <name> --lines 40` (or `--mode visible` while
   actively streaming). Keep line counts modest so terminal dumps do not bloat context.
+- **Focus a session tab:** `bstack-host focus <name>` (used by `bstack-board` on `Enter`).
 - **Resume after machine sleep (Claude Code):** if a session stopped with
   `"API Error: Your computer went to sleep mid-response"`, run
   `bstack-host send <name> "Continue the task."` and note the stop under Host in `status.md`.

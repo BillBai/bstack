@@ -71,9 +71,11 @@ Then read only your role's file: [roles/control.md](roles/control.md) or
 ├── AGENTS.md                     optional workspace mission and subproject routing
 ├── AGENTS.local.md               optional workspace-level personal preferences (outside git)
 ├── control/                      outside git
-│   ├── README.md                 optional control notes and managed repository list
-│   ├── status.md
-│   └── briefs/<name>.md
+│   ├── README.md                 optional control notes, managed repo list, and `Plan:` path
+│   ├── status.md                 slim live state: active work, queue, policies, <=5 recent landings
+│   ├── archive.md                append-only history of older closed work (not read on routine turns)
+│   ├── archive/                  archived handoffs and closed briefs (`archive/briefs/`)
+│   └── briefs/<name>.md          briefs of active work sessions
 ├── worktrees/<repo>/<name>/      one per repository work session
 ├── <repo>/                       main checkout (often <project>/ for single-repo)
 ├── <repo-2>/                     additional main checkout (multi-repo workspaces)
@@ -82,8 +84,10 @@ Then read only your role's file: [roles/control.md](roles/control.md) or
 chief-workspace/                  the chief-of-staff's cwd
 ├── projects.md                   each project: name, workspace path, managed checkout(s)
 ├── sources.md                    outside sources and how to read each one
-├── status.md
-├── briefs/<name>.md
+├── status.md                     slim live cross-project state
+├── archive.md                    append-only history of closed outside work
+├── archive/                      archived closed briefs (`archive/briefs/`)
+├── briefs/<name>.md              briefs of active outside work sessions
 ├── work/<name>/                  working directory of each outside work session
 └── reports/                      drafts of documents such as monthly reports
 ```
@@ -112,9 +116,16 @@ own records (`AGENTS.md` Current Focus, plans, `spec.md` or `task.md` Status lin
   read` to learn its state and the kind of question it waits on; report that as a pointer,
   not a copy. Take results and progress from files: the work's records, its branch's
   commits, or a report file it writes.
-- **Keep `status.md` current.** Rewrite it whenever a session's state changes, so a
-  restart, a new day, or the chief-of-staff can rebuild the picture from it. Its format and
-  the recap layout are in [references/status.md](references/status.md).
+- **Keep `status.md` slim and current.** Edit it in place only when a session's stage,
+  blocker, queue, policy, or landing state actually changes — not on every interactive chat
+  turn. Rotate closed work beyond the last 5 landings into `archive.md` (and closed briefs
+  into `archive/briefs/`). Its format and the recap layout are in
+  [references/status.md](references/status.md).
+- **Companion board pane (`bstack-board`).** On startup, run `bstack-host board open`
+  (auto-opens a right-side live Kanban/Dashboard pane when terminal width is `>= 180` cols
+  and skips silently on smaller screens; see [references/host.md](references/host.md)).
+  The board reads `status.md`, worktree records, git, and live host state directly — never
+  maintain a separate file for it.
 - **Work sessions** are dispatched, settled, and checked as
   [references/sessions.md](references/sessions.md) says.
 - **Briefs are files.** Every work session gets a brief written from
@@ -135,9 +146,15 @@ A coordinator runs in one of two modes, depending on the harness:
 
 - **Active mode** (harnesses with background completion notifications, such as Claude Code
   or `agy`):
-  - **Default: event-driven only.** Run the wait loop (`bstack-host wait <name> --until
-    working-then-settled`; see [references/host.md](references/host.md)) for tracked work
-    sessions and do **not** start a recurring polling timer by default.
+  - **Default: event-driven with settle debounce.** Run the wait loop
+    (`bstack-host wait <name> --until working-then-settled --settle-debounce 45`; see
+    [references/host.md](references/host.md)) for tracked work sessions and do **not** start
+    a recurring polling timer by default. Debouncing `idle`/`done` for 45 seconds (while
+    waking immediately on `blocked`/`error`) prevents wakeup storms while the owner chats
+    interactively in a work tab.
+  - **Ignore empty harness idle notices.** If the harness wakes you solely with an
+    "idle for 30m with background tasks still running" reminder and no session changed
+    state, do not rewrite `status.md` and emit no chat noise.
   - **On-demand recurring polling:** enable a recurring refresh schedule only when the
     owner explicitly asks for periodic polling (for example, watching external CI or
     long-unattended checks), using the harness's scheduler (Claude Code: `CronCreate`;
@@ -151,7 +168,8 @@ A coordinator runs in one of two modes, depending on the harness:
 
 ## Handoff (session rollover)
 
-Because `status.md` and `briefs/` hold all durable coordinator state (including the owner's
-default work-session selection), a long-running coordinator can hand off to a fresh tab
-whenever context grows heavy or the owner asks for a `handoff` — follow "Handoff" in
-[references/host.md](references/host.md).
+Because `status.md` (including `## Policies`, `## Queue`, and the default work-session
+selection) and `briefs/` hold all durable coordinator state, a long-running coordinator can
+hand off to a fresh tab whenever context grows heavy or the owner asks for a `handoff` —
+follow "Handoff" in [references/host.md](references/host.md). Do not write bespoke
+`handoff-*.md` essays; put any durable rule in `status.md` under `## Policies`.
