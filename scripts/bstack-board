@@ -370,15 +370,15 @@ def parse_progress_md(path: Path) -> list[QueueItem]:
             col_map = {header_cols[i]: (cells[i] if i < len(cells) else "") for i in range(len(header_cols))}
             name = strip_md(col_map.get("change") or col_map.get("item") or col_map.get("work") or (cells[0] if cells else ""))
             scope = strip_md(col_map.get("scope") or col_map.get("summary") or col_map.get("description") or "")
-            if not scope and len(cells) > 1 and header_cols[1] not in ("status", "landed", "started", "state"):
+            if not scope and len(cells) > 1 and len(header_cols) > 1 and header_cols[1] not in ("status", "landed", "started", "state"):
                 scope = strip_md(cells[1])
             landed_col = strip_md(col_map.get("landed") or "")
             status_col = strip_md(col_map.get("status") or col_map.get("state") or "")
             started = strip_md(col_map.get("started") or "")
             if not name:
                 continue
-            status_val = (landed_col or status_col).lower()
-            started_low = started.lower()
+            status_val = re.sub(r"^[^a-z0-9—-]+|[^a-z0-9—-]+$", "", (landed_col or status_col).lower())
+            started_low = re.sub(r"^[^a-z0-9—-]+|[^a-z0-9—-]+$", "", started.lower())
             is_date = bool(re.match(r"^\d{4}-\d{2}-\d{2}", status_val))
             done_words = ("done", "landed", "complete", "completed", "merged", "shipped", "closed", "resolved")
             active_words = ("in progress", "active", "working", "review", "implement", "started", "wip")
@@ -451,18 +451,16 @@ def parse_projects_md(path: Path) -> list[ProjectEntry]:
 
 
 def _extract_project_paths(entry: ProjectEntry, text: str) -> None:
+    sanitized = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", "", text)
     raw_tokens: list[str] = []
     # Prefer backticked paths first, then bare POSIX / tilde paths
-    for m in re.finditer(r"`((?:~|/)[^`\s]+)`", text):
+    for m in re.finditer(r"`((?:~|/)[^`\s]+)`", sanitized):
         raw_tokens.append(m.group(1))
-    for m in re.finditer(r"(?<![A-Za-z0-9_.:`])((?:~/|/)[A-Za-z0-9._/@+-]+)", text):
+    for m in re.finditer(r"(?<![A-Za-z0-9_.:/`])((?:~/|/)[A-Za-z0-9._/@+-]+)", sanitized):
         raw_tokens.append(m.group(1))
     for tok in raw_tokens:
         cleaned = tok.rstrip(".,;:)`\"'")
         if not cleaned or cleaned in ("/", "~/") or cleaned.startswith("//"):
-            continue
-        # Skip URL-like paths such as /foo/bar from https://...
-        if "://" in cleaned:
             continue
         cand = Path(os.path.expanduser(cleaned))
         if cand.name.endswith(("_workspace", "-workspace")):
@@ -729,11 +727,23 @@ class BoardSnapshot:
     status: StatusDoc
     archive: list[str]
     live_sessions: list[dict[str, str]]
+    workspace_id: str = ""
     repos: list[RepoInfo] = field(default_factory=list)
     worktrees: list[WorktreeInfo] = field(default_factory=list)
     plan_queue: list[QueueItem] = field(default_factory=list)
     plan_source: str = ""
     projects: list[tuple[ProjectEntry, StatusDoc, list[RepoInfo], list[WorktreeInfo]]] = field(default_factory=list)
+
+
+def _detect_current_workspace_id() -> str:
+    if os.environ.get("HERDR_WORKSPACE_ID"):
+        return os.environ["HERDR_WORKSPACE_ID"]
+    if os.environ.get("REX_BLOCK"):
+        try:
+            return lib.RexBackend().detect().workspace_id
+        except Exception:
+            return ""
+    return ""
 
 
 def collect_snapshot(
@@ -746,6 +756,7 @@ def collect_snapshot(
     now_str = datetime.datetime.now().strftime("%H:%M")
     disk = cached_disk or query_disk_summary()
     live = lib.list_all_hosts_sessions() if probe_hosts else []
+    ws_id = _detect_current_workspace_id() if probe_hosts else ""
 
     if role == "chief":
         status = parse_status_md(cwd / "status.md")
@@ -773,6 +784,7 @@ def collect_snapshot(
             status=status,
             archive=archive,
             live_sessions=live,
+            workspace_id=ws_id,
             projects=projects_data,
         )
 
@@ -806,6 +818,7 @@ def collect_snapshot(
         status=status,
         archive=archive,
         live_sessions=live,
+        workspace_id=ws_id,
         repos=repos,
         worktrees=wts,
         plan_queue=plan_queue,
@@ -1035,7 +1048,7 @@ def _render_control(snap: BoardSnapshot, width: int, view: str) -> list[StyledLi
         lines.append(StyledLine(_box_row("(no active work sessions)", width), "dim"))
     else:
         for row in active_rows[:6]:
-            live = _match_live_session(row, snap.live_sessions)
+            live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
             wt = _match_worktree(row, snap.worktrees)
             if wt:
                 matched_wts.add(wt.path)
@@ -1245,7 +1258,7 @@ def _render_chief(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine
         lines.append(StyledLine(_box_row("(no active outside work)", width), "dim"))
     else:
         for row in chief_active[:4]:
-            live = _match_live_session(row, snap.live_sessions)
+            live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
             st = (live.get("state") if live else row.state) or "idle"
             lines.append(StyledLine(_box_row(f"● {row.work}  [{st}]  {row.progress}", width), "active" if st == "working" else "normal", focus_target=live))
 

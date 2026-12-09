@@ -142,7 +142,7 @@ class TestBstackBoard(unittest.TestCase):
             proj_md = Path(tmp) / "projects.md"
             proj_md.write_text(
                 "# Projects\n\n"
-                "- **alpha**: workspace `~/work/alpha_workspace`, checkout `~/work/alpha_workspace/alpha`\n"
+                "- **alpha**: see https://github.com/acme/alpha; workspace `~/work/alpha_workspace`, checkout /home/dev/alpha\n"
                 "- **beta**: workspace `/Volumes/Dev/beta_workspace`, checkout `/Volumes/Dev/beta_workspace/beta`\n"
                 "- **gamma**: standalone `/home/dev/gamma`\n",
                 encoding="utf-8",
@@ -151,6 +151,7 @@ class TestBstackBoard(unittest.TestCase):
             self.assertEqual(len(entries), 3)
             self.assertIsNotNone(entries[0].workspace)
             self.assertTrue(str(entries[0].workspace).endswith("/work/alpha_workspace"))
+            self.assertEqual(entries[0].checkout, Path("/home/dev/alpha"))
             self.assertEqual(entries[1].workspace, Path("/Volumes/Dev/beta_workspace"))
             self.assertEqual(entries[2].checkout, Path("/home/dev/gamma"))
 

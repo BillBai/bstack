@@ -730,10 +730,11 @@ class HerdrBackend:
         workspace_id: str = "",
         all_workspaces: bool = False,
         all_panes: bool = False,
+        timeout_s: float | None = None,
     ) -> list[dict[str, str]]:
         del all_panes
         self.ensure_available()
-        data = _parse_json(_run([self.bin, "agent", "list"]).stdout, "herdr agent list")
+        data = _parse_json(_run([self.bin, "agent", "list"], timeout_s=timeout_s).stdout, "herdr agent list")
         raw = (data.get("result") or {}).get("agents")
         if raw is None:
             raw = data.get("agents") if isinstance(data, dict) else []
@@ -924,7 +925,10 @@ class HerdrBackend:
         tid = tab_id or self.env.get("HERDR_TAB_ID", "")
         if tid:
             return tid
-        layout = self._herdr_layout(pane_id or self.env.get("HERDR_PANE_ID", ""))
+        anchor = pane_id or self.env.get("HERDR_PANE_ID", "")
+        if not anchor:
+            return ""
+        layout = self._herdr_layout(anchor)
         return str(layout.get("tab_id") or "")
 
     def _herdr_panes_in_tab(self, tab_id: str) -> list[dict[str, Any]]:
@@ -2277,7 +2281,7 @@ def list_all_hosts_sessions(
 
     herdr = HerdrBackend(env=env)
     try:
-        combined.extend(herdr.list_sessions(all_workspaces=True, all_panes=all_panes))
+        combined.extend(herdr.list_sessions(all_workspaces=True, all_panes=all_panes, timeout_s=timeout_s))
     except (BstackError, OSError, ValueError, KeyError, TypeError) as exc:
         if errors_out is not None:
             errors_out.append(f"herdr: {exc}")
