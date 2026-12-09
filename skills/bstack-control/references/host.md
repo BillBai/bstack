@@ -119,7 +119,8 @@ bstack-host board status
   compaction or its own background task finishing), so check its screen before reporting.
 - **Read a screen:** `bstack-host read <name> --lines 40` (or `--mode visible` while
   actively streaming). Keep line counts modest so terminal dumps do not bloat context.
-- **Focus a session tab:** `bstack-host focus <name>` (used by `bstack-board` on `Enter`).
+- **Focus a session tab:** `bstack-host focus <name>` (used by `bstack-board` on `Enter`;
+  accepts agent name or pane/block ID on both hosts, plus tab/window label on Rex).
 - **Resume after machine sleep (Claude Code):** if a session stopped with
   `"API Error: Your computer went to sleep mid-response"`, run
   `bstack-host send <name> "Continue the task."` and note the stop under Host in `status.md`.

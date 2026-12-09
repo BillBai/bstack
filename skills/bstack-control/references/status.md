@@ -65,7 +65,8 @@ Plan: <optional relative path to repo progress.md, e.g. <repo>/docs/plans/.../pr
 - **Keep `## Queue` compact (5–15 lines).** Track the active iteration's Main Line and Side
   Queue (`[x]`, `[~]`, `[ ]`) and update it only when an item starts, lands, or is
   reprioritized. When `Plan:` points to a structured repository `progress.md`, `bstack-board`
-  reads that file directly as the primary roadmap.
+  reads that file directly as the primary roadmap (`Plan:` in `status.md` takes precedence
+  over `Plan:` in `control/README.md`).
 - **Keep `## Policies` durable and `## To-dos and ideas` strictly open.** Persistent
   routing or safety rules belong in `## Policies` (never in one-off `handoff-*.md` files);
   completed changelog bullets belong in `archive.md`, never under `## To-dos and ideas`.

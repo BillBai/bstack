@@ -34,10 +34,13 @@ import _bstack_lib as lib  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+_ZERO_WIDTH_CHARS = frozenset({"\u200d", "\ufe0e", "\ufe0f", "\u200b"})
+
+
 def display_width(text: str) -> int:
     w = 0
     for ch in text:
-        if unicodedata.combining(ch):
+        if ch in _ZERO_WIDTH_CHARS or unicodedata.combining(ch):
             continue
         eaw = unicodedata.east_asian_width(ch)
         w += 2 if eaw in ("W", "F") else 1
@@ -55,7 +58,7 @@ def truncate_display(text: str, max_cols: int) -> str:
     used = 0
     limit = max_cols - 1
     for ch in text:
-        if unicodedata.combining(ch):
+        if ch in _ZERO_WIDTH_CHARS or unicodedata.combining(ch):
             if out:
                 out.append(ch)
             continue
@@ -153,6 +156,7 @@ class WorktreeInfo:
     spec_status: str = ""
     tickets_done: int = 0
     tickets_total: int = 0
+    matched_change_dir: Path | None = None
 
 
 @dataclass
@@ -365,16 +369,29 @@ def parse_progress_md(path: Path) -> list[QueueItem]:
                 continue
             col_map = {header_cols[i]: (cells[i] if i < len(cells) else "") for i in range(len(header_cols))}
             name = strip_md(col_map.get("change") or col_map.get("item") or col_map.get("work") or (cells[0] if cells else ""))
-            scope = strip_md(col_map.get("scope") or col_map.get("summary") or (cells[1] if len(cells) > 1 else ""))
-            landed = strip_md(col_map.get("landed") or col_map.get("status") or "")
+            scope = strip_md(col_map.get("scope") or col_map.get("summary") or col_map.get("description") or "")
+            if not scope and len(cells) > 1 and header_cols[1] not in ("status", "landed", "started", "state"):
+                scope = strip_md(cells[1])
+            landed_col = strip_md(col_map.get("landed") or "")
+            status_col = strip_md(col_map.get("status") or col_map.get("state") or "")
             started = strip_md(col_map.get("started") or "")
             if not name:
                 continue
-            landed_low = landed.lower()
+            status_val = (landed_col or status_col).lower()
             started_low = started.lower()
-            if landed and landed not in ("—", "-", "pending", "todo") and "in progress" not in landed_low:
+            is_date = bool(re.match(r"^\d{4}-\d{2}-\d{2}", status_val))
+            done_words = ("done", "landed", "complete", "completed", "merged", "shipped", "closed", "resolved")
+            active_words = ("in progress", "active", "working", "review", "implement", "started", "wip")
+            not_started_words = ("", "—", "-", "pending", "todo", "not started", "planned", "blocked", "queued", "open")
+            if is_date or any(w == status_val or status_val.startswith(w + " ") for w in done_words):
                 state = "x"
-            elif (started and started not in ("—", "-", "pending")) or "in progress" in landed_low or "active" in landed_low:
+            elif started_low not in not_started_words and bool(
+                re.match(r"^\d{4}-\d{2}-\d{2}", started_low) or any(w in started_low for w in active_words)
+            ):
+                state = "~"
+            elif status_val in not_started_words or status_val.startswith("not "):
+                state = " "
+            elif any(w in status_val for w in active_words):
                 state = "~"
             else:
                 state = " "
@@ -434,12 +451,24 @@ def parse_projects_md(path: Path) -> list[ProjectEntry]:
 
 
 def _extract_project_paths(entry: ProjectEntry, text: str) -> None:
-    for m in re.finditer(r"(/Users/[^\s`(),;]+)", text):
-        cand = Path(m.group(1).rstrip(".,;:)"))
+    raw_tokens: list[str] = []
+    # Prefer backticked paths first, then bare POSIX / tilde paths
+    for m in re.finditer(r"`((?:~|/)[^`\s]+)`", text):
+        raw_tokens.append(m.group(1))
+    for m in re.finditer(r"(?<![A-Za-z0-9_.:`])((?:~/|/)[A-Za-z0-9._/@+-]+)", text):
+        raw_tokens.append(m.group(1))
+    for tok in raw_tokens:
+        cleaned = tok.rstrip(".,;:)`\"'")
+        if not cleaned or cleaned in ("/", "~/") or cleaned.startswith("//"):
+            continue
+        # Skip URL-like paths such as /foo/bar from https://...
+        if "://" in cleaned:
+            continue
+        cand = Path(os.path.expanduser(cleaned))
         if cand.name.endswith(("_workspace", "-workspace")):
             if entry.workspace is None:
                 entry.workspace = cand
-        elif entry.checkout is None:
+        elif entry.checkout is None and len(cand.parts) >= 3:
             entry.checkout = cand
 
 
@@ -497,11 +526,11 @@ def inspect_repo(repo: Path) -> RepoInfo:
     return info
 
 
-def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str, int, int]:
-    """Return (spec_status, spec_stage, tickets_done, tickets_total) for a worktree."""
+def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str, int, int, Path | None]:
+    """Return (spec_status, spec_stage, tickets_done, tickets_total, matched_change_dir)."""
     wd = wt_path / "work-docs"
     if not wd.is_dir():
-        return "", "", 0, 0
+        return "", "", 0, 0, None
 
     candidates: list[tuple[int, float, Path]] = []
     hint = slug_hint.lower().replace("_", "-")
@@ -526,12 +555,12 @@ def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str,
         candidates.append((score, mtime, child))
 
     if not candidates:
-        return "", "", 0, 0
+        return "", "", 0, 0, None
     candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
     best_score, _, chosen = candidates[0]
-    if best_score == 0 and len(candidates) > 3:
-        # Avoid guessing an unrelated historical change when slug doesn't match at all
-        return "", "", 0, 0
+    if best_score == 0 and len(candidates) > 1:
+        # Avoid guessing an unrelated historical change when slug doesn't match
+        return "", "", 0, 0, None
 
     spec_status = ""
     spec_stage = ""
@@ -564,7 +593,7 @@ def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str,
         if total > 0 and done == 0 and re.search(r"tickets?\s+\d+\s+(?:to|–|-)\s+\d+.*complete", spec_stage, re.I):
             done = total
 
-    return spec_status, spec_stage, done, total
+    return spec_status, spec_stage, done, total, chosen
 
 
 def _is_ticket_done(text: str) -> bool:
@@ -615,12 +644,12 @@ def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
             continue
         # Skip nested subagent worktrees (e.g., .claude/worktrees/agent-*) owned by a work session (D17)
         wt_parts = wt.parts
-        if ".claude" in wt_parts or wt.name.startswith("agent-"):
+        if ".claude" in wt_parts and "worktrees" in wt_parts:
             continue
         branch = e.get("branch", "").removeprefix("refs/heads/") or "(detached)"
         sha = e.get("HEAD", "")[:8]
         info = WorktreeInfo(repo=repo.name, path=wt, branch=branch, head_sha=sha)
-        if main_branch:
+        if main_branch and main_branch != "HEAD":
             cnt = _run_quick(["git", "-C", str(wt), "rev-list", "--count", f"{main_branch}..HEAD"])
             if cnt.isdigit():
                 info.commits_ahead = int(cnt)
@@ -633,11 +662,12 @@ def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
             except ValueError:
                 pass
             info.last_commit_subject = subj.strip()
-        st, sg, dn, tot = scan_worktree_tickets(wt, slug_hint=f"{wt.name}-{branch}")
+        st, sg, dn, tot, ch_dir = scan_worktree_tickets(wt, slug_hint=f"{wt.name}-{branch}")
         info.spec_status = st
         info.spec_stage = sg
         info.tickets_done = dn
         info.tickets_total = tot
+        info.matched_change_dir = ch_dir
         out.append(info)
     return out
 
@@ -783,29 +813,83 @@ def collect_snapshot(
     )
 
 
-def _match_live_session(row: WorkRow, live_sessions: list[dict[str, str]]) -> dict[str, str] | None:
-    tokens = {
-        row.work.split(" ", 1)[0].strip("`").lower(),
-        row.session.split(" ", 1)[0].strip("`").lower(),
-    }
-    tokens.discard("")
-    for s in live_sessions:
+def _match_live_session(
+    row: WorkRow,
+    live_sessions: list[dict[str, str]],
+    workspace_id: str = "",
+) -> dict[str, str] | None:
+    w_slug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
+    s_tok = row.session.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
+    pane_ids_in_row = set(re.findall(r"(?:block:[A-Za-z0-9-]+|w[A-Za-z0-9]+:p[A-Za-z0-9]+)", row.session))
+    # Also handle chief rows like "chief / retro"
+    if "/" in row.work:
+        w_slug = row.work.rsplit("/", 1)[-1].split(" (", 1)[0].strip(" `").lower()
+
+    tokens = {t for t in (w_slug, s_tok) if t and t not in ("none", "closed", "(active", "(tab")}
+    if not tokens and not pane_ids_in_row:
+        return None
+
+    def _is_ctrl_session(s: dict[str, str]) -> bool:
+        nm = s.get("name", "").lower()
+        lb = s.get("label", "").lower()
+        return nm.startswith("ctrl-") or lb.startswith("ctrl:")
+
+    is_ctrl_row = "control" in row.work.lower() or row.work.lower().startswith("ctrl")
+
+    # Sort so sessions in the current workspace are preferred when tied
+    ordered = sorted(
+        live_sessions,
+        key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
+    )
+
+    # Pass 1: exact pane_id match
+    if pane_ids_in_row:
+        for s in ordered:
+            if s.get("pane_id") in pane_ids_in_row:
+                return s
+
+    # Pass 2: exact name or exact label match
+    for s in ordered:
+        if not is_ctrl_row and _is_ctrl_session(s):
+            continue
         sname = s.get("name", "").lower()
         slabel = s.get("label", "").lower()
         for tok in tokens:
-            if tok and (tok == sname or tok == slabel or slabel.endswith(f":{tok}") or sname.endswith(f"-{tok}")):
+            if tok == sname or tok == slabel:
                 return s
+
+    # Pass 3: exact typed-prefix match (work:<tok> or work-<tok>)
+    for s in ordered:
+        if not is_ctrl_row and _is_ctrl_session(s):
+            continue
+        sname = s.get("name", "").lower()
+        slabel = s.get("label", "").lower()
+        for tok in tokens:
+            if slabel == f"work:{tok}" or sname == f"work-{tok}":
+                return s
+
     return None
 
 
 def _match_worktree(row: WorkRow, worktrees: list[WorktreeInfo]) -> WorktreeInfo | None:
-    wslug = row.work.split(" ", 1)[0].strip("`").lower()
-    rbranch = row.branch.split(" ", 1)[0].strip("`").lower()
-    for wt in worktrees:
-        if rbranch and wt.branch.lower() == rbranch:
-            return wt
-        if wslug and (wt.path.name.lower() == wslug or wslug in wt.branch.lower()):
-            return wt
+    wslug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
+    rbranch = row.branch.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
+    # Pass 1: exact branch match across all worktrees
+    if rbranch and rbranch not in ("—", "-"):
+        for wt in worktrees:
+            if wt.branch.lower() == rbranch:
+                return wt
+    # Pass 2: exact worktree directory name match
+    if wslug:
+        for wt in worktrees:
+            if wt.path.name.lower() == wslug:
+                return wt
+    # Pass 3: exact branch tail match (e.g., feat/<slug> == <slug>)
+    if wslug:
+        for wt in worktrees:
+            tail = wt.branch.rsplit("/", 1)[-1].lower()
+            if tail == wslug:
+                return wt
     return None
 
 
@@ -1123,7 +1207,7 @@ def _render_chief(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine
                 )
                 or (
                     s.get("pane_id")
-                    and s.get("pane_id") in raw_status_txt
+                    and bool(re.search(rf"(?<![A-Za-z0-9_:-]){re.escape(s['pane_id'])}(?![A-Za-z0-9_:-])", raw_status_txt))
                     and ("coordinator" in raw_status_txt.lower() or "ctrl" in s.get("name", "").lower())
                     and not any(s.get("pane_id") in (r.session or "") for r in p_status.active_work)
                 )
@@ -1181,7 +1265,9 @@ def _render_chief(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine
 
 
 class DirWatcher:
-    """Watch directories via macOS/BSD select.kqueue() so atomic rewrites trigger immediately."""
+    """Watch key files (in-place edits) and directories (atomic renames) via macOS/BSD kqueue."""
+
+    MAX_WATCH_FDS = 48
 
     def __init__(self, paths: list[Path]) -> None:
         self.kq = select.kqueue() if hasattr(select, "kqueue") else None
@@ -1190,18 +1276,25 @@ class DirWatcher:
         if self.kq is not None:
             seen: set[Path] = set()
             for p in paths:
-                d = p if p.is_dir() else p.parent
-                if not d.is_dir() or d in seen:
+                if len(self.fds) >= self.MAX_WATCH_FDS:
+                    break
+                if not p.exists() or p in seen:
                     continue
-                seen.add(d)
+                seen.add(p)
                 try:
-                    fd = os.open(str(d), os.O_RDONLY)
+                    fd = os.open(str(p), os.O_RDONLY)
                     self.fds.append(fd)
                     ev = select.kevent(
                         fd,
                         filter=select.KQ_FILTER_VNODE,
                         flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
-                        fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_EXTEND,
+                        fflags=(
+                            select.KQ_NOTE_WRITE
+                            | select.KQ_NOTE_RENAME
+                            | select.KQ_NOTE_ATTRIB
+                            | select.KQ_NOTE_EXTEND
+                            | select.KQ_NOTE_DELETE
+                        ),
                     )
                     self._kevents.append(ev)
                 except OSError:
@@ -1223,6 +1316,7 @@ class DirWatcher:
             except OSError:
                 pass
         self.fds.clear()
+        self._kevents.clear()
         if self.kq is not None:
             try:
                 self.kq.close()
@@ -1232,22 +1326,36 @@ class DirWatcher:
 
 
 def _watch_targets(snap: BoardSnapshot) -> list[Path]:
-    paths: list[Path] = [snap.cwd]
+    """Return bounded list of key files (for in-place edits) and dirs (for atomic renames)."""
+    paths: list[Path] = []
+
+    def _add_file_and_dir(fp: Path) -> None:
+        if fp.is_file():
+            paths.append(fp)
+        if fp.parent.is_dir():
+            paths.append(fp.parent)
+
     if snap.role == "chief":
+        for fn in ("status.md", "projects.md", "archive.md"):
+            _add_file_and_dir(snap.cwd / fn)
         for pe, _, _, _ in snap.projects:
-            if pe.workspace and (pe.workspace / "control").is_dir():
-                paths.append(pe.workspace / "control")
+            if pe.workspace:
+                _add_file_and_dir(pe.workspace / "control" / "status.md")
     else:
-        if (snap.cwd / "control").is_dir():
-            paths.append(snap.cwd / "control")
+        for fn in ("status.md", "archive.md", "README.md"):
+            _add_file_and_dir(snap.cwd / "control" / fn)
+        plan_file = find_plan_path(snap.cwd, snap.status)
+        if plan_file is not None:
+            _add_file_and_dir(plan_file)
         for wt in snap.worktrees:
-            wd = wt.path / "work-docs"
-            if wd.is_dir():
-                paths.append(wd)
-                for child in wd.iterdir():
-                    if child.is_dir() and (child / "tickets").is_dir():
-                        paths.append(child)
-                        paths.append(child / "tickets")
+            if wt.matched_change_dir and wt.matched_change_dir.is_dir():
+                for rec_name in ("spec.md", "task.md"):
+                    if (wt.matched_change_dir / rec_name).is_file():
+                        paths.append(wt.matched_change_dir / rec_name)
+                paths.append(wt.matched_change_dir)
+                tdir = wt.matched_change_dir / "tickets"
+                if tdir.is_dir():
+                    paths.append(tdir)
     return paths
 
 
@@ -1320,9 +1428,20 @@ def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
         dirty = True
 
         try:
+            # Announce pane title via OSC 0 so Herdr terminal_title_stripped identifies the board
+            try:
+                sys.stdout.write(f"\033]0;{lib.BOARD_PANE_LABEL}\007")
+                sys.stdout.flush()
+            except OSError:
+                pass
+
             while True:
                 now = time.monotonic()
                 if snap is None or dirty or (now - last_refresh) >= args.interval or (watcher and watcher.changed(0.0)):
+                    # Release watcher FDs BEFORE spawning git/host subprocesses
+                    if watcher is not None:
+                        watcher.close()
+                        watcher = None
                     if (now - last_disk_at) >= 60.0 or not cached_disk:
                         cached_disk = query_disk_summary()
                         last_disk_at = now
@@ -1334,8 +1453,6 @@ def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
                     )
                     last_refresh = now
                     dirty = False
-                    if watcher is not None:
-                        watcher.close()
                     watcher = DirWatcher(_watch_targets(snap))
 
                 max_y, max_x = stdscr.getmaxyx()

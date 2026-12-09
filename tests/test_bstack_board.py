@@ -111,10 +111,104 @@ class TestBstackBoard(unittest.TestCase):
             (tdir / "01-a.md").write_text("# 01\n**Status:** done\n- [x] ok\n", encoding="utf-8")
             (tdir / "02-b.md").write_text("# 02\n- [x] a\n- [x] b\n", encoding="utf-8")
             (tdir / "03-c.md").write_text("# 03\n- [x] a\n- [ ] pending\n", encoding="utf-8")
-            st, sg, dn, tot = board.scan_worktree_tickets(wt, slug_hint="feat-alpha")
+            st, sg, dn, tot, ch_dir = board.scan_worktree_tickets(wt, slug_hint="feat-alpha")
             self.assertEqual(st, "approved")
             self.assertIn("implementation", sg)
             self.assertEqual((dn, tot), (2, 3))
+            self.assertEqual(ch_dir, wt / "work-docs" / "feat-alpha")
+
+    def test_parse_progress_md_status_column_and_projects_paths(self) -> None:
+        """Regression tests for I4 (Status column misparse) and I6 (non-/Users paths)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "progress.md"
+            p.write_text(
+                "## Iteration 1\n"
+                "| Change | Status |\n"
+                "| --- | --- |\n"
+                "| A | Not started |\n"
+                "| B | Blocked |\n"
+                "| C | Pending |\n"
+                "| D | TODO |\n"
+                "| E | In progress |\n"
+                "| F | Done |\n",
+                encoding="utf-8",
+            )
+            items = board.parse_progress_md(p)
+            self.assertEqual(
+                [(i.state, i.label) for i in items],
+                [(" ", "A"), (" ", "B"), (" ", "C"), (" ", "D"), ("~", "E"), ("x", "F")],
+            )
+
+            proj_md = Path(tmp) / "projects.md"
+            proj_md.write_text(
+                "# Projects\n\n"
+                "- **alpha**: workspace `~/work/alpha_workspace`, checkout `~/work/alpha_workspace/alpha`\n"
+                "- **beta**: workspace `/Volumes/Dev/beta_workspace`, checkout `/Volumes/Dev/beta_workspace/beta`\n"
+                "- **gamma**: standalone `/home/dev/gamma`\n",
+                encoding="utf-8",
+            )
+            entries = board.parse_projects_md(proj_md)
+            self.assertEqual(len(entries), 3)
+            self.assertIsNotNone(entries[0].workspace)
+            self.assertTrue(str(entries[0].workspace).endswith("/work/alpha_workspace"))
+            self.assertEqual(entries[1].workspace, Path("/Volumes/Dev/beta_workspace"))
+            self.assertEqual(entries[2].checkout, Path("/home/dev/gamma"))
+
+    def test_match_live_session_and_worktree_exact_first(self) -> None:
+        """Regression tests for I5."""
+        sessions = [
+            {"host": "rex", "name": "ctrl-api", "label": "ctrl:other", "pane_id": "block:c1", "workspace_id": "s2"},
+            {"host": "rex", "name": "api", "label": "work:api", "pane_id": "block:w1", "workspace_id": "s1"},
+        ]
+        row = board.WorkRow(work="api", branch="feat/api", session="")
+        matched = board._match_live_session(row, sessions, workspace_id="s1")
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["pane_id"], "block:w1")
+        # Even if only ctrl-api exists, a work row must never match a ctrl-* coordinator
+        self.assertIsNone(board._match_live_session(row, [sessions[0]]))
+
+        wts = [
+            board.WorktreeInfo(repo="r", path=Path("/w/fix-login-ui"), branch="feat/fix-login-ui", head_sha="11111111"),
+            board.WorktreeInfo(repo="r", path=Path("/w/ui-work"), branch="feat/ui", head_sha="22222222"),
+        ]
+        row_ui = board.WorkRow(work="ui", branch="feat/ui")
+        m_wt = board._match_worktree(row_ui, wts)
+        self.assertIsNotNone(m_wt)
+        self.assertEqual(m_wt.branch, "feat/ui")
+
+    def test_dir_watcher_detects_in_place_edit_and_bounds_fds(self) -> None:
+        """Regression tests for I7 (bounded FDs) and I8 (in-place file writes)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "status.md"
+            f.write_text("v1\n", encoding="utf-8")
+            watcher = board.DirWatcher([f, f.parent])
+            try:
+                self.assertFalse(watcher.changed(0.01))
+                # In-place write (not atomic rename)
+                with f.open("r+", encoding="utf-8") as fh:
+                    fh.write("v2-updated\n")
+                    fh.flush()
+                self.assertTrue(watcher.changed(0.1), "DirWatcher should detect in-place edits via file FD")
+            finally:
+                watcher.close()
+
+            # Bounded watch targets even when worktree has many historical work-docs dirs (I7)
+            wt = Path(tmp) / "wt1"
+            for i in range(60):
+                d = wt / "work-docs" / f"old-{i:02d}" / "tickets"
+                d.mkdir(parents=True)
+            snap = board.BoardSnapshot(
+                role="control",
+                cwd=Path(tmp),
+                collected_at="00:00",
+                disk="ok",
+                status=board.StatusDoc(),
+                archive=[],
+                live_sessions=[],
+                worktrees=[board.WorktreeInfo(repo="r", path=wt, branch="feat/x", head_sha="1234", matched_change_dir=wt / "work-docs" / "old-00")],
+            )
+            targets = board._watch_targets(snap)
+            self.assertLessEqual(len(targets), 10)
 
     def test_render_control_and_chief_exact_box_widths(self) -> None:
         ctrl_snap = board.BoardSnapshot(

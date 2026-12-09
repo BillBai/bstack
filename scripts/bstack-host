@@ -156,7 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_focus = sub.add_parser("focus", help="Focus an agent/tab")
     _add_host_arg(p_focus)
-    p_focus.add_argument("target", help="Agent name, tab/window label, or pane/block ID")
+    p_focus.add_argument("target", help="Agent name or pane/block ID (Rex also accepts tab/window label)")
     p_focus.add_argument("--workspace", "--session", dest="workspace", default="")
     p_focus.add_argument("--json", action="store_true")
 
@@ -196,11 +196,20 @@ def main(argv: list[str]) -> int:
             return 0
 
         if args.cmd == "list" and args.all_hosts:
-            items = lib.list_all_hosts_sessions(all_panes=args.all_panes)
+            if args.host != "auto" or args.workspace:
+                raise lib.BstackError("--all-hosts cannot be combined with --host or --workspace/--session")
+            errs: list[str] = []
+            items = lib.list_all_hosts_sessions(all_panes=args.all_panes, errors_out=errs)
+            for e in errs:
+                print(f"Warning: {e}", file=sys.stderr)
             if args.json:
                 print(json.dumps(items, indent=2))
             else:
                 print(lib.format_list_table(items, show_host=True))
+            return 0
+
+        if args.cmd == "board" and lib.detect_host(args.host) == "none":
+            _emit({"host": "none", "status": "skipped", "reason": "no supported terminal host detected"}, args.json)
             return 0
 
         backend = lib.get_backend(args.host)
@@ -333,9 +342,11 @@ def main(argv: list[str]) -> int:
                     res = backend.board_status(tab_id=args.tab, pane_id=args.pane)
             elif args.action == "close":
                 if isinstance(backend, lib.RexBackend):
-                    res = backend.board_close(tab_id=args.tab, pane_id=args.pane, workspace_id=args.workspace)
+                    res = backend.board_close(
+                        tab_id=args.tab, pane_id=args.pane, workspace_id=args.workspace, dry_run=args.dry_run
+                    )
                 else:
-                    res = backend.board_close(tab_id=args.tab, pane_id=args.pane)
+                    res = backend.board_close(tab_id=args.tab, pane_id=args.pane, dry_run=args.dry_run)
             else:
                 open_kwargs = dict(
                     cwd=cwd,

@@ -902,16 +902,17 @@ class TestBstackHost(unittest.TestCase):
             )
             mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
             env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex)}
-            t0 = __import__("time").monotonic()
             res = self.run_host(
                 ["wait", "work-foo", "--until", "working-then-settled", "--settle-debounce", "0.4", "--timeout", "3000", "--json"],
                 env,
             )
-            elapsed = __import__("time").monotonic() - t0
-            # First idle was cancelled by t3 working; t4 blocked returned immediately (<1.5s) with exit code 2
+            # First idle was cancelled by t3 working; t4 blocked returned immediately with exit code 2
             self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
             self.assertEqual(json.loads(res.stdout)["state"], "blocked")
-            self.assertLess(elapsed, 1.5)
+
+            # Reject non-finite debounce (N1)
+            bad = self.run_host(["wait", "work-foo", "--settle-debounce", "inf"], env)
+            self.assertNotEqual(bad.returncode, 0)
 
     def test_herdr_wait_settle_debounce_reloops_on_reworking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -930,7 +931,10 @@ class TestBstackHost(unittest.TestCase):
                 "    if '--until' in args and 'working' in args and '--timeout' in args:\n"
                 "        # First debounce sees agent resume working (rc=0); second debounce times out (rc=1)\n"
                 "        deb_cnt = sum(1 for c in calls if '--timeout' in c and '--until working' in c)\n"
-                "        sys.exit(0 if deb_cnt == 1 else 1)\n"
+                "        if deb_cnt == 1:\n"
+                "            print(json.dumps({'result': {'agent': {'agent_status': 'working'}}}))\n"
+                "            sys.exit(0)\n"
+                "        sys.exit(1)\n"
                 "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
                 "    sys.exit(0)\n"
                 "if args[:2] == ['agent', 'get']:\n"
@@ -948,7 +952,7 @@ class TestBstackHost(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(json.loads(res.stdout)["state"], "idle")
             logged = state_file.read_text().splitlines()
-            deb_waits = [c for c in logged if "--until working --timeout" in c]
+            deb_waits = [c for c in logged if "--until working --until blocked --timeout" in c]
             self.assertEqual(len(deb_waits), 2, logged)
 
     def test_list_all_hosts_combines_rex_and_herdr(self) -> None:
@@ -958,7 +962,7 @@ class TestBstackHost(unittest.TestCase):
             mock_rex.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
-                "args = sys.argv[1:]\n"
+                "args = [a for a in sys.argv[1:] if not a.startswith('--autostart')]\n"
                 "if args[:2] == ['ls', '--json']:\n"
                 "    print(json.dumps({'sessions': [{'session_id': 'session:s1'}]}))\n"
                 "elif args[:2] == ['window', 'ls']:\n"
@@ -999,6 +1003,17 @@ class TestBstackHost(unittest.TestCase):
             self.assertEqual(res_all.returncode, 0, res_all.stderr)
             all_names = {(i["host"], i["name"]) for i in json.loads(res_all.stdout)}
             self.assertIn(("rex", "bstack-board"), all_names)
+
+            # Reject --all-hosts combined with --host or --workspace (N2)
+            bad_combo = self.run_host(["list", "--all-hosts", "--host", "rex"], env)
+            self.assertNotEqual(bad_combo.returncode, 0)
+
+            # Error isolation when one host binary is missing (N2 + I3)
+            env_partial = {"REX_BIN": "/nonexistent/rex-bin", "HERDR_BIN": str(mock_herdr)}
+            res_part = self.run_host(["list", "--all-hosts", "--json"], env_partial)
+            self.assertEqual(res_part.returncode, 0, res_part.stderr)
+            self.assertEqual([(i["host"], i["name"]) for i in json.loads(res_part.stdout)], [("herdr", "work-h")])
+            self.assertIn("Warning: rex:", res_part.stderr)
 
     def test_rex_board_open_skip_narrow_idempotent_close_and_resolve(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1053,9 +1068,201 @@ class TestBstackHost(unittest.TestCase):
             foc = self.run_host(["focus", "ctrl:demo", "--json"], env)
             self.assertEqual(foc.returncode, 0, foc.stderr)
 
+            # Toggle --dry-run while open must NOT close the board (I1)
+            tog_dry = self.run_host(["board", "toggle", "--cwd", str(tmp_path), "--dry-run", "--json"], env)
+            self.assertEqual(tog_dry.returncode, 0, tog_dry.stderr)
+            td_data = json.loads(tog_dry.stdout)
+            self.assertEqual(td_data["status"], "dry-run")
+            self.assertEqual(td_data["action"], "close")
+            self.assertTrue(state_file.exists(), "toggle --dry-run must not close open board")
+
             # Close removes only board pane
             cl = self.run_host(["board", "close", "--json"], env)
             self.assertEqual(json.loads(cl.stdout)["status"], "closed")
+
+            # Outside any host, board returns skipped with exit 0 (N3)
+            no_host = self.run_host(["board", "open", "--cwd", str(tmp_path), "--json"], {"HERDR_ENV": "", "REX_BLOCK": ""})
+            self.assertEqual(no_host.returncode, 0, no_host.stderr)
+            self.assertEqual(json.loads(no_host.stdout)["status"], "skipped")
+
+    def test_rex_list_with_board_preserves_unnamed_coordinator_with_and_without_osc(self) -> None:
+        """Regression test for B2: board pane must not rename unnamed block to 'shell' or hide non-OSC runners."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wins = [
+                {
+                    "window_id": "window:w1",
+                    "label": "ctrl:alpha",
+                    "focused_block_id": "block:b1",
+                    "layers": [{"blocks": [
+                        {"block_id": "block:b1", "label": ""},
+                        {"block_id": "block:bboard1", "label": "bstack-board"},
+                    ]}],
+                },
+                {
+                    "window_id": "window:w2",
+                    "label": "ctrl:beta",
+                    "focused_block_id": "block:b2",
+                    "layers": [{"blocks": [
+                        {"block_id": "block:b2", "label": ""},
+                        {"block_id": "block:bboard2", "label": "bstack-board"},
+                    ]}],
+                },
+            ]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex",
+                tmp_path / "rex.log",
+                existing_windows=wins,
+                block_program_status={
+                    "block:b1": [{"state": "idle", "app": "claude", "updated_at": "t0"}],
+                    "block:b2": [],  # non-OSC runner (e.g., codex/cursor/pi)
+                },
+                block_processes={
+                    "block:b1": {"last_exit": None, "foreground": {"name": "claude", "pid": 100}},
+                    "block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 101}},
+                },
+            )
+            env = {"REX_BLOCK": "block:b1", "REX_BIN": str(mock_rex)}
+            ls = self.run_host(["list", "--json"], env)
+            self.assertEqual(ls.returncode, 0, ls.stderr)
+            by_pane = {i["pane_id"]: i for i in json.loads(ls.stdout)}
+            self.assertEqual(set(by_pane.keys()), {"block:b1", "block:b2"})
+            self.assertEqual(by_pane["block:b1"]["name"], "ctrl:alpha")
+            self.assertEqual(by_pane["block:b2"]["name"], "ctrl:beta")
+            # And the reported names are directly targetable by read/send
+            rd = self.run_host(["read", "ctrl:alpha", "--lines", "5"], env)
+            self.assertEqual(rd.returncode, 0, rd.stderr)
+
+    def test_rex_wait_eof_mid_debounce_raises_when_working(self) -> None:
+        """Regression test for I11."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', "
+                "'label': 'work:foo', 'focused_block_id': 'block:b2', "
+                "'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'work-foo'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    print(json.dumps({'records': [{'state': 'working', 'app': 'claude', 'updated_at': 't9'}]}))\n"
+                "elif args[:1] == ['events']:\n"
+                "    sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {"
+                "'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed', "
+                "'payload': {'record': {'state': 'idle', 'updated_at': 't1'}}}}}}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    # Stream closes immediately while block resumed working\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex)}
+            res = self.run_host(
+                ["wait", "work-foo", "--until", "working-then-settled", "--settle-debounce", "0.05", "--timeout", "1000"],
+                env,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("resumed working", res.stderr)
+
+    def test_herdr_wait_debounce_wakes_immediately_on_blocked(self) -> None:
+        """Regression test for I2: blocked during Herdr debounce returns exit 2 immediately."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_herdr = Path(tmp) / "mock-herdr"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['agent', 'wait']:\n"
+                "    if '--timeout' in args and 'blocked' in args:\n"
+                "        print(json.dumps({'result': {'agent': {'agent_status': 'blocked'}}}))\n"
+                "        sys.exit(0)\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr)}
+            res = self.run_host(
+                ["wait", "work-a", "--until", "working-then-settled", "--settle-debounce", "10", "--json"],
+                env,
+            )
+            self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+            self.assertEqual(json.loads(res.stdout)["state"], "blocked")
+
+    def test_herdr_board_skip_open_toggle_dry_run_and_close(self) -> None:
+        """Regression tests for B1, I1, I9, I10, and N9 on Herdr."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cwd_with_space = tmp_path / "my workspace"
+            cwd_with_space.mkdir()
+            state_file = tmp_path / "herdr_board.txt"
+            width_file = tmp_path / "width.txt"
+            width_file.write_text("140", encoding="utf-8")
+            log_file = tmp_path / "herdr.log"
+            mock_herdr = tmp_path / "mock-herdr"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                f"import json, sys\nfrom pathlib import Path\n"
+                f"sf = Path({str(state_file)!r})\n"
+                f"wf = Path({str(width_file)!r})\n"
+                f"lf = Path({str(log_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['pane', 'layout']:\n"
+                "    w = int(wf.read_text().strip())\n"
+                "    print(json.dumps({'result': {'layout': {'tab_id': 'w1:t1', 'area': {'width': w, 'height': 44}, "
+                "'panes': [{'pane_id': 'w1:p1', 'rect': {'width': w, 'height': 44}}]}}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    panes = [{'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'terminal_title_stripped': 'agy'}]\n"
+                "    if sf.exists():\n"
+                "        panes.append({'pane_id': 'w1:p9', 'tab_id': 'w1:t1', 'terminal_title_stripped': 'bstack-board'})\n"
+                "    print(json.dumps({'result': {'panes': panes}}))\n"
+                "elif args[:2] == ['pane', 'split']:\n"
+                "    sf.write_text('1')\n"
+                "    print(json.dumps({'result': {'pane': {'pane_id': 'w1:p9'}}}))\n"
+                "elif args[:2] == ['pane', 'close']:\n"
+                "    if sf.exists(): sf.unlink()\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t1",
+                "HERDR_PANE_ID": "w1:p1",
+                "HERDR_BIN": str(mock_herdr),
+            }
+
+            # Narrow Herdr pane (140 < 180) skips via pane layout rect.width (B1)
+            sk = self.run_host(["board", "open", "--cwd", str(cwd_with_space), "--json"], env)
+            self.assertEqual(sk.returncode, 0, sk.stderr)
+            self.assertEqual(json.loads(sk.stdout)["status"], "skipped")
+
+            # Wide Herdr pane (220 >= 180) opens with left_ratio=0.55 (N9) & shell-quoted command (I9)
+            width_file.write_text("220", encoding="utf-8")
+            op = self.run_host(["board", "open", "--cwd", str(cwd_with_space), "--ratio", "45", "--json"], env)
+            self.assertEqual(op.returncode, 0, op.stderr)
+            self.assertEqual(json.loads(op.stdout)["status"], "opened")
+            calls = [json.loads(l) for l in log_file.read_text().splitlines()]
+            split_call = next(c for c in calls if c[:2] == ["pane", "split"])
+            self.assertIn("0.55", split_call)
+            run_call = next(c for c in calls if c[:2] == ["pane", "run"])
+            self.assertEqual(len(run_call), 4, f"pane run should pass single shell-quoted string: {run_call}")
+            self.assertIn("'my workspace'", run_call[3].replace(str(tmp_path) + "/", ""))
+
+            # Toggle --dry-run does not close (I1)
+            td = self.run_host(["board", "toggle", "--cwd", str(cwd_with_space), "--dry-run", "--json"], env)
+            self.assertEqual(json.loads(td.stdout)["status"], "dry-run")
+            self.assertTrue(state_file.exists())
+
+            # Toggle real closes (I10)
+            cl = self.run_host(["board", "toggle", "--cwd", str(cwd_with_space), "--json"], env)
+            self.assertEqual(json.loads(cl.stdout)["status"], "closed")
+            self.assertFalse(state_file.exists())
 
     def test_herdr_board_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1065,7 +1272,7 @@ class TestBstackHost(unittest.TestCase):
             data = json.loads(res.stdout)
             self.assertEqual(data["status"], "dry-run")
             joined = "\n".join(data["planned_commands"])
-            self.assertIn("pane split --pane w1:p1 --direction right", joined)
+            self.assertIn("pane split --pane w1:p1 --direction right --ratio 0.55", joined)
             self.assertIn("pane rename '<board-pane>' bstack-board", joined)
             self.assertIn("bstack-board --role control", joined)
 

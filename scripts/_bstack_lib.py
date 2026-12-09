@@ -9,6 +9,7 @@ Single source of truth for:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import select
@@ -150,12 +151,12 @@ def resolve_settle_debounce(
     env: dict[str, str] | None = None,
 ) -> float:
     if requested is not None:
-        if requested < 0:
-            raise BstackError("--settle-debounce must be >= 0")
+        if not math.isfinite(requested) or requested < 0:
+            raise BstackError("--settle-debounce must be a finite number >= 0")
         return float(requested)
     val = _env_float(os.environ if env is None else env, "BSTACK_SETTLE_DEBOUNCE_SEC", 0.0)
-    if val < 0:
-        raise BstackError("BSTACK_SETTLE_DEBOUNCE_SEC must be >= 0")
+    if not math.isfinite(val) or val < 0:
+        raise BstackError("BSTACK_SETTLE_DEBOUNCE_SEC must be a finite number >= 0")
     return val
 
 
@@ -287,8 +288,15 @@ def detect_host(requested: str = "auto", env: dict[str, str] | None = None) -> s
     raise BstackError(f"Unsupported host '{choice}' (expected: auto, herdr, or rex)")
 
 
-def _run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+def _run(
+    cmd: list[str],
+    check: bool = True,
+    timeout_s: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        raise BstackError(f"Command timed out ({timeout_s}s): {shlex.join(cmd)}") from exc
     if check and res.returncode != 0:
         detail = (res.stderr or res.stdout).strip()
         raise BstackError(f"Command failed ({res.returncode}): {shlex.join(cmd)}\n{detail}")
@@ -835,10 +843,18 @@ class HerdrBackend:
                         break
                     deb_ms = min(deb_ms, rem_ms)
                 rework = _run(
-                    [self.bin, "agent", "wait", target, "--until", "working", "--timeout", str(deb_ms)],
+                    [
+                        self.bin, "agent", "wait", target,
+                        "--until", "working", "--until", "blocked",
+                        "--timeout", str(deb_ms),
+                    ],
                     check=False,
                 )
                 if rework.returncode == 0:
+                    w_state = self._parse_status(rework.stdout)
+                    if w_state in IMMEDIATE_SETTLED_STATES:
+                        state = w_state
+                        break
                     res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
                     state = self._parse_status(res.stdout) or "settled"
                     continue
@@ -892,8 +908,29 @@ class HerdrBackend:
         _run([self.bin, "agent", "focus", target])
         return {"host": "herdr", "focused": target}
 
-    def _herdr_panes_in_tab(self, tab_id: str = "") -> list[dict[str, Any]]:
-        res = _run([self.bin, "pane", "list"], check=False)
+    def _herdr_layout(self, pane_id: str = "") -> dict[str, Any]:
+        cmd = [self.bin, "pane", "layout", *(["--pane", pane_id] if pane_id else ["--current"])]
+        res = _run(cmd, check=False, timeout_s=5.0)
+        if res.returncode != 0 or not res.stdout.strip():
+            return {}
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return {}
+        layout = (data.get("result") or {}).get("layout") if isinstance(data, dict) else None
+        return layout if isinstance(layout, dict) else {}
+
+    def _resolve_herdr_tab_id(self, tab_id: str = "", pane_id: str = "") -> str:
+        tid = tab_id or self.env.get("HERDR_TAB_ID", "")
+        if tid:
+            return tid
+        layout = self._herdr_layout(pane_id or self.env.get("HERDR_PANE_ID", ""))
+        return str(layout.get("tab_id") or "")
+
+    def _herdr_panes_in_tab(self, tab_id: str) -> list[dict[str, Any]]:
+        if not tab_id:
+            return []
+        res = _run([self.bin, "pane", "list"], check=False, timeout_s=5.0)
         if res.returncode != 0 or not res.stdout.strip():
             return []
         try:
@@ -903,42 +940,49 @@ class HerdrBackend:
         panes = (data.get("result") or {}).get("panes") or data.get("panes") or []
         if not isinstance(panes, list):
             return []
-        if not tab_id:
-            return [p for p in panes if isinstance(p, dict)]
         return [p for p in panes if isinstance(p, dict) and str(p.get("tab_id") or "") == tab_id]
 
-    def _find_board_pane(self, tab_id: str = "") -> str:
-        tid = tab_id or self.env.get("HERDR_TAB_ID", "")
+    def _find_board_pane(self, tab_id: str = "", pane_id: str = "") -> str:
+        tid = self._resolve_herdr_tab_id(tab_id=tab_id, pane_id=pane_id)
+        if not tid:
+            raise BstackError("Herdr tab_id could not be determined; pass --tab <tab_id> or run inside Herdr.")
         for p in self._herdr_panes_in_tab(tid):
-            label = str(p.get("title") or p.get("label") or p.get("name") or "").strip().lower()
-            if label == BOARD_PANE_LABEL:
+            candidates = (
+                p.get("label"),
+                p.get("pane_label"),
+                p.get("title"),
+                p.get("name"),
+                p.get("terminal_title_stripped"),
+                p.get("terminal_title"),
+            )
+            if any(str(c or "").strip().lower() == BOARD_PANE_LABEL for c in candidates):
                 pid = str(p.get("pane_id") or p.get("id") or "")
                 if pid:
                     return pid
         return ""
 
     def _pane_columns(self, pane_id: str) -> int:
-        if not pane_id:
+        layout = self._herdr_layout(pane_id)
+        if not layout:
             return 0
-        res = _run([self.bin, "pane", "get", pane_id], check=False)
-        if res.returncode != 0 or not res.stdout.strip():
-            return 0
-        try:
-            data = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            return 0
-        pane = (data.get("result") or {}).get("pane") or data.get("result") or data
-        if isinstance(pane, dict):
-            for key in ("cols", "columns", "width"):
-                val = pane.get(key)
-                if isinstance(val, int) and val > 0:
-                    return val
+        panes = layout.get("panes") or []
+        if isinstance(panes, list):
+            for p in panes:
+                if not isinstance(p, dict):
+                    continue
+                if pane_id and str(p.get("pane_id") or "") != pane_id:
+                    continue
+                rect = p.get("rect")
+                if isinstance(rect, dict) and isinstance(rect.get("width"), int) and rect["width"] > 0:
+                    return int(rect["width"])
+        area = layout.get("area")
+        if isinstance(area, dict) and isinstance(area.get("width"), int) and area["width"] > 0:
+            return int(area["width"])
         return 0
 
     def board_status(self, *, tab_id: str = "", pane_id: str = "") -> dict[str, Any]:
-        del pane_id
         self.ensure_available()
-        bp = self._find_board_pane(tab_id)
+        bp = self._find_board_pane(tab_id=tab_id, pane_id=pane_id)
         return {"host": "herdr", "open": bool(bp), "pane_id": bp}
 
     def board_open(
@@ -955,14 +999,16 @@ class HerdrBackend:
         dry_run: bool = False,
     ) -> dict[str, Any]:
         anchor = pane_id or self.env.get("HERDR_PANE_ID", "")
-        tid = tab_id or self.env.get("HERDR_TAB_ID", "")
-        ratio_f = max(0.2, min(0.7, ratio / 100.0))
+        right_pct = max(20, min(70, int(ratio)))
+        # Herdr split --ratio is the first (left) child's fraction; convert from right-pane %
+        left_ratio = max(0.30, min(0.80, 1.0 - (right_pct / 100.0)))
         board_cmd = [board_binary(self.env), "--role", role, "--cwd", cwd]
+        board_shell_cmd = shlex.join(board_cmd)
         split_cmd = [
             self.bin, "pane", "split",
             *(["--pane", anchor] if anchor else ["--current"]),
             "--direction", "right",
-            "--ratio", f"{ratio_f:.2f}",
+            "--ratio", f"{left_ratio:.2f}",
             "--cwd", cwd,
             "--no-focus",
         ]
@@ -970,18 +1016,19 @@ class HerdrBackend:
             planned = [
                 split_cmd,
                 [self.bin, "pane", "rename", "<board-pane>", BOARD_PANE_LABEL],
-                [self.bin, "pane", "run", "<board-pane>", "--", *board_cmd],
+                [self.bin, "pane", "run", "<board-pane>", board_shell_cmd],
             ]
             return {
                 "host": "herdr",
                 "status": "dry-run",
+                "action": "open",
                 "role": role,
                 "cwd": cwd,
                 "planned_commands": [shlex.join(c) for c in planned],
             }
 
         self.ensure_available()
-        existing = self._find_board_pane(tid)
+        existing = self._find_board_pane(tab_id=tab_id, pane_id=anchor)
         if existing:
             return {"host": "herdr", "status": "already-open", "pane_id": existing}
 
@@ -1003,24 +1050,36 @@ class HerdrBackend:
         if not new_pane:
             raise BstackError(f"Failed to parse pane_id from herdr pane split: {sp_data}")
 
-        _run([self.bin, "pane", "rename", new_pane, BOARD_PANE_LABEL], check=False)
-        _run([self.bin, "pane", "run", new_pane, "--", *board_cmd])
+        _run([self.bin, "pane", "rename", new_pane, BOARD_PANE_LABEL])
+        _run([self.bin, "pane", "run", new_pane, board_shell_cmd])
         return {"host": "herdr", "status": "opened", "pane_id": new_pane, "role": role}
 
-    def board_close(self, *, tab_id: str = "", pane_id: str = "") -> dict[str, Any]:
-        del pane_id
+    def board_close(self, *, tab_id: str = "", pane_id: str = "", dry_run: bool = False) -> dict[str, Any]:
         self.ensure_available()
-        existing = self._find_board_pane(tab_id)
+        existing = self._find_board_pane(tab_id=tab_id, pane_id=pane_id)
         if not existing:
             return {"host": "herdr", "status": "not-open"}
-        _run([self.bin, "pane", "close", existing])
+        close_cmd = [self.bin, "pane", "close", existing]
+        if dry_run:
+            return {
+                "host": "herdr",
+                "status": "dry-run",
+                "action": "close",
+                "pane_id": existing,
+                "planned_commands": [shlex.join(close_cmd)],
+            }
+        _run(close_cmd)
         return {"host": "herdr", "status": "closed", "pane_id": existing}
 
     def board_toggle(self, **kwargs: Any) -> dict[str, Any]:
         self.ensure_available()
-        existing = self._find_board_pane(kwargs.get("tab_id", ""))
+        existing = self._find_board_pane(tab_id=kwargs.get("tab_id", ""), pane_id=kwargs.get("pane_id", ""))
         if existing:
-            return self.board_close(tab_id=kwargs.get("tab_id", ""))
+            return self.board_close(
+                tab_id=kwargs.get("tab_id", ""),
+                pane_id=kwargs.get("pane_id", ""),
+                dry_run=bool(kwargs.get("dry_run", False)),
+            )
         return self.board_open(**kwargs)
 
 
@@ -1030,6 +1089,7 @@ class RexBackend:
     def __init__(self, binary: str | None = None, env: dict[str, str] | None = None) -> None:
         self.env = os.environ if env is None else env
         self.bin = binary or self.env.get("REX_BIN") or "rex"
+        self._explicit_startup_timeout = bool(self.env.get("BSTACK_REX_STARTUP_TIMEOUT", "").strip())
         self.startup_timeout_s = _env_float(self.env, "BSTACK_REX_STARTUP_TIMEOUT", 30.0)
         self.report_settle_s = _env_float(self.env, "BSTACK_REPORT_SETTLE_SEC", 3.0)
         self.send_delay_s = _env_float(self.env, "BSTACK_REX_SEND_DELAY", 0.1)
@@ -1059,15 +1119,38 @@ class RexBackend:
                     pass
         return ctx
 
-    def _window_ls(self, session_id: str = "") -> dict[str, Any]:
-        cmd = [self.bin, "window", "ls", *self._session_arg(session_id), "--json"]
-        return _parse_json(_run(cmd).stdout, "rex window ls")
+    def _window_ls(
+        self,
+        session_id: str = "",
+        *,
+        autostart: bool = True,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        cmd = [
+            self.bin,
+            *([] if autostart else ["--autostart=false"]),
+            "window", "ls", *self._session_arg(session_id), "--json",
+        ]
+        return _parse_json(_run(cmd, timeout_s=timeout_s).stdout, "rex window ls")
 
     def _query_block_program_status(
-        self, block_id: str, session_id: str = ""
+        self,
+        block_id: str,
+        session_id: str = "",
+        *,
+        autostart: bool = True,
+        timeout_s: float | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Return (ok, record) where ok=False indicates the status lookup failed."""
-        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "program_status"], check=False)
+        res = _run(
+            [
+                self.bin,
+                *([] if autostart else ["--autostart=false"]),
+                "block", "call", *self._session_arg(session_id), "-b", block_id, "program_status",
+            ],
+            check=False,
+            timeout_s=timeout_s,
+        )
         if res.returncode != 0 or not res.stdout.strip():
             return False, None
         try:
@@ -1087,8 +1170,23 @@ class RexBackend:
         _, record = self._query_block_program_status(block_id, session_id)
         return record
 
-    def _block_process(self, block_id: str, session_id: str = "") -> dict[str, Any]:
-        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "process"], check=False)
+    def _block_process(
+        self,
+        block_id: str,
+        session_id: str = "",
+        *,
+        autostart: bool = True,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        res = _run(
+            [
+                self.bin,
+                *([] if autostart else ["--autostart=false"]),
+                "block", "call", *self._session_arg(session_id), "-b", block_id, "process",
+            ],
+            check=False,
+            timeout_s=timeout_s,
+        )
         if res.returncode != 0 or not res.stdout.strip():
             return {}
         try:
@@ -1257,7 +1355,10 @@ class RexBackend:
 
     def _wait_for_startup(self, block_id: str, session_id: str, runner: str) -> tuple[str, str]:
         """Fail-closed startup gate: returns (state, detail) where state is ready/blocked/exited/timeout."""
-        deadline = time.monotonic() + self.startup_timeout_s
+        timeout_s = self.startup_timeout_s
+        if runner == "cursor" and not self._explicit_startup_timeout and timeout_s < 60.0:
+            timeout_s = 60.0
+        deadline = time.monotonic() + timeout_s
         paste_seen_at: float | None = None
         require_osc = runner in OSC_READY_RUNNERS
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
@@ -1604,11 +1705,14 @@ class RexBackend:
         workspace_id: str = "",
         all_workspaces: bool = False,
         all_panes: bool = False,
+        autostart: bool = True,
+        timeout_s: float | None = None,
     ) -> list[dict[str, str]]:
         self.ensure_available()
         sessions_to_inspect: list[str] = []
         if all_workspaces:
-            ls_data = _parse_json(_run([self.bin, "ls", "--json"]).stdout, "rex ls")
+            ls_cmd = [self.bin, *([] if autostart else ["--autostart=false"]), "ls", "--json"]
+            ls_data = _parse_json(_run(ls_cmd, timeout_s=timeout_s).stdout, "rex ls")
             for s in ls_data.get("sessions") or []:
                 if isinstance(s, dict) and s.get("session_id"):
                     sessions_to_inspect.append(str(s["session_id"]))
@@ -1617,7 +1721,7 @@ class RexBackend:
 
         items: list[dict[str, str]] = []
         for sid in sessions_to_inspect:
-            data = self._window_ls(sid)
+            data = self._window_ls(sid, autostart=autostart, timeout_s=timeout_s)
             real_sid = str(data.get("session_id") or sid)
             for win in data.get("windows") or []:
                 if not isinstance(win, dict):
@@ -1629,6 +1733,11 @@ class RexBackend:
                     fb = str(win.get("focused_block_id") or "")
                     if fb:
                         blocks = [{"block_id": fb, "label": ""}]
+                if not all_panes:
+                    blocks = [
+                        b for b in blocks
+                        if not self._is_board_block_label(str(b.get("label") or ""))
+                    ]
                 is_multi_pane = len(blocks) > 1
                 has_named_pane = any(
                     self._is_named_block_label(str(b.get("label") or ""))
@@ -1637,12 +1746,11 @@ class RexBackend:
                 for blk in blocks:
                     block_id = str(blk.get("block_id") or "")
                     blk_label = str(blk.get("label") or "")
-                    is_board = self._is_board_block_label(blk_label)
-                    if not all_panes and is_board:
-                        continue
                     is_named = self._is_named_block_label(blk_label)
 
-                    ps_ok, ps = self._query_block_program_status(block_id, real_sid)
+                    ps_ok, ps = self._query_block_program_status(
+                        block_id, real_sid, autostart=autostart, timeout_s=timeout_s
+                    )
                     if not all_panes and is_multi_pane and has_named_pane and not is_named and ps_ok and ps is None:
                         continue
 
@@ -1653,7 +1761,9 @@ class RexBackend:
                     else:
                         display_name = win_label or block_id
 
-                    proc = self._block_process(block_id, real_sid)
+                    proc = self._block_process(
+                        block_id, real_sid, autostart=autostart, timeout_s=timeout_s
+                    )
                     fg = str((proc.get("foreground") or {}).get("name") or "")
                     if ps:
                         state = str(ps.get("state") or "unknown")
@@ -1899,6 +2009,12 @@ class RexBackend:
                             time.sleep(rem)
                     cur = self._block_program_status(block_id, session_id)
                     cur_st = str(cur.get("state") or "") if cur else ""
+                    if cur_st == "working":
+                        err = stream.stderr_text()
+                        detail = f": {err}" if err else ""
+                        raise BstackError(
+                            f"Rex event stream ended while block '{block_id}' resumed working{detail}"
+                        )
                     return {
                         "host": "rex",
                         "target": block_id,
@@ -1976,7 +2092,8 @@ class RexBackend:
         """Return (resolved_session_id, resolved_window_id, existing_board_block_id)."""
         ctx = self.detect()
         sid = session_id or ctx.workspace_id or self.env.get("REX_BLOCK", "")
-        wid = window_id or ctx.tab_id
+        explicit_block = bool(block_id) and not bool(window_id)
+        wid = window_id or ("" if explicit_block else ctx.tab_id)
         bid = block_id or ctx.pane_id or self.env.get("REX_BLOCK", "")
         data = self._window_ls(sid)
         real_sid = str(data.get("session_id") or sid)
@@ -2085,12 +2202,30 @@ class RexBackend:
             "role": role,
         }
 
-    def board_close(self, *, tab_id: str = "", pane_id: str = "", workspace_id: str = "") -> dict[str, Any]:
+    def board_close(
+        self,
+        *,
+        tab_id: str = "",
+        pane_id: str = "",
+        workspace_id: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
         self.ensure_available()
         sid, wid, existing = self._find_board_in_window(window_id=tab_id, block_id=pane_id, session_id=workspace_id)
         if not existing:
             return {"host": "rex", "status": "not-open", "tab_id": wid, "workspace_id": sid}
-        _run([self.bin, "block", "close", *self._session_arg(sid), existing])
+        close_cmd = [self.bin, "block", "close", *self._session_arg(sid), existing]
+        if dry_run:
+            return {
+                "host": "rex",
+                "status": "dry-run",
+                "action": "close",
+                "pane_id": existing,
+                "tab_id": wid,
+                "workspace_id": sid,
+                "planned_commands": [shlex.join(close_cmd)],
+            }
+        _run(close_cmd)
         return {"host": "rex", "status": "closed", "pane_id": existing, "tab_id": wid, "workspace_id": sid}
 
     def board_toggle(self, **kwargs: Any) -> dict[str, Any]:
@@ -2105,6 +2240,7 @@ class RexBackend:
                 tab_id=kwargs.get("tab_id", ""),
                 pane_id=kwargs.get("pane_id", ""),
                 workspace_id=kwargs.get("workspace_id", ""),
+                dry_run=bool(kwargs.get("dry_run", False)),
             )
         return self.board_open(**kwargs)
 
@@ -2125,14 +2261,27 @@ def list_all_hosts_sessions(
     *,
     all_panes: bool = False,
     env: dict[str, str] | None = None,
+    errors_out: list[str] | None = None,
+    timeout_s: float = 5.0,
 ) -> list[dict[str, str]]:
-    """Best-effort query live sessions across both Rex and Herdr when reachable."""
+    """Best-effort query live sessions across both Rex and Herdr without autostarting missing servers."""
     combined: list[dict[str, str]] = []
-    for backend in (RexBackend(env=env), HerdrBackend(env=env)):
-        try:
-            combined.extend(backend.list_sessions(all_workspaces=True, all_panes=all_panes))
-        except BstackError:
-            continue
+    rex = RexBackend(env=env)
+    try:
+        combined.extend(
+            rex.list_sessions(all_workspaces=True, all_panes=all_panes, autostart=False, timeout_s=timeout_s)
+        )
+    except (BstackError, OSError, ValueError, KeyError, TypeError) as exc:
+        if errors_out is not None:
+            errors_out.append(f"rex: {exc}")
+
+    herdr = HerdrBackend(env=env)
+    try:
+        combined.extend(herdr.list_sessions(all_workspaces=True, all_panes=all_panes))
+    except (BstackError, OSError, ValueError, KeyError, TypeError) as exc:
+        if errors_out is not None:
+            errors_out.append(f"herdr: {exc}")
+
     return combined
 
 
