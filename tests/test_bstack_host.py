@@ -1276,6 +1276,127 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("pane rename '<board-pane>' bstack-board", joined)
             self.assertIn("bstack-board --role control", joined)
 
+    def test_rex_board_open_unfocused_tab_resolves_width_from_sibling_window_and_session(self) -> None:
+        """Unfocused Rex tabs initialize at 80x24 (owner=null, desired=[]); reconstruct width safely."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            scenario_file = tmp_path / "scenario.txt"
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"scen = Path({str(scenario_file)!r}).read_text().strip()\n"
+                "args = [a for a in sys.argv[1:] if not a.startswith('--autostart')]\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w_bg', 'block_id': 'block:b_bg'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    sid = args[args.index('-s') + 1] if '-s' in args else 'session:s1'\n"
+                "    if sid == 'session:s2':\n"
+                "        print(json.dumps({\n"
+                "            'session_id': 'session:s2', 'active_window_id': 'window:w_s2',\n"
+                "            'windows': [{'window_id': 'window:w_s2', 'label': 'ctrl:other', 'focused_block_id': 'block:b_s2',\n"
+                "                'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:b_s2'},\n"
+                "                    'blocks': [{'block_id': 'block:b_s2', 'label': 'ctrl-other', 'owner': 'client:app1'}]}]}]\n"
+                "        }))\n"
+                "    elif scen == 'fresh_session_wide':\n"
+                "        print(json.dumps({\n"
+                "            'session_id': 'session:s1', 'active_window_id': 'window:w_bg',\n"
+                "            'windows': [{'window_id': 'window:w_bg', 'label': 'ctrl:new', 'focused_block_id': 'block:b_bg',\n"
+                "                'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:b_bg'},\n"
+                "                    'blocks': [{'block_id': 'block:b_bg', 'label': 'ctrl-new'}]}]}]\n"
+                "        }))\n"
+                "    elif scen == 'headless':\n"
+                "        print(json.dumps({\n"
+                "            'session_id': 'session:s1', 'active_window_id': 'window:w_bg',\n"
+                "            'windows': [{'window_id': 'window:w_bg', 'label': 'ctrl:new', 'focused_block_id': 'block:b_bg',\n"
+                "                'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:b_bg'},\n"
+                "                    'blocks': [{'block_id': 'block:b_bg', 'label': 'ctrl-new'}]}]}]\n"
+                "        }))\n"
+                "    else:\n"
+                "        zoom_id = 'block:b_sib' if scen == 'narrow_zoomed_sibling' else None\n"
+                "        print(json.dumps({\n"
+                "            'session_id': 'session:s1', 'active_window_id': 'window:w_act',\n"
+                "            'windows': [\n"
+                "                {'window_id': 'window:w_bg', 'label': 'ctrl:new', 'focused_block_id': 'block:b_bg',\n"
+                "                 'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:b_bg'},\n"
+                "                     'blocks': [{'block_id': 'block:b_bg', 'label': 'ctrl-new'}]}]},\n"
+                "                {'window_id': 'window:w_act', 'label': 'work:active', 'focused_block_id': 'block:b_sib',\n"
+                "                 'zoomed_block_id': zoom_id,\n"
+                "                 'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'split': {'direction': 'horizontal', 'ratio': 0.5,\n"
+                "                     'before': {'rect': [0, 0, 0.5, 1], 'block_id': 'block:b_sib'},\n"
+                "                     'after': {'rect': [0.5, 0, 0.5, 1], 'block_id': 'block:b_sib2'}}},\n"
+                "                     'blocks': [{'block_id': 'block:b_sib', 'label': 'work-a', 'owner': 'client:app1'},\n"
+                "                                {'block_id': 'block:b_sib2', 'label': 'shell', 'owner': 'client:app1'}]}]},\n"
+                "            ]\n"
+                "        }))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'size':\n"
+                "    bid = args[args.index('-b') + 1]\n"
+                "    if bid == 'block:b_bg':\n"
+                "        print(json.dumps({'columns': 80, 'rows': 24, 'owner': None, 'desired': []}))\n"
+                "    elif bid == 'block:b_sib':\n"
+                "        c = 114 if scen == 'wide_sibling' else (140 if scen == 'narrow_zoomed_sibling' else 69)\n"
+                "        print(json.dumps({'columns': c, 'rows': 50, 'owner': 'client:app1', 'desired': [{'client_id': 'client:app1', 'columns': c, 'rows': 50}]}))\n"
+                "    elif bid == 'block:b_s2':\n"
+                "        print(json.dumps({'columns': 232, 'rows': 67, 'owner': 'client:app1', 'desired': [{'client_id': 'client:app1', 'columns': 232, 'rows': 67}]}))\n"
+                "elif args[:2] == ['client', 'ls']:\n"
+                "    if scen == 'fresh_session_wide':\n"
+                "        print(json.dumps({'clients': [{'client_id': 'client:app1', 'connection_state': 'connected', 'info': {'kind': 'app'}, 'session_ids': ['session:s1', 'session:s2']}]}))\n"
+                "    else:\n"
+                "        print(json.dumps({'clients': []}))\n"
+                "elif args[:1] == ['split']:\n"
+                "    print(json.dumps({'block_id': 'block:bboard'}))\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {"REX_BLOCK": "block:b_bg", "REX_BIN": str(mock_rex)}
+
+            # 1. Wide monitor unfocused tab -> sibling split 114 / 0.5 = 228 >= 180 -> opens
+            scenario_file.write_text("wide_sibling", encoding="utf-8")
+            r1 = self.run_host(["board", "open", "--cwd", str(tmp_path), "--json"], env)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertEqual(d1["status"], "opened")
+            self.assertEqual(d1["cols"], 228)
+            self.assertEqual(d1["cols_source"], "sibling_window")
+
+            # 2. Narrow laptop unfocused tab -> sibling split 69 / 0.5 = 138 < 180 -> skips
+            scenario_file.write_text("narrow_sibling", encoding="utf-8")
+            r2 = self.run_host(["board", "open", "--cwd", str(tmp_path), "--json"], env)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            d2 = json.loads(r2.stdout)
+            self.assertEqual(d2["status"], "skipped")
+            self.assertEqual(d2["cols"], 138)
+            self.assertEqual(d2["cols_source"], "sibling_window")
+
+            # 3. Narrow laptop with zoomed sibling pane -> must NOT divide 140 / 0.5 -> stays 140 -> skips
+            scenario_file.write_text("narrow_zoomed_sibling", encoding="utf-8")
+            r3 = self.run_host(["board", "open", "--cwd", str(tmp_path), "--json"], env)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            d3 = json.loads(r3.stdout)
+            self.assertEqual(d3["status"], "skipped")
+            self.assertEqual(d3["cols"], 140)
+            self.assertEqual(d3["cols_source"], "sibling_window")
+
+            # 4. Fresh unfocused coordinator session -> sibling app-client session (232) -> opens
+            scenario_file.write_text("fresh_session_wide", encoding="utf-8")
+            r4 = self.run_host(["board", "open", "--cwd", str(tmp_path), "--json"], env)
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            d4 = json.loads(r4.stdout)
+            self.assertEqual(d4["status"], "opened")
+            self.assertEqual(d4["cols"], 232)
+            self.assertEqual(d4["cols_source"], "sibling_session")
+
+            # 5. Headless server with no GUI client -> unknown (0) -> opens without bogus 80-col skip
+            scenario_file.write_text("headless", encoding="utf-8")
+            r5 = self.run_host(["board", "open", "--cwd", str(tmp_path), "--json"], env)
+            self.assertEqual(r5.returncode, 0, r5.stderr)
+            d5 = json.loads(r5.stdout)
+            self.assertEqual(d5["status"], "opened")
+            self.assertEqual(d5["cols"], 0)
+            self.assertEqual(d5["cols_source"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

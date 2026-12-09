@@ -1235,18 +1235,160 @@ class RexBackend:
     def _is_board_block_label(label: str) -> bool:
         return label.strip().lower() == BOARD_PANE_LABEL
 
-    def _block_columns(self, block_id: str, session_id: str = "") -> int:
+    def _block_size(self, block_id: str, session_id: str = "", *, timeout_s: float = 5.0) -> dict[str, Any]:
         if not block_id:
-            return 0
-        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "size"], check=False)
+            return {}
+        res = _run(
+            [self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "size"],
+            check=False,
+            timeout_s=timeout_s,
+        )
         if res.returncode != 0 or not res.stdout.strip():
-            return 0
+            return {}
         try:
             data = json.loads(res.stdout)
-            cols = data.get("columns")
-            return int(cols) if isinstance(cols, int) and cols > 0 else 0
-        except (json.JSONDecodeError, TypeError, ValueError):
+            return data if isinstance(data, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def _block_columns(self, block_id: str, session_id: str = "") -> int:
+        cols = self._block_size(block_id, session_id).get("columns")
+        return int(cols) if isinstance(cols, int) and cols > 0 else 0
+
+    @staticmethod
+    def _is_unrendered_size(size_data: dict[str, Any], *, is_active_window: bool) -> bool:
+        """Detect an uninitialized background-tab PTY that no GUI client has sized yet."""
+        if not size_data:
+            return True
+        desired = size_data.get("desired")
+        owner = size_data.get("owner")
+        if isinstance(desired, list) and len(desired) == 0 and not owner:
+            return True
+        if "desired" not in size_data and "owner" not in size_data:
+            cols = size_data.get("columns")
+            rows = size_data.get("rows")
+            if cols == 80 and rows == 24 and not is_active_window:
+                return True
+        return False
+
+    @classmethod
+    def _extract_layout_widths(cls, node: dict[str, Any] | None) -> dict[str, float]:
+        if not isinstance(node, dict):
+            return {}
+        bid = node.get("block_id")
+        if isinstance(bid, str) and bid:
+            rect = node.get("rect")
+            w = float(rect[2]) if isinstance(rect, list) and len(rect) >= 4 and isinstance(rect[2], (int, float)) else 1.0
+            return {bid: w}
+        sp = node.get("split")
+        if isinstance(sp, dict):
+            out = cls._extract_layout_widths(sp.get("before"))
+            out.update(cls._extract_layout_widths(sp.get("after")))
+            return out
+        return {}
+
+    def _estimate_window_columns_from_view(
+        self,
+        view_data: dict[str, Any],
+        session_id: str,
+        *,
+        skip_window_id: str = "",
+        max_probes: int = 4,
+    ) -> int:
+        windows = [w for w in (view_data.get("windows") or []) if isinstance(w, dict)]
+        if not windows:
             return 0
+        active_wid = str(view_data.get("active_window_id") or "")
+        ordered_wins = sorted(
+            windows,
+            key=lambda w: (0 if (active_wid and str(w.get("window_id") or "") == active_wid) else 1),
+        )
+        probes = 0
+        for win in ordered_wins:
+            w_id = str(win.get("window_id") or "")
+            if skip_window_id and w_id == skip_window_id:
+                continue
+            layers = [ly for ly in (win.get("layers") or []) if isinstance(ly, dict)]
+            tiled = next((ly for ly in layers if ly.get("kind") == "tiled"), layers[0] if layers else None)
+            widths = self._extract_layout_widths(tiled.get("layout") if isinstance(tiled, dict) else None)
+            blocks = [b for b in self._iter_window_blocks(win) if str(b.get("block_id") or "")]
+            focused_bid = str(win.get("focused_block_id") or "")
+            blocks.sort(
+                key=lambda b: (
+                    0 if b.get("owner") else 1,
+                    0 if str(b.get("block_id") or "") == focused_bid else 1,
+                )
+            )
+            for blk in blocks:
+                if probes >= max_probes:
+                    return 0
+                bid = str(blk.get("block_id") or "")
+                probes += 1
+                sz = self._block_size(bid, session_id, timeout_s=3.0)
+                cols = sz.get("columns")
+                if not isinstance(cols, int) or cols <= 0:
+                    continue
+                if self._is_unrendered_size(sz, is_active_window=(bool(active_wid) and w_id == active_wid)):
+                    continue
+                zoomed_bid = str(win.get("zoomed_block_id") or "")
+                w_frac = 1.0 if (zoomed_bid and bid == zoomed_bid) else widths.get(bid, 1.0)
+                if 0.05 <= w_frac <= 1.0:
+                    return int(round(cols / w_frac))
+                return int(cols)
+        return 0
+
+    def _effective_window_columns(
+        self,
+        *,
+        anchor: str,
+        session_id: str,
+        window_id: str,
+        view_data: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
+        """Return (effective_full_columns, source) avoiding 80-col unrendered tab false skips."""
+        active_wid = str((view_data or {}).get("active_window_id") or "")
+        is_active = (bool(window_id and active_wid and window_id == active_wid)) or (not active_wid)
+        anchor_sz = self._block_size(anchor, session_id) if anchor else {}
+        anchor_cols = anchor_sz.get("columns")
+        if (
+            isinstance(anchor_cols, int)
+            and anchor_cols > 0
+            and not self._is_unrendered_size(anchor_sz, is_active_window=is_active)
+        ):
+            return int(anchor_cols), "block"
+
+        if view_data:
+            est = self._estimate_window_columns_from_view(view_data, session_id, skip_window_id=window_id)
+            if est > 0:
+                return est, "sibling_window"
+
+        # Fresh unfocused session (e.g. open-coordinator): inspect sibling sessions of connected GUI app clients
+        res = _run([self.bin, "--autostart=false", "client", "ls", "--json"], check=False, timeout_s=3.0)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                cdata = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                cdata = {}
+            sibling_sids: list[str] = []
+            for cl in (cdata.get("clients") or []) if isinstance(cdata, dict) else []:
+                if not isinstance(cl, dict):
+                    continue
+                info = cl.get("info") if isinstance(cl.get("info"), dict) else {}
+                if info.get("kind") != "app" or cl.get("connection_state") != "connected":
+                    continue
+                for s_cand in cl.get("session_ids") or []:
+                    if isinstance(s_cand, str) and s_cand and s_cand != session_id and s_cand not in sibling_sids:
+                        sibling_sids.append(s_cand)
+            for other_sid in sibling_sids[:3]:
+                try:
+                    other_view = self._window_ls(other_sid, autostart=False, timeout_s=3.0)
+                except BstackError:
+                    continue
+                est = self._estimate_window_columns_from_view(other_view, other_sid)
+                if est > 0:
+                    return est, "sibling_session"
+
+        return 0, "unknown"
 
     def _resolve_target(self, target: str, session_id: str = "") -> dict[str, str]:
         data = self._window_ls(session_id)
@@ -2092,8 +2234,14 @@ class RexBackend:
             _run([self.bin, "block", "focus", *s_args, resolved["block_id"]], check=False)
         return {"host": "rex", "focused": resolved["window_id"] or resolved["block_id"]}
 
-    def _find_board_in_window(self, *, window_id: str = "", block_id: str = "", session_id: str = "") -> tuple[str, str, str]:
-        """Return (resolved_session_id, resolved_window_id, existing_board_block_id)."""
+    def _find_board_in_window_with_view(
+        self,
+        *,
+        window_id: str = "",
+        block_id: str = "",
+        session_id: str = "",
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        """Return (resolved_session_id, resolved_window_id, existing_board_block_id, window_ls_data)."""
         ctx = self.detect()
         sid = session_id or ctx.workspace_id or self.env.get("REX_BLOCK", "")
         explicit_block = bool(block_id) and not bool(window_id)
@@ -2115,11 +2263,18 @@ class RexBackend:
                 wid = w_id
                 break
         if target_win is None:
-            return real_sid, wid, ""
+            return real_sid, wid, "", data
         for blk in self._iter_window_blocks(target_win):
             if self._is_board_block_label(str(blk.get("label") or "")):
-                return real_sid, wid, str(blk.get("block_id") or "")
-        return real_sid, wid, ""
+                return real_sid, wid, str(blk.get("block_id") or ""), data
+        return real_sid, wid, "", data
+
+    def _find_board_in_window(self, *, window_id: str = "", block_id: str = "", session_id: str = "") -> tuple[str, str, str]:
+        """Return (resolved_session_id, resolved_window_id, existing_board_block_id)."""
+        sid, wid, existing, _ = self._find_board_in_window_with_view(
+            window_id=window_id, block_id=block_id, session_id=session_id
+        )
+        return sid, wid, existing
 
     def board_status(self, *, tab_id: str = "", pane_id: str = "", workspace_id: str = "") -> dict[str, Any]:
         self.ensure_available()
@@ -2165,17 +2320,25 @@ class RexBackend:
             }
 
         self.ensure_available()
-        sid, wid, existing = self._find_board_in_window(window_id=tab_id, block_id=anchor, session_id=workspace_id)
+        sid, wid, existing, view_data = self._find_board_in_window_with_view(
+            window_id=tab_id, block_id=anchor, session_id=workspace_id
+        )
         if existing:
             return {"host": "rex", "status": "already-open", "pane_id": existing, "tab_id": wid, "workspace_id": sid}
 
-        detected_cols = cols if cols is not None else self._block_columns(anchor, sid)
+        if cols is not None:
+            detected_cols, cols_source = cols, "override"
+        else:
+            detected_cols, cols_source = self._effective_window_columns(
+                anchor=anchor, session_id=sid, window_id=wid, view_data=view_data
+            )
         if not force and min_cols > 0 and detected_cols > 0 and detected_cols < min_cols:
             return {
                 "host": "rex",
                 "status": "skipped",
                 "reason": f"terminal width {detected_cols} < min_cols {min_cols}",
                 "cols": detected_cols,
+                "cols_source": cols_source,
             }
 
         real_split = [
@@ -2204,6 +2367,8 @@ class RexBackend:
             "tab_id": wid,
             "workspace_id": sid,
             "role": role,
+            "cols": detected_cols,
+            "cols_source": cols_source,
         }
 
     def board_close(
