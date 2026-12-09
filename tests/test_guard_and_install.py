@@ -130,6 +130,7 @@ class TestInstallScript(unittest.TestCase):
             )
             self.assertEqual(inst.returncode, 0, inst.stdout + inst.stderr)
             self.assertTrue((bin_dir / "bstack-host").is_symlink())
+            self.assertTrue((bin_dir / "bstack-board").is_symlink())
             self.assertTrue((bin_dir / "bstack-review").is_symlink())
             self.assertTrue((bin_dir / "bstack-check-acceptance").is_symlink())
             self.assertFalse((bin_dir / "_bstack_lib.py").exists())

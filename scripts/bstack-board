@@ -1,0 +1,1454 @@
+#!/usr/bin/env python3
+"""Live companion Kanban/Dashboard pane for bstack-control (control & chief).
+
+Zero-dependency Python 3.12 stdlib TUI (`curses` + macOS `select.kqueue()`).
+Reads existing coordinator state (`status.md`, `archive.md`, `projects.md`),
+live worktree records (`spec.md`/`task.md`, `tickets/*.md`), git commits,
+optional repository `progress.md`, and `bstack-host list --all-hosts` with
+zero LLM token cost.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import datetime
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _bstack_lib as lib  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Display-width helpers (CJK-safe for curses and fixed-width box drawing)
+# ---------------------------------------------------------------------------
+
+
+def display_width(text: str) -> int:
+    w = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        eaw = unicodedata.east_asian_width(ch)
+        w += 2 if eaw in ("W", "F") else 1
+    return w
+
+
+def truncate_display(text: str, max_cols: int) -> str:
+    if max_cols <= 0:
+        return ""
+    if display_width(text) <= max_cols:
+        return text
+    if max_cols == 1:
+        return "…"
+    out: list[str] = []
+    used = 0
+    limit = max_cols - 1
+    for ch in text:
+        if unicodedata.combining(ch):
+            if out:
+                out.append(ch)
+            continue
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used + cw > limit:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out) + "…"
+
+
+def pad_display(text: str, width: int) -> str:
+    tr = truncate_display(text, width)
+    rem = width - display_width(tr)
+    return tr + (" " * max(0, rem))
+
+
+def progress_bar(done: int, total: int, width: int = 10) -> str:
+    if total <= 0:
+        return ""
+    ratio = max(0.0, min(1.0, done / total))
+    filled = int(round(ratio * width))
+    return "[" + ("█" * filled) + ("░" * (width - filled)) + f"] {done}/{total}"
+
+
+def strip_md(text: str) -> str:
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    s = s.replace("**", "").replace("`", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class WorkRow:
+    work: str
+    repo: str = ""
+    branch: str = ""
+    session: str = ""
+    stage: str = ""
+    state: str = ""
+    waiting_on: str = ""
+    progress: str = ""
+
+    @property
+    def is_closed(self) -> bool:
+        st = self.state.strip().lower()
+        return st in ("closed", "done", "complete", "completed", "archived")
+
+
+@dataclass
+class QueueItem:
+    state: str  # "x", "~", " "
+    label: str
+    detail: str = ""
+    group: str = ""
+
+
+@dataclass
+class StatusDoc:
+    title: str = ""
+    updated: str = ""
+    host: str = ""
+    default_runner: str = ""
+    mode: str = ""
+    quota: str = ""
+    plan_path: str = ""
+    needs_you: list[str] = field(default_factory=list)
+    overlaps: list[str] = field(default_factory=list)
+    active_work: list[WorkRow] = field(default_factory=list)
+    closed_work: list[WorkRow] = field(default_factory=list)
+    queue: list[QueueItem] = field(default_factory=list)
+    recently_landed: list[str] = field(default_factory=list)
+    policies: list[str] = field(default_factory=list)
+    host_summary: list[str] = field(default_factory=list)
+    next_items: list[str] = field(default_factory=list)
+    ideas: list[str] = field(default_factory=list)
+    mtime: float = 0.0
+
+
+@dataclass
+class WorktreeInfo:
+    repo: str
+    path: Path
+    branch: str
+    head_sha: str
+    commits_ahead: int = 0
+    last_commit_age: str = ""
+    last_commit_subject: str = ""
+    dirty: bool = False
+    spec_stage: str = ""
+    spec_status: str = ""
+    tickets_done: int = 0
+    tickets_total: int = 0
+
+
+@dataclass
+class RepoInfo:
+    name: str
+    path: Path
+    branch: str = ""
+    head_sha: str = ""
+    dirty: bool = False
+    last_commit_age: str = ""
+    last_commit_subject: str = ""
+
+
+@dataclass
+class ProjectEntry:
+    name: str
+    workspace: Path | None = None
+    checkout: Path | None = None
+
+
+@dataclass
+class StyledLine:
+    text: str
+    style: str = "normal"  # header|section|alert|active|ok|warn|dim|normal
+    focus_target: dict[str, str] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Markdown parsers
+# ---------------------------------------------------------------------------
+
+
+def _is_none_text(text: str) -> bool:
+    low = text.strip().lower()
+    if not low:
+        return True
+    if low in ("none", "none.", "none active.", "无", "暂无", "-", "—"):
+        return True
+    if low.startswith(("none (", "none（", "none active", "none.")):
+        return True
+    return False
+
+
+def parse_status_md(path: Path) -> StatusDoc:
+    doc = StatusDoc()
+    if not path.is_file():
+        return doc
+    try:
+        doc.mtime = path.stat().st_mtime
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return doc
+
+    section = "_header"
+    sections: dict[str, list[str]] = {"_header": []}
+    for raw in lines:
+        m_h1 = re.match(r"^#\s+(.+)$", raw)
+        if m_h1 and not doc.title:
+            doc.title = m_h1.group(1).strip()
+            continue
+        m_h2 = re.match(r"^##\s+(.+)$", raw)
+        if m_h2:
+            section = m_h2.group(1).strip().lower()
+            sections.setdefault(section, [])
+            continue
+        sections.setdefault(section, []).append(raw)
+
+    # Parse header metadata
+    for line in sections.get("_header", []):
+        s = line.strip()
+        if s.lower().startswith("updated:"):
+            doc.updated = s.split(":", 1)[1].strip()
+        elif s.lower().startswith("host:"):
+            for part in s.split("|"):
+                p = part.strip()
+                pl = p.lower()
+                if pl.startswith("host:"):
+                    doc.host = p.split(":", 1)[1].strip()
+                elif pl.startswith("default"):
+                    doc.default_runner = p.split(":", 1)[1].strip()
+                elif pl.startswith("mode:"):
+                    doc.mode = p.split(":", 1)[1].strip()
+        elif s.lower().startswith("quota:"):
+            val = s.split(":", 1)[1].strip()
+            if not _is_none_text(val):
+                doc.quota = val
+        elif s.lower().startswith("plan:"):
+            val = s.split(":", 1)[1].strip().strip("`")
+            if val and not _is_none_text(val):
+                doc.plan_path = val
+
+    def _collect_bullets(key_prefixes: tuple[str, ...]) -> list[str]:
+        out: list[str] = []
+        for k, body in sections.items():
+            if any(k.startswith(pref) for pref in key_prefixes):
+                for l in body:
+                    st = l.strip()
+                    if not st or _is_none_text(st):
+                        continue
+                    st = re.sub(r"^(?:[-*]|\d+\.)\s+", "", st)
+                    out.append(strip_md(st))
+        return out
+
+    doc.needs_you = _collect_bullets(("needs you",))
+    doc.overlaps = _collect_bullets(("overlaps",))
+    doc.recently_landed = _collect_bullets(("recently landed",))
+    doc.policies = _collect_bullets(("policies",))
+    doc.host_summary = _collect_bullets(("host",))
+    doc.next_items = _collect_bullets(("next",))
+    doc.ideas = _collect_bullets(("to-dos", "todos", "ideas"))
+
+    # Parse Work table
+    for k, body in sections.items():
+        if k.startswith("work"):
+            header_cols: list[str] = []
+            for l in body:
+                st = l.strip()
+                if not st.startswith("|"):
+                    continue
+                cells = [c.strip() for c in st.strip("|").split("|")]
+                if not header_cols:
+                    header_cols = [c.lower() for c in cells]
+                    continue
+                if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+                    continue
+                col_map = {
+                    header_cols[i]: (cells[i] if i < len(cells) else "")
+                    for i in range(len(header_cols))
+                }
+                row = WorkRow(
+                    work=strip_md(col_map.get("work", "")),
+                    repo=strip_md(col_map.get("repo", "")),
+                    branch=strip_md(col_map.get("branch", "")),
+                    session=strip_md(col_map.get("session", "")),
+                    stage=strip_md(col_map.get("stage", "")),
+                    state=strip_md(col_map.get("state", "")),
+                    waiting_on=strip_md(col_map.get("waiting on", "")),
+                    progress=strip_md(col_map.get("progress", "")),
+                )
+                if not row.work:
+                    continue
+                if row.is_closed:
+                    doc.closed_work.append(row)
+                else:
+                    doc.active_work.append(row)
+
+    # Parse Queue / Roadmap checklist
+    cur_group = ""
+    for k, body in sections.items():
+        if k.startswith(("queue", "roadmap")):
+            for l in body:
+                st = l.strip()
+                if not st:
+                    continue
+                m_sub = re.match(r"^###\s+(.+)$", st)
+                if m_sub:
+                    cur_group = strip_md(m_sub.group(1))
+                    continue
+                m_chk = re.match(r"^[-*]\s+\[([ xX~])\]\s+(.+)$", st)
+                if m_chk:
+                    mark = m_chk.group(1).lower()
+                    doc.queue.append(
+                        QueueItem(state=mark, label=strip_md(m_chk.group(2)), group=cur_group)
+                    )
+                elif st.startswith(("**", "- ", "* ")) and not st.startswith("---"):
+                    cleaned = strip_md(re.sub(r"^[-*]\s+", "", st))
+                    if cleaned.endswith(":"):
+                        cur_group = cleaned[:-1]
+                    elif cleaned:
+                        doc.queue.append(QueueItem(state=" ", label=cleaned, group=cur_group))
+
+    return doc
+
+
+def parse_progress_md(path: Path) -> list[QueueItem]:
+    """Parse a repository's structured progress.md (tables or checklists)."""
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    items: list[QueueItem] = []
+    cur_group = ""
+    header_cols: list[str] = []
+    in_table = False
+
+    for raw in lines:
+        st = raw.strip()
+        m_h = re.match(r"^#{2,3}\s+(.+)$", st)
+        if m_h:
+            cur_group = strip_md(m_h.group(1))
+            header_cols = []
+            in_table = False
+            continue
+
+        m_chk = re.match(r"^[-*]\s+\[([ xX~])\]\s+(.+)$", st)
+        if m_chk:
+            items.append(QueueItem(state=m_chk.group(1).lower(), label=strip_md(m_chk.group(2)), group=cur_group))
+            continue
+
+        if st.startswith("|"):
+            cells = [c.strip() for c in st.strip("|").split("|")]
+            if not in_table:
+                header_cols = [c.lower() for c in cells]
+                in_table = True
+                continue
+            if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+                continue
+            col_map = {header_cols[i]: (cells[i] if i < len(cells) else "") for i in range(len(header_cols))}
+            name = strip_md(col_map.get("change") or col_map.get("item") or col_map.get("work") or (cells[0] if cells else ""))
+            scope = strip_md(col_map.get("scope") or col_map.get("summary") or (cells[1] if len(cells) > 1 else ""))
+            landed = strip_md(col_map.get("landed") or col_map.get("status") or "")
+            started = strip_md(col_map.get("started") or "")
+            if not name:
+                continue
+            landed_low = landed.lower()
+            started_low = started.lower()
+            if landed and landed not in ("—", "-", "pending", "todo") and "in progress" not in landed_low:
+                state = "x"
+            elif (started and started not in ("—", "-", "pending")) or "in progress" in landed_low or "active" in landed_low:
+                state = "~"
+            else:
+                state = " "
+            items.append(QueueItem(state=state, label=f"{name}: {scope}" if scope else name, group=cur_group))
+        else:
+            in_table = False
+            header_cols = []
+
+    return items
+
+
+def parse_archive_md(path: Path, limit: int = 40) -> list[str]:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    out: list[str] = []
+    for raw in lines:
+        st = raw.strip()
+        if not st or st.startswith("#"):
+            continue
+        if st.startswith(("- ", "* ")):
+            out.append(strip_md(st[2:]))
+        elif st.startswith("|") and not st.startswith(("| Work", "| ---", "|---")):
+            cells = [strip_md(c) for c in st.strip("|").split("|")]
+            if any(cells):
+                out.append(" · ".join(c for c in cells[:4] if c))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def parse_projects_md(path: Path) -> list[ProjectEntry]:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    entries: list[ProjectEntry] = []
+    cur: ProjectEntry | None = None
+    for raw in lines:
+        m_top = re.match(r"^-\s+\*\*([^*]+)\*\*(.*)$", raw)
+        if m_top:
+            if cur is not None:
+                entries.append(cur)
+            cur = ProjectEntry(name=m_top.group(1).strip())
+            rest = m_top.group(2)
+            _extract_project_paths(cur, rest)
+        elif cur is not None and raw.startswith(("  ", "\t")):
+            _extract_project_paths(cur, raw)
+    if cur is not None:
+        entries.append(cur)
+    return entries
+
+
+def _extract_project_paths(entry: ProjectEntry, text: str) -> None:
+    for m in re.finditer(r"(/Users/[^\s`(),;]+)", text):
+        cand = Path(m.group(1).rstrip(".,;:)"))
+        if cand.name.endswith(("_workspace", "-workspace")):
+            if entry.workspace is None:
+                entry.workspace = cand
+        elif entry.checkout is None:
+            entry.checkout = cand
+
+
+# ---------------------------------------------------------------------------
+# Live git / worktree / ticket / disk / host inspection
+# ---------------------------------------------------------------------------
+
+
+def _run_quick(cmd: list[str], timeout_s: float = 3.0) -> str:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _rel_age(ts: float) -> str:
+    delta = max(0, int(time.time() - ts))
+    if delta < 90:
+        return f"{delta}s ago"
+    if delta < 3600:
+        return f"{delta // 60}m ago"
+    if delta < 86400:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
+def discover_managed_repos(workspace: Path) -> list[Path]:
+    repos: list[Path] = []
+    if not workspace.is_dir():
+        return repos
+    skip = {"control", "worktrees", "ref", "work", "briefs", "reports", "archive"}
+    for child in sorted(workspace.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name in skip:
+            continue
+        if (child / ".git").exists():
+            repos.append(child)
+    return repos
+
+
+def inspect_repo(repo: Path) -> RepoInfo:
+    info = RepoInfo(name=repo.name, path=repo)
+    info.branch = _run_quick(["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"])
+    info.head_sha = _run_quick(["git", "-C", str(repo), "rev-parse", "--short=8", "HEAD"])
+    st = _run_quick(["git", "-C", str(repo), "status", "--porcelain"])
+    info.dirty = bool(st)
+    log_line = _run_quick(["git", "-C", str(repo), "log", "-1", "--format=%ct\t%s"])
+    if "\t" in log_line:
+        ts_s, subj = log_line.split("\t", 1)
+        try:
+            info.last_commit_age = _rel_age(float(ts_s))
+        except ValueError:
+            pass
+        info.last_commit_subject = subj.strip()
+    return info
+
+
+def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str, int, int]:
+    """Return (spec_status, spec_stage, tickets_done, tickets_total) for a worktree."""
+    wd = wt_path / "work-docs"
+    if not wd.is_dir():
+        return "", "", 0, 0
+
+    candidates: list[tuple[int, float, Path]] = []
+    hint = slug_hint.lower().replace("_", "-")
+    for child in wd.iterdir():
+        if not child.is_dir():
+            continue
+        spec = child / "spec.md"
+        task = child / "task.md"
+        rec = spec if spec.is_file() else (task if task.is_file() else None)
+        if rec is None:
+            continue
+        cname = child.name.lower()
+        score = 2 if (hint and (cname in hint or hint in cname)) else 0
+        if score == 0 and hint:
+            hint_parts = [p for p in hint.split("-") if len(p) >= 3]
+            if hint_parts and sum(1 for p in hint_parts if p in cname) >= min(2, len(hint_parts)):
+                score = 1
+        try:
+            mtime = rec.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        candidates.append((score, mtime, child))
+
+    if not candidates:
+        return "", "", 0, 0
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    best_score, _, chosen = candidates[0]
+    if best_score == 0 and len(candidates) > 3:
+        # Avoid guessing an unrelated historical change when slug doesn't match at all
+        return "", "", 0, 0
+
+    spec_status = ""
+    spec_stage = ""
+    rec_file = chosen / "spec.md" if (chosen / "spec.md").is_file() else (chosen / "task.md")
+    if rec_file.is_file():
+        try:
+            head_text = "\n".join(rec_file.read_text(encoding="utf-8", errors="replace").splitlines()[:30])
+            m_st = re.search(r"^\*\*Status:\*\*\s*(.+)$", head_text, re.M)
+            if m_st:
+                spec_status = strip_md(m_st.group(1))
+            m_sg = re.search(r"^\*\*Stage:\*\*\s*(.+)$", head_text, re.M)
+            if m_sg:
+                spec_stage = strip_md(m_sg.group(1))
+        except OSError:
+            pass
+
+    tdir = chosen / "tickets"
+    done = 0
+    total = 0
+    if tdir.is_dir():
+        tfiles = sorted(p for p in tdir.glob("*.md") if p.is_file())
+        total = len(tfiles)
+        for tf in tfiles:
+            try:
+                txt = tf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _is_ticket_done(txt):
+                done += 1
+        if total > 0 and done == 0 and re.search(r"tickets?\s+\d+\s+(?:to|–|-)\s+\d+.*complete", spec_stage, re.I):
+            done = total
+
+    return spec_status, spec_stage, done, total
+
+
+def _is_ticket_done(text: str) -> bool:
+    head = "\n".join(text.splitlines()[:25])
+    if re.search(r"\*\*Status:\*\*\s*(done|complete|completed|resolved|closed)", head, re.I):
+        return True
+    if re.search(r"^Status:\s*(done|complete|completed|resolved|closed)", head, re.M | re.I):
+        return True
+    if re.search(r"\*\*Triage:\*\*\s*`?(done|complete|completed|resolved)`?", head, re.I):
+        return True
+    checked = len(re.findall(r"^\s*[-*]\s+\[[xX]\]", text, re.M))
+    unchecked = len(re.findall(r"^\s*[-*]\s+\[ \]", text, re.M))
+    if checked > 0 and unchecked == 0:
+        return True
+    return False
+
+
+def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
+    raw = _run_quick(["git", "-C", str(repo), "worktree", "list", "--porcelain"])
+    if not raw:
+        return []
+    repo_real = repo.resolve()
+    entries: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for line in raw.splitlines():
+        if not line.strip():
+            if cur:
+                entries.append(cur)
+                cur = {}
+            continue
+        parts = line.split(" ", 1)
+        cur[parts[0]] = parts[1] if len(parts) > 1 else ""
+    if cur:
+        entries.append(cur)
+
+    out: list[WorktreeInfo] = []
+    for e in entries:
+        wt_s = e.get("worktree", "")
+        if not wt_s:
+            continue
+        wt = Path(wt_s)
+        try:
+            if wt.resolve() == repo_real:
+                continue
+        except OSError:
+            continue
+        if not wt.is_dir():
+            continue
+        # Skip nested subagent worktrees (e.g., .claude/worktrees/agent-*) owned by a work session (D17)
+        wt_parts = wt.parts
+        if ".claude" in wt_parts or wt.name.startswith("agent-"):
+            continue
+        branch = e.get("branch", "").removeprefix("refs/heads/") or "(detached)"
+        sha = e.get("HEAD", "")[:8]
+        info = WorktreeInfo(repo=repo.name, path=wt, branch=branch, head_sha=sha)
+        if main_branch:
+            cnt = _run_quick(["git", "-C", str(wt), "rev-list", "--count", f"{main_branch}..HEAD"])
+            if cnt.isdigit():
+                info.commits_ahead = int(cnt)
+        info.dirty = bool(_run_quick(["git", "-C", str(wt), "status", "--porcelain"]))
+        log_line = _run_quick(["git", "-C", str(wt), "log", "-1", "--format=%ct\t%s"])
+        if "\t" in log_line:
+            ts_s, subj = log_line.split("\t", 1)
+            try:
+                info.last_commit_age = _rel_age(float(ts_s))
+            except ValueError:
+                pass
+            info.last_commit_subject = subj.strip()
+        st, sg, dn, tot = scan_worktree_tickets(wt, slug_hint=f"{wt.name}-{branch}")
+        info.spec_status = st
+        info.spec_stage = sg
+        info.tickets_done = dn
+        info.tickets_total = tot
+        out.append(info)
+    return out
+
+
+def query_disk_summary() -> str:
+    finder = _run_quick(
+        [
+            "osascript", "-l", "JavaScript", "-e",
+            'ObjC.import("Foundation"); const u = $.NSURL.fileURLWithPath("/"); '
+            'const v = Ref(); u.getResourceValueForKeyError(v, $.NSURLVolumeAvailableCapacityForImportantUsageKey, null); '
+            'Math.round(ObjC.unwrap(v[0]) / 1e9) + " GB"',
+        ],
+        timeout_s=2.0,
+    )
+    df_out = _run_quick(["df", "-h", "/"], timeout_s=2.0)
+    df_avail = ""
+    df_lines = df_out.splitlines()
+    if len(df_lines) >= 2:
+        parts = df_lines[1].split()
+        if len(parts) >= 4:
+            df_avail = parts[3]
+    if finder and df_avail:
+        return f"{finder} Finder / {df_avail} df"
+    return finder or df_avail or "n/a"
+
+
+def find_plan_path(workspace: Path, status: StatusDoc) -> Path | None:
+    if status.plan_path:
+        p = Path(status.plan_path)
+        cand = p if p.is_absolute() else (workspace / p)
+        if cand.is_file():
+            return cand
+    readme = workspace / "control" / "README.md"
+    if readme.is_file():
+        try:
+            txt = readme.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"^\s*[-*]?\s*(?:\*\*)?Plan(?:\*\*)?:\s*`?([^\s`]+)`?", txt, re.M | re.I)
+            if m:
+                p = Path(m.group(1))
+                cand = p if p.is_absolute() else (workspace / p)
+                if cand.is_file():
+                    return cand
+        except OSError:
+            pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Snapshot collector + Board renderer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class BoardSnapshot:
+    role: str
+    cwd: Path
+    collected_at: str
+    disk: str
+    status: StatusDoc
+    archive: list[str]
+    live_sessions: list[dict[str, str]]
+    repos: list[RepoInfo] = field(default_factory=list)
+    worktrees: list[WorktreeInfo] = field(default_factory=list)
+    plan_queue: list[QueueItem] = field(default_factory=list)
+    plan_source: str = ""
+    projects: list[tuple[ProjectEntry, StatusDoc, list[RepoInfo], list[WorktreeInfo]]] = field(default_factory=list)
+
+
+def collect_snapshot(
+    *,
+    cwd: Path,
+    role: str,
+    probe_hosts: bool = True,
+    cached_disk: str = "",
+) -> BoardSnapshot:
+    now_str = datetime.datetime.now().strftime("%H:%M")
+    disk = cached_disk or query_disk_summary()
+    live = lib.list_all_hosts_sessions() if probe_hosts else []
+
+    if role == "chief":
+        status = parse_status_md(cwd / "status.md")
+        archive = parse_archive_md(cwd / "archive.md")
+        proj_entries = parse_projects_md(cwd / "projects.md")
+        projects_data: list[tuple[ProjectEntry, StatusDoc, list[RepoInfo], list[WorktreeInfo]]] = []
+        for pe in proj_entries:
+            if pe.workspace and pe.workspace.is_dir():
+                p_status = parse_status_md(pe.workspace / "control" / "status.md")
+                p_repos = [inspect_repo(r) for r in discover_managed_repos(pe.workspace)]
+                p_wts: list[WorktreeInfo] = []
+                for r in p_repos:
+                    p_wts.extend(inspect_worktrees(r.path, r.branch))
+                projects_data.append((pe, p_status, p_repos, p_wts))
+            elif pe.checkout and pe.checkout.is_dir():
+                p_repos = [inspect_repo(pe.checkout)]
+                projects_data.append((pe, StatusDoc(title=pe.name), p_repos, []))
+            else:
+                projects_data.append((pe, StatusDoc(title=pe.name), [], []))
+        return BoardSnapshot(
+            role="chief",
+            cwd=cwd,
+            collected_at=now_str,
+            disk=disk,
+            status=status,
+            archive=archive,
+            live_sessions=live,
+            projects=projects_data,
+        )
+
+    # control role
+    status = parse_status_md(cwd / "control" / "status.md")
+    archive = parse_archive_md(cwd / "control" / "archive.md")
+    repos = [inspect_repo(r) for r in discover_managed_repos(cwd)]
+    wts: list[WorktreeInfo] = []
+    for r in repos:
+        wts.extend(inspect_worktrees(r.path, r.branch))
+
+    plan_file = find_plan_path(cwd, status)
+    plan_queue: list[QueueItem] = []
+    plan_source = ""
+    if plan_file is not None:
+        plan_queue = parse_progress_md(plan_file)
+        if plan_queue:
+            try:
+                plan_source = str(plan_file.relative_to(cwd))
+            except ValueError:
+                plan_source = plan_file.name
+    if not plan_queue:
+        plan_queue = list(status.queue)
+        plan_source = "status.md" if plan_queue else ""
+
+    return BoardSnapshot(
+        role="control",
+        cwd=cwd,
+        collected_at=now_str,
+        disk=disk,
+        status=status,
+        archive=archive,
+        live_sessions=live,
+        repos=repos,
+        worktrees=wts,
+        plan_queue=plan_queue,
+        plan_source=plan_source,
+    )
+
+
+def _match_live_session(row: WorkRow, live_sessions: list[dict[str, str]]) -> dict[str, str] | None:
+    tokens = {
+        row.work.split(" ", 1)[0].strip("`").lower(),
+        row.session.split(" ", 1)[0].strip("`").lower(),
+    }
+    tokens.discard("")
+    for s in live_sessions:
+        sname = s.get("name", "").lower()
+        slabel = s.get("label", "").lower()
+        for tok in tokens:
+            if tok and (tok == sname or tok == slabel or slabel.endswith(f":{tok}") or sname.endswith(f"-{tok}")):
+                return s
+    return None
+
+
+def _match_worktree(row: WorkRow, worktrees: list[WorktreeInfo]) -> WorktreeInfo | None:
+    wslug = row.work.split(" ", 1)[0].strip("`").lower()
+    rbranch = row.branch.split(" ", 1)[0].strip("`").lower()
+    for wt in worktrees:
+        if rbranch and wt.branch.lower() == rbranch:
+            return wt
+        if wslug and (wt.path.name.lower() == wslug or wslug in wt.branch.lower()):
+            return wt
+    return None
+
+
+def _box_top(title: str, right: str, width: int) -> str:
+    inner = max(10, width - 2)
+    left = f"─ {title} "
+    rt = f" {right} ─" if right else ""
+    fill = inner - display_width(left) - display_width(rt)
+    if fill < 1:
+        max_rt = max(0, inner - display_width(left) - 2)
+        rt = f" {truncate_display(right, max_rt)} " if max_rt > 2 else ""
+        fill = max(0, inner - display_width(left) - display_width(rt))
+    return "┌" + left + ("─" * fill) + rt + "┐"
+
+
+def _box_sep(title: str, width: int) -> str:
+    inner = max(10, width - 2)
+    left = f"─ {title} "
+    fill = max(0, inner - display_width(left))
+    return "├" + left + ("─" * fill) + "┤"
+
+
+def _box_row(text: str, width: int) -> str:
+    inner = max(6, width - 4)
+    return "│ " + pad_display(text, inner) + " │"
+
+
+def _box_bottom(footer: str, width: int) -> str:
+    inner = max(10, width - 2)
+    left = f"─ {footer} " if footer else ""
+    if display_width(left) > inner:
+        left = "─ " + truncate_display(footer, max(1, inner - 3)) + " "
+    fill = max(0, inner - display_width(left))
+    return "└" + left + ("─" * fill) + "┘"
+
+
+def render_board_lines(snap: BoardSnapshot, width: int, view: str = "board") -> list[StyledLine]:
+    width = max(56, width)
+    if snap.role == "chief":
+        return _render_chief(snap, width, view)
+    return _render_control(snap, width, view)
+
+
+def _render_control(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine]:
+    lines: list[StyledLine] = []
+    proj_name = snap.cwd.name.removesuffix("_workspace").removesuffix("-workspace").upper()
+    repo_badge = ""
+    if snap.repos:
+        r0 = snap.repos[0]
+        dirty = "*" if r0.dirty else "clean"
+        repo_badge = f"{r0.branch}: {r0.head_sha} ({dirty})"
+        if len(snap.repos) > 1:
+            repo_badge += f" +{len(snap.repos) - 1}r"
+    right_hdr = f"{repo_badge} · {snap.collected_at}".strip(" ·")
+    lines.append(StyledLine(_box_top(f"{proj_name} BOARD", right_hdr, width), "header"))
+
+    # Meta bar
+    hosts_seen = sorted({s.get("host", "") for s in snap.live_sessions if s.get("host")})
+    host_lbl = "+".join(h.title() for h in hosts_seen) if hosts_seen else (snap.status.host or "local")
+    default_lbl = snap.status.default_runner or "unset"
+    lines.append(StyledLine(_box_row(f"Host: {host_lbl} │ Disk: {snap.disk} │ Default: {default_lbl}", width), "dim"))
+    if snap.status.quota:
+        lines.append(StyledLine(_box_row(f"Quota: {snap.status.quota}", width), "warn"))
+
+    if view == "roadmap":
+        lines.append(StyledLine(_box_sep(f"FULL ROADMAP ({snap.plan_source or 'none'})", width), "section"))
+        if not snap.plan_queue:
+            lines.append(StyledLine(_box_row("(no ## Queue or Plan: configured yet)", width), "dim"))
+        else:
+            last_grp = ""
+            for q in snap.plan_queue:
+                if q.group and q.group != last_grp:
+                    lines.append(StyledLine(_box_row(f"[{q.group}]", width), "section"))
+                    last_grp = q.group
+                st_style = "ok" if q.state == "x" else ("active" if q.state == "~" else "normal")
+                lines.append(StyledLine(_box_row(f"  [{q.state}] {q.label}", width), st_style))
+        lines.append(StyledLine(_box_bottom("[1] Board  [2]*Roadmap  [3] Archive  [4] Policies/Ideas  [r] refresh  [q] quit", width), "header"))
+        return lines
+
+    if view == "archive":
+        lines.append(StyledLine(_box_sep(f"RECENTLY LANDED & ARCHIVE ({len(snap.status.recently_landed) + len(snap.archive)})", width), "section"))
+        shown = 0
+        for item in snap.status.recently_landed:
+            lines.append(StyledLine(_box_row(f"✓ {item}", width), "ok"))
+            shown += 1
+        for item in snap.archive:
+            lines.append(StyledLine(_box_row(f"· {item}", width), "dim"))
+            shown += 1
+        if shown == 0:
+            for row in snap.status.closed_work[:20]:
+                lines.append(StyledLine(_box_row(f"· {row.work} — {row.progress}", width), "dim"))
+                shown += 1
+        if shown == 0:
+            lines.append(StyledLine(_box_row("(no archived items yet)", width), "dim"))
+        lines.append(StyledLine(_box_bottom("[1] Board  [2] Roadmap  [3]*Archive  [4] Policies/Ideas  [r] refresh  [q] quit", width), "header"))
+        return lines
+
+    if view == "ideas":
+        lines.append(StyledLine(_box_sep(f"POLICIES ({len(snap.status.policies)})", width), "section"))
+        if snap.status.policies:
+            for p in snap.status.policies:
+                lines.append(StyledLine(_box_row(f"• {p}", width), "normal"))
+        else:
+            lines.append(StyledLine(_box_row("(no ## Policies entries yet)", width), "dim"))
+        lines.append(StyledLine(_box_sep(f"TO-DOS & IDEAS ({len(snap.status.ideas)})", width), "section"))
+        if snap.status.ideas:
+            for idea in snap.status.ideas:
+                lines.append(StyledLine(_box_row(f"· {idea}", width), "normal"))
+        else:
+            lines.append(StyledLine(_box_row("(none)", width), "dim"))
+        lines.append(StyledLine(_box_bottom("[1] Board  [2] Roadmap  [3] Archive  [4]*Policies/Ideas  [r] refresh  [q] quit", width), "header"))
+        return lines
+
+    # Default view == "board"
+    # 1. NEEDS YOU (status.md + live blocked sessions)
+    needs: list[tuple[str, dict[str, str] | None]] = [(n, None) for n in snap.status.needs_you]
+    known_txt = " ".join(snap.status.needs_you).lower()
+    for s in snap.live_sessions:
+        if s.get("state") == "blocked":
+            sname = s.get("name", "")
+            if sname and sname.lower() not in known_txt:
+                needs.append((f"{sname} ({s.get('host', '')} {s.get('label', '')}): blocked on prompt/dialog", s))
+
+    lines.append(StyledLine(_box_sep(f"NEEDS YOU ({len(needs)})", width), "alert" if needs else "section"))
+    if not needs:
+        lines.append(StyledLine(_box_row("none", width), "dim"))
+    else:
+        for idx, (item, target) in enumerate(needs[:6], 1):
+            lines.append(StyledLine(_box_row(f"[!] {idx}. {item}", width), "alert", focus_target=target))
+
+    # Overlaps (only show if present)
+    if snap.status.overlaps:
+        lines.append(StyledLine(_box_sep(f"OVERLAPS ({len(snap.status.overlaps)})", width), "warn"))
+        for ov in snap.status.overlaps[:3]:
+            lines.append(StyledLine(_box_row(f"⚠ {ov}", width), "warn"))
+
+    # 2. IN PROGRESS / ACTIVE WORK
+    active_rows = list(snap.status.active_work)
+    # Also surface untracked worktrees on disk if not listed
+    matched_wts: set[Path] = set()
+    lines.append(StyledLine(_box_sep(f"IN PROGRESS ({len(active_rows)} tracked · {len(snap.worktrees)} wt)", width), "section"))
+    if not active_rows and not snap.worktrees:
+        lines.append(StyledLine(_box_row("(no active work sessions)", width), "dim"))
+    else:
+        for row in active_rows[:6]:
+            live = _match_live_session(row, snap.live_sessions)
+            wt = _match_worktree(row, snap.worktrees)
+            if wt:
+                matched_wts.add(wt.path)
+            slug = row.work.split(" (", 1)[0].strip()
+            st_val = (live.get("state") if live else row.state) or "idle"
+            host_tag = live.get("host", "").title() if live else ""
+            runner_tag = live.get("runner", "") if live else ""
+            meta = " · ".join(x for x in (st_val, host_tag, runner_tag) if x)
+            age = f"  last: {wt.last_commit_age}" if (wt and wt.last_commit_age) else ""
+            dot = "●" if st_val == "working" else ("!" if st_val == "blocked" else "○")
+            row_style = "alert" if st_val == "blocked" else ("active" if st_val == "working" else "normal")
+            head = f"{dot} {slug}  [{meta}]{age}"
+            lines.append(StyledLine(_box_row(head, width), row_style, focus_target=live))
+
+            branch_disp = wt.branch if wt else row.branch
+            if branch_disp:
+                ahead = f" (+{wt.commits_ahead}c)" if (wt and wt.commits_ahead) else ""
+                dirty = " [dirty]" if (wt and wt.dirty) else ""
+                lines.append(StyledLine(_box_row(f"  branch : {branch_disp}{ahead}{dirty}", width), "dim"))
+
+            stage_disp = (wt.spec_stage if (wt and wt.spec_stage) else row.stage) or ""
+            t_bar = progress_bar(wt.tickets_done, wt.tickets_total) if (wt and wt.tickets_total > 0) else ""
+            if stage_disp or t_bar:
+                parts = [p for p in (f"tickets: {t_bar}" if t_bar else "", f"stage: {stage_disp}" if stage_disp else "") if p]
+                lines.append(StyledLine(_box_row("  " + " │ ".join(parts), width), "normal"))
+
+            if wt and wt.last_commit_subject:
+                lines.append(StyledLine(_box_row(f"  latest : {wt.head_sha} {wt.last_commit_subject}", width), "dim"))
+            elif row.progress:
+                lines.append(StyledLine(_box_row(f"  note   : {row.progress}", width), "dim"))
+
+        for wt in snap.worktrees:
+            if wt.path in matched_wts:
+                continue
+            t_bar = f" │ {progress_bar(wt.tickets_done, wt.tickets_total)}" if wt.tickets_total else ""
+            lines.append(
+                StyledLine(
+                    _box_row(f"◌ {wt.path.name} ({wt.branch}, +{wt.commits_ahead}c{t_bar}) [untracked wt]", width),
+                    "warn",
+                )
+            )
+
+    # 3. UP NEXT / ROADMAP QUEUE
+    done_cnt = sum(1 for q in snap.plan_queue if q.state == "x")
+    tot_cnt = len(snap.plan_queue)
+    q_hdr = f"UP NEXT ({done_cnt}/{tot_cnt} done · {snap.plan_source})" if tot_cnt else "NEXT"
+    lines.append(StyledLine(_box_sep(q_hdr, width), "section"))
+    if snap.plan_queue:
+        # Show active + next upcoming items (compact)
+        active_or_todo = [q for q in snap.plan_queue if q.state != "x"]
+        if not active_or_todo:
+            lines.append(StyledLine(_box_row("✓ All queued items complete!", width), "ok"))
+        else:
+            for q in active_or_todo[:5]:
+                st_style = "active" if q.state == "~" else "normal"
+                grp = f"({q.group}) " if q.group else ""
+                lines.append(StyledLine(_box_row(f"  [{q.state}] {grp}{q.label}", width), st_style))
+            if len(active_or_todo) > 5:
+                lines.append(StyledLine(_box_row(f"  … +{len(active_or_todo) - 5} more (press [2] for full roadmap)", width), "dim"))
+    elif snap.status.next_items:
+        for n in snap.status.next_items[:3]:
+            lines.append(StyledLine(_box_row(f"  → {n}", width), "normal"))
+    else:
+        lines.append(StyledLine(_box_row("  (none)", width), "dim"))
+
+    # 4. RECENTLY LANDED (top 4)
+    recent = snap.status.recently_landed[:4]
+    if not recent and snap.status.closed_work:
+        recent = [f"{r.work} — {r.progress}" for r in snap.status.closed_work[:4]]
+    total_hist = len(snap.status.recently_landed) + len(snap.archive) + (0 if snap.status.recently_landed else len(snap.status.closed_work))
+    lines.append(StyledLine(_box_sep(f"RECENTLY LANDED ({min(4, len(recent))} of {total_hist})", width), "section"))
+    if recent:
+        for item in recent:
+            lines.append(StyledLine(_box_row(f"✓ {item}", width), "ok"))
+    else:
+        lines.append(StyledLine(_box_row("(none yet)", width), "dim"))
+
+    lines.append(StyledLine(_box_bottom("[1]*Board  [2] Roadmap  [3] Archive  [4] Policies  [Enter] jump  [r] refresh", width), "header"))
+    return lines
+
+
+def _render_chief(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine]:
+    lines: list[StyledLine] = []
+    hosts_seen = sorted({s.get("host", "") for s in snap.live_sessions if s.get("host")})
+    host_lbl = "+".join(h.title() for h in hosts_seen) if hosts_seen else (snap.status.host or "local")
+    lines.append(StyledLine(_box_top("CHIEF PORTFOLIO BOARD", f"{host_lbl} · {snap.collected_at}", width), "header"))
+    lines.append(StyledLine(_box_row(f"Disk: {snap.disk} │ Live sessions: {len(snap.live_sessions)} │ Projects: {len(snap.projects)}", width), "dim"))
+
+    if view == "roadmap":
+        # View 2 for chief: All Live Sessions across Rex + Herdr
+        lines.append(StyledLine(_box_sep(f"ALL LIVE SESSIONS ({len(snap.live_sessions)})", width), "section"))
+        if not snap.live_sessions:
+            lines.append(StyledLine(_box_row("(no live sessions detected)", width), "dim"))
+        else:
+            for s in snap.live_sessions:
+                st = s.get("state", "?")
+                style = "alert" if st == "blocked" else ("active" if st == "working" else "normal")
+                txt = f"[{s.get('host', '?'):5s}] {s.get('name', '?')} ({s.get('label', '')}) · {s.get('runner', '')} · {st}"
+                lines.append(StyledLine(_box_row(txt, width), style, focus_target=s))
+        lines.append(StyledLine(_box_bottom("[1] Portfolio  [2]*Sessions  [3] Archive  [4] Ideas  [Enter] jump  [q] quit", width), "header"))
+        return lines
+
+    if view == "archive":
+        lines.append(StyledLine(_box_sep("CHIEF RECENTLY LANDED & ARCHIVE", width), "section"))
+        items = list(snap.status.recently_landed) + list(snap.archive)
+        if not items:
+            items = [f"{r.work} — {r.progress}" for r in snap.status.closed_work[:20]]
+        if not items:
+            lines.append(StyledLine(_box_row("(none yet)", width), "dim"))
+        else:
+            for it in items[:25]:
+                lines.append(StyledLine(_box_row(f"✓ {it}", width), "dim"))
+        lines.append(StyledLine(_box_bottom("[1] Portfolio  [2] Sessions  [3]*Archive  [4] Ideas  [r] refresh  [q] quit", width), "header"))
+        return lines
+
+    if view == "ideas":
+        lines.append(StyledLine(_box_sep(f"POLICIES ({len(snap.status.policies)})", width), "section"))
+        for p in snap.status.policies or ["(none)"]:
+            lines.append(StyledLine(_box_row(f"• {p}", width), "normal" if snap.status.policies else "dim"))
+        lines.append(StyledLine(_box_sep(f"TO-DOS & IDEAS ({len(snap.status.ideas)})", width), "section"))
+        for idea in snap.status.ideas or ["(none)"]:
+            lines.append(StyledLine(_box_row(f"· {idea}", width), "normal" if snap.status.ideas else "dim"))
+        lines.append(StyledLine(_box_bottom("[1] Portfolio  [2] Sessions  [3] Archive  [4]*Ideas  [r] refresh  [q] quit", width), "header"))
+        return lines
+
+    # Default view == "board" (Portfolio)
+    # Aggregate Needs You live from every project's control/status.md + chief/status.md
+    agg_needs: list[tuple[str, dict[str, str] | None]] = []
+    for n in snap.status.needs_you:
+        if n.lower().startswith("chief /"):
+            agg_needs.append((n, None))
+    for pe, p_status, _, _ in snap.projects:
+        for n in p_status.needs_you:
+            agg_needs.append((f"{pe.name} / {n}", None))
+    if not agg_needs:
+        agg_needs = [(n, None) for n in snap.status.needs_you]
+    # Also surface any live blocked session not already listed
+    seen_low = " ".join(t for t, _ in agg_needs).lower()
+    for s in snap.live_sessions:
+        if s.get("state") == "blocked":
+            sn = s.get("name", "")
+            if sn and sn.lower() not in seen_low:
+                agg_needs.insert(0, (f"{sn} ({s.get('host', '')} {s.get('label', '')}): blocked", s))
+
+    lines.append(StyledLine(_box_sep(f"NEEDS YOU ({len(agg_needs)})", width), "alert" if agg_needs else "section"))
+    if not agg_needs:
+        lines.append(StyledLine(_box_row("none", width), "dim"))
+    else:
+        for idx, (txt, tgt) in enumerate(agg_needs[:6], 1):
+            lines.append(StyledLine(_box_row(f"[!] {idx}. {txt}", width), "alert", focus_target=tgt))
+        if len(agg_needs) > 6:
+            lines.append(StyledLine(_box_row(f"  … +{len(agg_needs) - 6} more", width), "dim"))
+
+    # Projects portfolio matrix
+    lines.append(StyledLine(_box_sep(f"PROJECTS ({len(snap.projects)})", width), "section"))
+    for pe, p_status, p_repos, p_wts in snap.projects:
+        raw_status_txt = ""
+        if pe.workspace and (pe.workspace / "control" / "status.md").is_file():
+            try:
+                raw_status_txt = (pe.workspace / "control" / "status.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        ctrl_sess = next(
+            (
+                s for s in snap.live_sessions
+                if (
+                    pe.name.lower() in s.get("name", "").lower()
+                    and ("ctrl" in s.get("name", "").lower() or "control" in s.get("name", "").lower() or s.get("label", "").lower().startswith("ctrl:"))
+                )
+                or (
+                    s.get("pane_id")
+                    and s.get("pane_id") in raw_status_txt
+                    and ("coordinator" in raw_status_txt.lower() or "ctrl" in s.get("name", "").lower())
+                    and not any(s.get("pane_id") in (r.session or "") for r in p_status.active_work)
+                )
+            ),
+            None,
+        )
+        ctrl_tag = f"ctrl: {ctrl_sess.get('host', '').title()}" if ctrl_sess else ("standalone" if not pe.workspace else "ctrl: offline")
+        act_cnt = len(p_status.active_work)
+        wt_cnt = len(p_wts)
+        age_tag = ""
+        stale_warn = False
+        if p_status.mtime > 0:
+            age_days = (time.time() - p_status.mtime) / 86400.0
+            if age_days >= 3.0:
+                age_tag = f"STALE {int(age_days)}d"
+                stale_warn = True
+            else:
+                age_tag = f"upd {_rel_age(p_status.mtime)}"
+        repo_sha = ""
+        if p_repos:
+            repo_sha = f"{p_repos[0].branch}@{p_repos[0].head_sha}"
+            if len(p_repos) > 1:
+                repo_sha += f" +{len(p_repos) - 1}r"
+        dot = "●" if ctrl_sess else ("⚠" if stale_warn else "○")
+        st_style = "warn" if stale_warn else ("active" if ctrl_sess else "normal")
+        summary = f"{dot} {pe.name:8s} │ {ctrl_tag:13s} │ {act_cnt} active / {wt_cnt} wt │ {repo_sha}"
+        if age_tag:
+            summary += f" │ {age_tag}"
+        lines.append(StyledLine(_box_row(summary, width), st_style, focus_target=ctrl_sess))
+
+    # Chief outside work
+    chief_active = [r for r in snap.status.active_work if r.work.lower().startswith("chief") or not any(r.work.lower().startswith(p.name.lower()) for p, _, _, _ in snap.projects)]
+    lines.append(StyledLine(_box_sep(f"CHIEF OUTSIDE WORK ({len(chief_active)})", width), "section"))
+    if not chief_active:
+        lines.append(StyledLine(_box_row("(no active outside work)", width), "dim"))
+    else:
+        for row in chief_active[:4]:
+            live = _match_live_session(row, snap.live_sessions)
+            st = (live.get("state") if live else row.state) or "idle"
+            lines.append(StyledLine(_box_row(f"● {row.work}  [{st}]  {row.progress}", width), "active" if st == "working" else "normal", focus_target=live))
+
+    # Pinned ideas
+    if snap.status.ideas:
+        lines.append(StyledLine(_box_sep(f"IDEAS / FOLLOW-UPS ({len(snap.status.ideas)})", width), "section"))
+        for idea in snap.status.ideas[:3]:
+            lines.append(StyledLine(_box_row(f"· {idea}", width), "dim"))
+
+    lines.append(StyledLine(_box_bottom("[1]*Portfolio  [2] Sessions  [3] Archive  [4] Ideas  [Enter] jump  [r] refresh", width), "header"))
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# macOS kqueue watcher (zero-dependency instant file-change detection)
+# ---------------------------------------------------------------------------
+
+
+class DirWatcher:
+    """Watch directories via macOS/BSD select.kqueue() so atomic rewrites trigger immediately."""
+
+    def __init__(self, paths: list[Path]) -> None:
+        self.kq = select.kqueue() if hasattr(select, "kqueue") else None
+        self.fds: list[int] = []
+        self._kevents: list[Any] = []
+        if self.kq is not None:
+            seen: set[Path] = set()
+            for p in paths:
+                d = p if p.is_dir() else p.parent
+                if not d.is_dir() or d in seen:
+                    continue
+                seen.add(d)
+                try:
+                    fd = os.open(str(d), os.O_RDONLY)
+                    self.fds.append(fd)
+                    ev = select.kevent(
+                        fd,
+                        filter=select.KQ_FILTER_VNODE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                        fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_EXTEND,
+                    )
+                    self._kevents.append(ev)
+                except OSError:
+                    continue
+
+    def changed(self, timeout_s: float = 0.0) -> bool:
+        if self.kq is None or not self._kevents:
+            return False
+        try:
+            events = self.kq.control(self._kevents, 8, timeout_s)
+            return bool(events)
+        except OSError:
+            return False
+
+    def close(self) -> None:
+        for fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds.clear()
+        if self.kq is not None:
+            try:
+                self.kq.close()
+            except OSError:
+                pass
+            self.kq = None
+
+
+def _watch_targets(snap: BoardSnapshot) -> list[Path]:
+    paths: list[Path] = [snap.cwd]
+    if snap.role == "chief":
+        for pe, _, _, _ in snap.projects:
+            if pe.workspace and (pe.workspace / "control").is_dir():
+                paths.append(pe.workspace / "control")
+    else:
+        if (snap.cwd / "control").is_dir():
+            paths.append(snap.cwd / "control")
+        for wt in snap.worktrees:
+            wd = wt.path / "work-docs"
+            if wd.is_dir():
+                paths.append(wd)
+                for child in wd.iterdir():
+                    if child.is_dir() and (child / "tickets").is_dir():
+                        paths.append(child)
+                        paths.append(child / "tickets")
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Interactive curses loop
+# ---------------------------------------------------------------------------
+
+
+def _focus_session(target: dict[str, str]) -> None:
+    host = target.get("host", "")
+    name = target.get("pane_id") or target.get("name") or ""
+    ws = target.get("workspace_id", "")
+    if not name:
+        return
+    try:
+        backend = lib.get_backend(host or "auto")
+        backend.focus(target=name, workspace_id=ws)
+    except Exception:
+        pass
+
+
+def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
+    def _loop(stdscr: Any) -> int:
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        has_colors = curses.has_colors()
+        if has_colors:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_CYAN, -1)     # header
+            curses.init_pair(2, curses.COLOR_BLUE, -1)     # section
+            curses.init_pair(3, curses.COLOR_RED, -1)      # alert
+            curses.init_pair(4, curses.COLOR_GREEN, -1)    # ok / active
+            curses.init_pair(5, curses.COLOR_YELLOW, -1)   # warn
+            curses.init_pair(6, curses.COLOR_WHITE, -1)    # normal
+
+        def _attr(style: str, selected: bool) -> int:
+            a = curses.A_NORMAL
+            if has_colors:
+                if style == "header":
+                    a = curses.color_pair(1) | curses.A_BOLD
+                elif style == "section":
+                    a = curses.color_pair(2) | curses.A_BOLD
+                elif style == "alert":
+                    a = curses.color_pair(3) | curses.A_BOLD
+                elif style in ("ok", "active"):
+                    a = curses.color_pair(4) | (curses.A_BOLD if style == "active" else 0)
+                elif style == "warn":
+                    a = curses.color_pair(5) | curses.A_BOLD
+                elif style == "dim":
+                    a = curses.A_DIM
+            else:
+                if style in ("header", "section", "alert", "active"):
+                    a = curses.A_BOLD
+                elif style == "dim":
+                    a = curses.A_DIM
+            if selected:
+                a |= curses.A_REVERSE
+            return a
+
+        view = args.view
+        scroll = 0
+        sel_idx = 0
+        last_disk_at = 0.0
+        cached_disk = ""
+        last_refresh = 0.0
+        watcher: DirWatcher | None = None
+        snap: BoardSnapshot | None = None
+        dirty = True
+
+        try:
+            while True:
+                now = time.monotonic()
+                if snap is None or dirty or (now - last_refresh) >= args.interval or (watcher and watcher.changed(0.0)):
+                    if (now - last_disk_at) >= 60.0 or not cached_disk:
+                        cached_disk = query_disk_summary()
+                        last_disk_at = now
+                    snap = collect_snapshot(
+                        cwd=cwd,
+                        role=role,
+                        probe_hosts=not args.no_host_probe,
+                        cached_disk=cached_disk,
+                    )
+                    last_refresh = now
+                    dirty = False
+                    if watcher is not None:
+                        watcher.close()
+                    watcher = DirWatcher(_watch_targets(snap))
+
+                max_y, max_x = stdscr.getmaxyx()
+                lines = render_board_lines(snap, max(56, max_x - 1), view=view)
+                jumpable = [i for i, ln in enumerate(lines) if ln.focus_target is not None]
+                if jumpable:
+                    sel_idx = max(0, min(sel_idx, len(jumpable) - 1))
+                    selected_line_idx = jumpable[sel_idx]
+                else:
+                    selected_line_idx = -1
+
+                max_scroll = max(0, len(lines) - max_y)
+                scroll = max(0, min(scroll, max_scroll))
+
+                stdscr.erase()
+                for row_i in range(max_y):
+                    line_i = scroll + row_i
+                    if line_i >= len(lines):
+                        break
+                    ln = lines[line_i]
+                    txt = truncate_display(ln.text, max(1, max_x - 1))
+                    try:
+                        stdscr.addstr(row_i, 0, txt, _attr(ln.style, line_i == selected_line_idx))
+                    except curses.error:
+                        pass
+                stdscr.refresh()
+
+                ch = stdscr.getch()
+                if ch == -1:
+                    time.sleep(0.12)
+                    continue
+                if ch in (ord("q"), ord("Q")):
+                    return 0
+                if ch in (ord("r"), ord("R")):
+                    last_disk_at = 0.0
+                    dirty = True
+                elif ch == ord("1"):
+                    view = "board"
+                    scroll = 0
+                    sel_idx = 0
+                elif ch == ord("2"):
+                    view = "roadmap"
+                    scroll = 0
+                    sel_idx = 0
+                elif ch == ord("3"):
+                    view = "archive"
+                    scroll = 0
+                    sel_idx = 0
+                elif ch == ord("4"):
+                    view = "ideas"
+                    scroll = 0
+                    sel_idx = 0
+                elif ch in (ord("j"), curses.KEY_DOWN):
+                    if jumpable and sel_idx + 1 < len(jumpable):
+                        sel_idx += 1
+                    elif scroll < max_scroll:
+                        scroll += 1
+                elif ch in (ord("k"), curses.KEY_UP):
+                    if jumpable and sel_idx > 0:
+                        sel_idx -= 1
+                    elif scroll > 0:
+                        scroll -= 1
+                elif ch in (10, 13, curses.KEY_ENTER):
+                    if selected_line_idx >= 0 and lines[selected_line_idx].focus_target:
+                        _focus_session(lines[selected_line_idx].focus_target or {})
+                elif ch == curses.KEY_RESIZE:
+                    pass
+        finally:
+            if watcher is not None:
+                watcher.close()
+
+    return curses.wrapper(_loop)
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bstack-board",
+        description="Companion Kanban/Dashboard pane for bstack-control (control & chief).",
+    )
+    p.add_argument("--role", choices=("auto", "control", "chief"), default="auto")
+    p.add_argument("--cwd", default=os.getcwd(), help="Coordinator workspace directory (default: cwd)")
+    p.add_argument("--view", choices=("board", "roadmap", "archive", "ideas"), default="board")
+    p.add_argument("--once", action="store_true", help="Render one snapshot to stdout and exit")
+    p.add_argument("--cols", type=int, default=0, help="Override column width for --once")
+    p.add_argument("--interval", type=float, default=8.0, help="Periodic git/host refresh interval in seconds (default: 8)")
+    p.add_argument("--no-host-probe", action="store_true", help="Skip querying live Rex/Herdr sessions")
+    return p
+
+
+def main(argv: list[str]) -> int:
+    args = build_parser().parse_args(argv)
+    cwd = Path(os.path.abspath(args.cwd))
+    role = args.role
+    if role == "auto":
+        role = "chief" if (cwd / "projects.md").is_file() else "control"
+
+    if args.once or not sys.stdout.isatty():
+        cols = args.cols or shutil.get_terminal_size(fallback=(108, 40)).columns
+        snap = collect_snapshot(cwd=cwd, role=role, probe_hosts=not args.no_host_probe)
+        for ln in render_board_lines(snap, cols, view=args.view):
+            print(ln.text)
+        return 0
+
+    try:
+        return run_curses(args, cwd, role)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

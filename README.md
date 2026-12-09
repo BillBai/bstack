@@ -58,7 +58,8 @@ Installed into `~/.local/bin/` by `install.sh` (backed by the shared [`scripts/_
 
 | Script | Description |
 | --- | --- |
-| [`bstack-host`](./scripts/bstack-host) | Unified Herdr / Rex host and runner CLI (`detect`, `spawn`, `open-coordinator`, `list`, `send`, `wait`, `read`, `close`, `models`) used by all `bstack` skills and `bstack-review`. |
+| [`bstack-host`](./scripts/bstack-host) | Unified Herdr / Rex host and runner CLI (`detect`, `spawn`, `open-coordinator`, `list`, `send`, `wait`, `read`, `focus`, `close`, `board`, `models`) used by all `bstack` skills and `bstack-review`. |
+| [`bstack-board`](./scripts/bstack-board) | Zero-dependency Python `curses` + `kqueue` companion Kanban/Dashboard pane for `control` and `chief` tabs (reads `status.md`, worktree tickets, git commits, optional repo `progress.md`, and `bstack-host list --all-hosts`). |
 | [`bstack-review`](./scripts/bstack-review) | Validate a pinned `base..candidate` range, export diff and commit list to `~/.cache/bstack/reviews/` (override with `BSTACK_REVIEW_ROOT` or `--out-dir`), launch a read-only cross-family review in a new Herdr or Rex tab, and verify `git status --porcelain`, `HEAD`, and the output report. |
 | [`bstack-check-acceptance`](./scripts/bstack-check-acceptance) | Check `work-docs/<change>/` for cross-line `pending owner confirmation` markers, residual `grill.md`, and unchecked checkboxes in completed tickets. |
 
