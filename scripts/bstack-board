@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live companion Kanban/Dashboard pane for bstack-control (control & chief).
+"""Live companion multi-column Kanban/Dashboard pane for bstack-control (control & chief).
 
 Zero-dependency Python 3.12 stdlib TUI (`curses` + macOS `select.kqueue()`).
 Reads existing coordinator state (`status.md`, `archive.md`, `projects.md`),
@@ -30,21 +30,22 @@ import _bstack_lib as lib  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Display-width helpers (CJK-safe for curses and fixed-width box drawing)
+# Display-width, CJK-aware wrapping & multi-span helpers
 # ---------------------------------------------------------------------------
 
 
 _ZERO_WIDTH_CHARS = frozenset({"\u200d", "\ufe0e", "\ufe0f", "\u200b"})
+_TRAILING_PUNCT = frozenset("，。、；：！？）》】」』”’,.!?;:)]}")
+
+
+def _char_width(ch: str) -> int:
+    if ch in _ZERO_WIDTH_CHARS or unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
 
 def display_width(text: str) -> int:
-    w = 0
-    for ch in text:
-        if ch in _ZERO_WIDTH_CHARS or unicodedata.combining(ch):
-            continue
-        eaw = unicodedata.east_asian_width(ch)
-        w += 2 if eaw in ("W", "F") else 1
-    return w
+    return sum(_char_width(ch) for ch in text)
 
 
 def truncate_display(text: str, max_cols: int) -> str:
@@ -58,11 +59,11 @@ def truncate_display(text: str, max_cols: int) -> str:
     used = 0
     limit = max_cols - 1
     for ch in text:
-        if ch in _ZERO_WIDTH_CHARS or unicodedata.combining(ch):
+        cw = _char_width(ch)
+        if cw == 0:
             if out:
                 out.append(ch)
             continue
-        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
         if used + cw > limit:
             break
         out.append(ch)
@@ -74,6 +75,99 @@ def pad_display(text: str, width: int) -> str:
     tr = truncate_display(text, width)
     rem = width - display_width(tr)
     return tr + (" " * max(0, rem))
+
+
+def _tokenize_for_wrap(text: str) -> list[str]:
+    """Split text into word/CJK break units while keeping trailing punctuation attached."""
+    tokens: list[str] = []
+    buf: list[str] = []
+
+    def _flush_buf() -> None:
+        if buf:
+            tokens.append("".join(buf))
+            buf.clear()
+
+    for ch in text:
+        if ch == " ":
+            _flush_buf()
+            if not tokens or tokens[-1] != " ":
+                tokens.append(" ")
+            continue
+        cw = _char_width(ch)
+        if cw == 2:
+            _flush_buf()
+            if ch in _TRAILING_PUNCT and tokens and tokens[-1] != " ":
+                tokens[-1] += ch
+            else:
+                tokens.append(ch)
+        else:
+            if ch in _TRAILING_PUNCT and not buf and tokens and tokens[-1] != " ":
+                tokens[-1] += ch
+            else:
+                buf.append(ch)
+    _flush_buf()
+    return tokens
+
+
+def wrap_display(text: str, width: int, max_lines: int | None = None) -> list[str]:
+    """CJK + English aware word-wrap. Zero truncation unless max_lines is explicitly set."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned or width <= 0:
+        return []
+    if display_width(cleaned) <= width:
+        return [cleaned]
+
+    tokens = _tokenize_for_wrap(cleaned)
+    lines: list[str] = []
+    cur = ""
+    cur_w = 0
+    idx = 0
+
+    while idx < len(tokens):
+        if max_lines is not None and len(lines) == max_lines - 1:
+            rem = (cur + "".join(tokens[idx:])).strip()
+            lines.append(truncate_display(rem, width))
+            cur = ""
+            break
+
+        tok = tokens[idx]
+        if tok == " " and not cur:
+            idx += 1
+            continue
+        tok_w = display_width(tok)
+        if cur_w + tok_w <= width:
+            cur += tok
+            cur_w += tok_w
+            idx += 1
+        elif cur:
+            lines.append(cur.rstrip())
+            cur = ""
+            cur_w = 0
+            if tok == " ":
+                idx += 1
+        else:
+            # Single unbreakable token wider than width: slice cleanly without ellipsis
+            piece: list[str] = []
+            used = 0
+            pos = 0
+            while pos < len(tok):
+                ch = tok[pos]
+                cw = _char_width(ch)
+                if used + cw > width and piece:
+                    break
+                piece.append(ch)
+                used += cw
+                pos += 1
+            lines.append("".join(piece))
+            rem_tok = tok[pos:]
+            if rem_tok:
+                tokens[idx] = rem_tok
+            else:
+                idx += 1
+
+    if cur.strip():
+        lines.append(cur.rstrip())
+    return lines
 
 
 def progress_bar(done: int, total: int, width: int = 10) -> str:
@@ -88,6 +182,154 @@ def strip_md(text: str) -> str:
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     s = s.replace("**", "").replace("`", "")
     return re.sub(r"\s+", " ", s).strip()
+
+
+# ---------------------------------------------------------------------------
+# Multi-span styled output model
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Span:
+    text: str
+    style: str = "normal"  # title|accent|alert|ok|warn|muted|hairline|group|normal
+
+
+@dataclass
+class StyledLine:
+    spans: list[Span] = field(default_factory=list)
+    focus_target: dict[str, str] | None = None
+
+    @property
+    def text(self) -> str:
+        return "".join(s.text for s in self.spans)
+
+
+def spans_width(spans: list[Span]) -> int:
+    return sum(display_width(s.text) for s in spans)
+
+
+def pad_spans(spans: list[Span], width: int, pad_style: str = "normal") -> list[Span]:
+    """Ensure spans render to exact display width (trimming only if forced by tiny width)."""
+    if width <= 0:
+        return []
+    out: list[Span] = []
+    used = 0
+    for sp in spans:
+        if not sp.text:
+            continue
+        sw = display_width(sp.text)
+        if used + sw <= width:
+            out.append(sp)
+            used += sw
+        else:
+            rem = width - used
+            if rem > 0:
+                tr = truncate_display(sp.text, rem)
+                out.append(Span(tr, sp.style))
+                used += display_width(tr)
+            break
+    if used < width:
+        out.append(Span(" " * (width - used), pad_style))
+    return out
+
+
+def lr_spans(
+    left: list[Span],
+    right: list[Span],
+    width: int,
+    min_gap: int = 1,
+) -> list[Span]:
+    """Place left and right span groups on one line of exact width."""
+    rw = spans_width(right)
+    if rw == 0 or rw >= width - min_gap - 2:
+        return pad_spans(left, width)
+    max_left = width - rw - min_gap
+    lw = spans_width(left)
+    if lw <= max_left:
+        gap = width - lw - rw
+        return [*left, Span(" " * gap, "normal"), *right]
+    # Trim left spans cleanly to max_left
+    trimmed_left: list[Span] = []
+    used = 0
+    for sp in left:
+        if not sp.text:
+            continue
+        sw = display_width(sp.text)
+        if used + sw <= max_left:
+            trimmed_left.append(sp)
+            used += sw
+        else:
+            rem = max_left - used
+            if rem > 0:
+                tr = truncate_display(sp.text, rem)
+                trimmed_left.append(Span(tr, sp.style))
+                used += display_width(tr)
+            break
+    gap = max(min_gap, width - used - rw)
+    return pad_spans([*trimmed_left, Span(" " * gap, "normal"), *right], width)
+
+
+def wrapped_card_header_spans(
+    prefix: str,
+    prefix_style: str,
+    title: str,
+    title_style: str,
+    right: str,
+    right_style: str,
+    width: int,
+    min_gap: int = 1,
+) -> tuple[list[list[Span]], bool]:
+    """Render card title + optional right badge without truncating the title.
+
+    Returns (span_lines, badge_overflowed). When badge_overflowed is True, the
+    caller can merge `right` onto the metadata line or place it cleanly below.
+    """
+    p_w = display_width(prefix)
+    t_w = display_width(title)
+    r_w = display_width(right) if right else 0
+    avail_with_badge = width - p_w - (r_w + min_gap if right else 0)
+
+    if avail_with_badge >= t_w:
+        left_sp = [Span(prefix, prefix_style), Span(title, title_style)]
+        right_sp = [Span(right, right_style)] if right else []
+        return [lr_spans(left_sp, right_sp, width, min_gap=min_gap)], False
+
+    # Multi-word title: wrap cleanly across lines, keeping right badge on line 1 if room permits
+    if " " in title and avail_with_badge >= 12:
+        words = title.split(" ")
+        l1 = ""
+        rest_idx = 0
+        for idx, w in enumerate(words):
+            cand = f"{l1} {w}".strip() if l1 else w
+            if display_width(cand) <= avail_with_badge:
+                l1 = cand
+                rest_idx = idx + 1
+            else:
+                break
+        if l1:
+            first_line = lr_spans(
+                [Span(prefix, prefix_style), Span(l1, title_style)],
+                [Span(right, right_style)] if right else [],
+                width,
+                min_gap=min_gap,
+            )
+            out = [first_line]
+            rest = " ".join(words[rest_idx:])
+            indent = " " * p_w
+            for wl in wrap_display(rest, max(4, width - p_w)):
+                out.append(pad_spans([Span(indent + wl, title_style)], width))
+            return out, False
+
+    # Single long slug (or narrow column): never truncate title; overflow badge cleanly
+    wrapped = wrap_display(title, max(4, width - p_w))
+    if not wrapped:
+        wrapped = [""]
+    out = [pad_spans([Span(prefix, prefix_style), Span(wrapped[0], title_style)], width)]
+    indent = " " * p_w
+    for wl in wrapped[1:]:
+        out.append(pad_spans([Span(indent + wl, title_style)], width))
+    return out, bool(right)
 
 
 # ---------------------------------------------------------------------------
@@ -178,10 +420,40 @@ class ProjectEntry:
 
 
 @dataclass
-class StyledLine:
-    text: str
-    style: str = "normal"  # header|section|alert|active|ok|warn|dim|normal
+class Card:
+    category: str
+    title: str
+    lines: list[list[Span]]  # content lines WITHOUT 2-char left focus gutter
+    inspector_left: str
+    inspector_right: str
+    inspector_meta: str = ""
     focus_target: dict[str, str] | None = None
+    is_dense: bool = False
+
+
+@dataclass
+class SectionGroup:
+    label: str
+    cards: list[Card]
+
+
+@dataclass
+class ColumnSection:
+    icon: str
+    icon_style: str
+    title: str
+    right_badge: str
+    right_style: str = "muted"
+    groups: list[SectionGroup] = field(default_factory=list)
+    footer_note: str = ""
+    empty_text: str = "none"
+
+
+@dataclass
+class RenderedColumn:
+    width: int
+    rows: list[list[Span]]
+    card_spans: list[tuple[int, int, Card]]  # (start_row, end_row, Card)
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +496,6 @@ def parse_status_md(path: Path) -> StatusDoc:
             continue
         sections.setdefault(section, []).append(raw)
 
-    # Parse header metadata
     for line in sections.get("_header", []):
         s = line.strip()
         if s.lower().startswith("updated:"):
@@ -268,7 +539,6 @@ def parse_status_md(path: Path) -> StatusDoc:
     doc.next_items = _collect_bullets(("next",))
     doc.ideas = _collect_bullets(("to-dos", "todos", "ideas"))
 
-    # Parse Work table
     for k, body in sections.items():
         if k.startswith("work"):
             header_cols: list[str] = []
@@ -303,7 +573,6 @@ def parse_status_md(path: Path) -> StatusDoc:
                 else:
                     doc.active_work.append(row)
 
-    # Parse Queue / Roadmap checklist
     cur_group = ""
     for k, body in sections.items():
         if k.startswith(("queue", "roadmap")):
@@ -441,8 +710,7 @@ def parse_projects_md(path: Path) -> list[ProjectEntry]:
             if cur is not None:
                 entries.append(cur)
             cur = ProjectEntry(name=m_top.group(1).strip())
-            rest = m_top.group(2)
-            _extract_project_paths(cur, rest)
+            _extract_project_paths(cur, m_top.group(2))
         elif cur is not None and raw.startswith(("  ", "\t")):
             _extract_project_paths(cur, raw)
     if cur is not None:
@@ -453,7 +721,6 @@ def parse_projects_md(path: Path) -> list[ProjectEntry]:
 def _extract_project_paths(entry: ProjectEntry, text: str) -> None:
     sanitized = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", "", text)
     raw_tokens: list[str] = []
-    # Prefer backticked paths first, then bare POSIX / tilde paths
     for m in re.finditer(r"`((?:~|/)[^`\s]+)`", sanitized):
         raw_tokens.append(m.group(1))
     for m in re.finditer(r"(?<![A-Za-z0-9_.:/`])((?:~/|/)[A-Za-z0-9._/@+-]+)", sanitized):
@@ -468,6 +735,111 @@ def _extract_project_paths(entry: ProjectEntry, text: str) -> None:
                 entry.workspace = cand
         elif entry.checkout is None and len(cand.parts) >= 3:
             entry.checkout = cand
+
+
+# ---------------------------------------------------------------------------
+# Card normalization & structured text parsers
+# ---------------------------------------------------------------------------
+
+
+def short_runner(runner: str) -> str:
+    r = (runner or "").strip().lower()
+    return {
+        "antigravity": "agy",
+        "claude-code": "claude",
+        "cursor-agent": "cursor",
+    }.get(r, r)
+
+
+def clean_branch_display(branch: str, slug: str) -> str:
+    if not branch or branch in ("—", "-"):
+        return ""
+    if "/" in branch:
+        prefix, tail = branch.rsplit("/", 1)
+        if tail.lower() == slug.lower():
+            return f"{prefix}/…"
+    return branch
+
+
+def parse_needs_item(
+    raw: str,
+    live_sessions: list[dict[str, str]],
+    workspace_id: str = "",
+    project_prefix: str = "",
+) -> tuple[str, str, dict[str, str] | None]:
+    """Normalize a NEEDS YOU bullet into (clean_title, clean_body, matched_live_session)."""
+    text = raw.strip()
+    if project_prefix and text.lower().startswith(project_prefix.lower() + " / "):
+        text = text[len(project_prefix) + 3 :].strip()
+
+    tab_hint = ""
+    m_tab = re.search(r"\((?:Rex\s+)?tab\s+([^\s,)]+)\)", text, re.I)
+    if m_tab:
+        tab_hint = m_tab.group(1).strip()
+
+    # Split on first ': ' or CJK '：' OUTSIDE parentheticals so '(Rex tab work:foo)' stays intact
+    m_colon = re.match(r"^(?P<head>(?:[^:：(]|\([^)]*\))+?)(?::\s+|：\s*)(?P<body>.+)$", text)
+    if m_colon:
+        head = m_colon.group("head").strip()
+        rest = m_colon.group("body").strip()
+        head_no_paren = re.sub(r"\([^)]*\)", "", head).strip()
+        if len(head_no_paren.split()) <= 3 or tab_hint or "worktree" in head.lower():
+            if tab_hint:
+                title = re.sub(r"^(?:work|rev|ctrl|crew|drive):", "", tab_hint)
+            else:
+                title = head_no_paren.removeprefix("work-")
+            body = rest
+        else:
+            title = head_no_paren or head
+            body = rest
+    else:
+        title = text
+        body = ""
+
+    target: dict[str, str] | None = None
+    ordered = sorted(
+        live_sessions,
+        key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
+    )
+    cand_tokens: set[str] = set()
+    if tab_hint:
+        cand_tokens.add(tab_hint.lower())
+        cand_tokens.add(re.sub(r"^(?:work|rev|ctrl|crew|drive):", "", tab_hint).lower())
+    if title:
+        tlow = title.lower()
+        cand_tokens.add(tlow)
+        cand_tokens.add(f"work:{tlow}")
+        cand_tokens.add(f"work-{tlow}")
+
+    for s in ordered:
+        sname = s.get("name", "").lower()
+        slabel = s.get("label", "").lower()
+        if slabel in cand_tokens or sname in cand_tokens:
+            target = s
+            break
+    if target is None and title:
+        tlow = title.lower()
+        for s in ordered:
+            sbase = s.get("name", "").lower().removeprefix("work-")
+            if len(sbase) >= 14 and tlow.startswith(sbase):
+                target = s
+                break
+
+    if body and body[0].islower():
+        body = body[0].upper() + body[1:]
+    return title, body, target
+
+
+def parse_landed_item(raw: str) -> tuple[str, str, str, str, str]:
+    """Return (full_date, short_date, sha, slug, summary)."""
+    m = re.match(
+        r"^(?P<date>\d{4}-\d{2}-\d{2})\s+(?:(?P<sha>[0-9a-f]{7,12}(?:\s*/\s*[0-9a-f]{7,12})?)\s+)?(?P<slug>[A-Za-z0-9._/-]+)\s+[—-]\s+(?P<summary>.+)$",
+        raw.strip(),
+    )
+    if m:
+        fdate = m.group("date")
+        return fdate, fdate[5:], (m.group("sha") or ""), m.group("slug"), m.group("summary").strip()
+    return "", "", "", "", raw.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +866,7 @@ def _rel_age(ts: float) -> str:
     return f"{delta // 86400}d ago"
 
 
-def discover_managed_repos(workspace: Path) -> list[Path]:
+def discover_managed_repos(workspace: Path, preferred: Path | None = None) -> list[Path]:
     repos: list[Path] = []
     if not workspace.is_dir():
         return repos
@@ -504,6 +876,21 @@ def discover_managed_repos(workspace: Path) -> list[Path]:
             continue
         if (child / ".git").exists():
             repos.append(child)
+    ws_stem = workspace.name.removesuffix("_workspace").removesuffix("-workspace").lower()
+    pref_real = preferred.resolve() if (preferred and preferred.exists()) else None
+
+    def _repo_rank(p: Path) -> tuple[int, str]:
+        try:
+            if pref_real is not None and p.resolve() == pref_real:
+                return (0, p.name.lower())
+        except OSError:
+            pass
+        nm = p.name.lower()
+        if ws_stem and (nm == ws_stem or nm.startswith(ws_stem + "-") or nm.startswith(ws_stem + "_")):
+            return (1, nm)
+        return (2, nm)
+
+    repos.sort(key=_repo_rank)
     return repos
 
 
@@ -524,56 +911,51 @@ def inspect_repo(repo: Path) -> RepoInfo:
     return info
 
 
-def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str, int, int, Path | None]:
-    """Return (spec_status, spec_stage, tickets_done, tickets_total, matched_change_dir)."""
-    wd = wt_path / "work-docs"
-    if not wd.is_dir():
-        return "", "", 0, 0, None
-
-    candidates: list[tuple[int, float, Path]] = []
-    hint = slug_hint.lower().replace("_", "-")
-    for child in wd.iterdir():
-        if not child.is_dir():
-            continue
-        spec = child / "spec.md"
-        task = child / "task.md"
-        rec = spec if spec.is_file() else (task if task.is_file() else None)
-        if rec is None:
-            continue
-        cname = child.name.lower()
-        score = 2 if (hint and (cname in hint or hint in cname)) else 0
-        if score == 0 and hint:
-            hint_parts = [p for p in hint.split("-") if len(p) >= 3]
-            if hint_parts and sum(1 for p in hint_parts if p in cname) >= min(2, len(hint_parts)):
-                score = 1
-        try:
-            mtime = rec.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        candidates.append((score, mtime, child))
-
-    if not candidates:
-        return "", "", 0, 0, None
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    best_score, _, chosen = candidates[0]
-    if best_score == 0 and len(candidates) > 1:
-        # Avoid guessing an unrelated historical change when slug doesn't match
-        return "", "", 0, 0, None
-
+def _read_spec_header(rec_file: Path) -> tuple[str, str]:
     spec_status = ""
     spec_stage = ""
-    rec_file = chosen / "spec.md" if (chosen / "spec.md").is_file() else (chosen / "task.md")
-    if rec_file.is_file():
-        try:
-            head_text = "\n".join(rec_file.read_text(encoding="utf-8", errors="replace").splitlines()[:30])
-            m_st = re.search(r"^\*\*Status:\*\*\s*(.+)$", head_text, re.M)
-            if m_st:
-                spec_status = strip_md(m_st.group(1))
-            m_sg = re.search(r"^\*\*Stage:\*\*\s*(.+)$", head_text, re.M)
+    try:
+        raw_lines = rec_file.read_text(encoding="utf-8", errors="replace").splitlines()[:35]
+        head_text = "\n".join(raw_lines)
+        m_st = re.search(r"^\*\*Status:\*\*\s*(.+)$", head_text, re.M)
+        if m_st:
+            spec_status = strip_md(m_st.group(1))
+        for idx, line in enumerate(raw_lines):
+            m_sg = re.match(r"^\*\*Stage:\*\*\s*(.+)$", line)
             if m_sg:
-                spec_stage = strip_md(m_sg.group(1))
-        except OSError:
-            pass
+                parts = [m_sg.group(1).strip()]
+                for nxt in raw_lines[idx + 1 :]:
+                    nst = nxt.strip()
+                    if not nst or nst.startswith(("#", "**", "-", "*", "|", ">")):
+                        break
+                    parts.append(nst)
+                full_stage = strip_md(" ".join(parts))
+                # Keep only the concise first sentence if Stage is a multi-sentence paragraph
+                m_sent = re.match(r"^(.+?)\.\s+[A-Z]", full_stage)
+                spec_stage = m_sent.group(1).strip() if m_sent else full_stage
+                break
+    except OSError:
+        pass
+    return spec_status, spec_stage
+
+
+def _is_spec_closed(spec_status: str, spec_stage: str) -> bool:
+    closed_words = ("landed", "done", "complete", "completed", "closed", "archived", "merged")
+    for val in (spec_status, spec_stage):
+        low = val.strip().lower()
+        if any(low == w or low.startswith(w + " ") or low.startswith(w + ".") or low.startswith(w + ",") for w in closed_words):
+            return True
+    return False
+
+
+def _parse_change_dir(chosen: Path) -> tuple[str, str, int, int, Path]:
+    spec_file = chosen / "spec.md"
+    task_file = chosen / "task.md"
+    rec_file = spec_file if spec_file.is_file() else (task_file if task_file.is_file() else None)
+    spec_status = ""
+    spec_stage = ""
+    if rec_file is not None:
+        spec_status, spec_stage = _read_spec_header(rec_file)
 
     tdir = chosen / "tickets"
     done = 0
@@ -592,6 +974,63 @@ def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str,
             done = total
 
     return spec_status, spec_stage, done, total, chosen
+
+
+def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str, int, int, Path | None]:
+    """Return (spec_status, spec_stage, tickets_done, tickets_total, matched_change_dir)."""
+    wd = wt_path / "work-docs"
+    if not wd.is_dir():
+        return "", "", 0, 0, None
+
+    hint = slug_hint.lower().replace("_", "-")
+    exact_slugs = {wt_path.name.lower().replace("_", "-")}
+    if hint:
+        exact_slugs.add(hint)
+        if "/" in hint:
+            exact_slugs.add(hint.rsplit("/", 1)[-1])
+
+    # Pass 1: exact slug directory match — lock onto it even before spec.md exists
+    for child in sorted(wd.iterdir()):
+        if not child.is_dir():
+            continue
+        if child.name.lower().replace("_", "-") in exact_slugs:
+            return _parse_change_dir(child)
+
+    # Pass 2: scored match on directories with spec.md / task.md
+    candidates: list[tuple[int, int, float, Path]] = []
+    for child in wd.iterdir():
+        if not child.is_dir():
+            continue
+        spec = child / "spec.md"
+        task = child / "task.md"
+        rec = spec if spec.is_file() else (task if task.is_file() else None)
+        if rec is None:
+            continue
+        cname = child.name.lower()
+        score = 2 if (hint and (cname in hint or hint in cname)) else 0
+        if score == 0 and hint:
+            hint_parts = [p for p in re.split(r"[-/]", hint) if len(p) >= 3]
+            if hint_parts and sum(1 for p in hint_parts if p in cname) >= min(2, len(hint_parts)):
+                score = 1
+        st, sg = _read_spec_header(rec)
+        closed = _is_spec_closed(st, sg)
+        # Never fuzzily attach an already-landed historical change to an active worktree
+        if score == 1 and closed:
+            continue
+        try:
+            mtime = rec.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        candidates.append((score, 0 if closed else 1, mtime, child))
+
+    if not candidates:
+        return "", "", 0, 0, None
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    best_score, _, _, chosen = candidates[0]
+    if best_score == 0 and len(candidates) > 1:
+        return "", "", 0, 0, None
+
+    return _parse_change_dir(chosen)
 
 
 def _is_ticket_done(text: str) -> bool:
@@ -640,7 +1079,6 @@ def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
             continue
         if not wt.is_dir():
             continue
-        # Skip nested subagent worktrees (e.g., .claude/worktrees/agent-*) owned by a work session (D17)
         wt_parts = wt.parts
         if ".claude" in wt_parts and "worktrees" in wt_parts:
             continue
@@ -714,7 +1152,7 @@ def find_plan_path(workspace: Path, status: StatusDoc) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
-# Snapshot collector + Board renderer
+# Snapshot collector
 # ---------------------------------------------------------------------------
 
 
@@ -766,7 +1204,7 @@ def collect_snapshot(
         for pe in proj_entries:
             if pe.workspace and pe.workspace.is_dir():
                 p_status = parse_status_md(pe.workspace / "control" / "status.md")
-                p_repos = [inspect_repo(r) for r in discover_managed_repos(pe.workspace)]
+                p_repos = [inspect_repo(r) for r in discover_managed_repos(pe.workspace, preferred=pe.checkout)]
                 p_wts: list[WorktreeInfo] = []
                 for r in p_repos:
                     p_wts.extend(inspect_worktrees(r.path, r.branch))
@@ -788,7 +1226,6 @@ def collect_snapshot(
             projects=projects_data,
         )
 
-    # control role
     status = parse_status_md(cwd / "control" / "status.md")
     archive = parse_archive_md(cwd / "control" / "archive.md")
     repos = [inspect_repo(r) for r in discover_managed_repos(cwd)]
@@ -834,7 +1271,6 @@ def _match_live_session(
     w_slug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
     s_tok = row.session.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
     pane_ids_in_row = set(re.findall(r"(?:block:[A-Za-z0-9-]+|w[A-Za-z0-9]+:p[A-Za-z0-9]+)", row.session))
-    # Also handle chief rows like "chief / retro"
     if "/" in row.work:
         w_slug = row.work.rsplit("/", 1)[-1].split(" (", 1)[0].strip(" `").lower()
 
@@ -849,19 +1285,16 @@ def _match_live_session(
 
     is_ctrl_row = "control" in row.work.lower() or row.work.lower().startswith("ctrl")
 
-    # Sort so sessions in the current workspace are preferred when tied
     ordered = sorted(
         live_sessions,
         key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
     )
 
-    # Pass 1: exact pane_id match
     if pane_ids_in_row:
         for s in ordered:
             if s.get("pane_id") in pane_ids_in_row:
                 return s
 
-    # Pass 2: exact name or exact label match
     for s in ordered:
         if not is_ctrl_row and _is_ctrl_session(s):
             continue
@@ -871,7 +1304,6 @@ def _match_live_session(
             if tok == sname or tok == slabel:
                 return s
 
-    # Pass 3: exact typed-prefix match (work:<tok> or work-<tok>)
     for s in ordered:
         if not is_ctrl_row and _is_ctrl_session(s):
             continue
@@ -887,17 +1319,14 @@ def _match_live_session(
 def _match_worktree(row: WorkRow, worktrees: list[WorktreeInfo]) -> WorktreeInfo | None:
     wslug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
     rbranch = row.branch.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
-    # Pass 1: exact branch match across all worktrees
     if rbranch and rbranch not in ("—", "-"):
         for wt in worktrees:
             if wt.branch.lower() == rbranch:
                 return wt
-    # Pass 2: exact worktree directory name match
     if wslug:
         for wt in worktrees:
             if wt.path.name.lower() == wslug:
                 return wt
-    # Pass 3: exact branch tail match (e.g., feat/<slug> == <slug>)
     if wslug:
         for wt in worktrees:
             tail = wt.branch.rsplit("/", 1)[-1].lower()
@@ -906,332 +1335,599 @@ def _match_worktree(row: WorkRow, worktrees: list[WorktreeInfo]) -> WorktreeInfo
     return None
 
 
-def _box_top(title: str, right: str, width: int) -> str:
-    inner = max(10, width - 2)
-    left = f"─ {title} "
-    rt = f" {right} ─" if right else ""
-    fill = inner - display_width(left) - display_width(rt)
-    if fill < 1:
-        max_rt = max(0, inner - display_width(left) - 2)
-        rt = f" {truncate_display(right, max_rt)} " if max_rt > 2 else ""
-        fill = max(0, inner - display_width(left) - display_width(rt))
-    return "┌" + left + ("─" * fill) + rt + "┐"
+def _find_project_ctrl_session(
+    pe: ProjectEntry,
+    p_status: StatusDoc,
+    live_sessions: list[dict[str, str]],
+) -> dict[str, str] | None:
+    raw_status_txt = ""
+    if pe.workspace and (pe.workspace / "control" / "status.md").is_file():
+        try:
+            raw_status_txt = (pe.workspace / "control" / "status.md").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    for s in live_sessions:
+        sname = s.get("name", "").lower()
+        slabel = s.get("label", "").lower()
+        if pe.name.lower() in sname and ("ctrl" in sname or "control" in sname or slabel.startswith("ctrl:")):
+            return s
+        pid = s.get("pane_id")
+        if (
+            pid
+            and bool(re.search(rf"(?<![A-Za-z0-9_:-]){re.escape(pid)}(?![A-Za-z0-9_:-])", raw_status_txt))
+            and ("coordinator" in raw_status_txt.lower() or "ctrl" in sname)
+            and not any(pid in (r.session or "") for r in p_status.active_work)
+        ):
+            return s
+    return None
 
 
-def _box_sep(title: str, width: int) -> str:
-    inner = max(10, width - 2)
-    left = f"─ {title} "
-    fill = max(0, inner - display_width(left))
-    return "├" + left + ("─" * fill) + "┤"
+# ---------------------------------------------------------------------------
+# Multi-column Kanban layout engine (zero-truncation cards + slim inspector)
+# ---------------------------------------------------------------------------
 
 
-def _box_row(text: str, width: int) -> str:
-    inner = max(6, width - 4)
-    return "│ " + pad_display(text, inner) + " │"
+def _column_geometry(width: int, max_cols: int = 3) -> tuple[list[int], str]:
+    """Return (column_widths, gutter_str) for adaptive 1/2/3-column layouts."""
+    inner_w = max(20, width - 2)
+    if max_cols == 1 or width < 80:
+        return [inner_w], ""
+    if max_cols >= 3 and width >= 144:
+        gutter = "  │  "
+        rem = inner_w - display_width(gutter) * 2
+        c0 = rem // 3 + (1 if rem % 3 > 0 else 0)
+        c1 = rem // 3 + (1 if rem % 3 > 1 else 0)
+        c2 = rem - c0 - c1
+        return [c0, c1, c2], gutter
+    gutter = "  │  " if width >= 106 else " │ "
+    rem = inner_w - display_width(gutter)
+    c0 = rem // 2 + (rem % 2)
+    c1 = rem - c0
+    return [c0, c1], gutter
 
 
-def _box_bottom(footer: str, width: int) -> str:
-    inner = max(10, width - 2)
-    left = f"─ {footer} " if footer else ""
-    if display_width(left) > inner:
-        left = "─ " + truncate_display(footer, max(1, inner - 3)) + " "
-    fill = max(0, inner - display_width(left))
-    return "└" + left + ("─" * fill) + "┘"
+def _format_jump_hint(title: str, tgt: dict[str, str] | None, fallback: str) -> str:
+    if not tgt:
+        return fallback
+    host = tgt.get("host", "").title()
+    runner = short_runner(tgt.get("runner", ""))
+    lbl = tgt.get("label", "")
+    tail = " · ".join(x for x in (host, runner) if x)
+    if lbl and lbl.lower() not in (title.lower(), f"work:{title.lower()}"):
+        return f"⏎ {lbl}" + (f" · {tail}" if tail else "")
+    return "⏎ jump" + (f" · {tail}" if tail else "")
 
 
-def render_board_lines(snap: BoardSnapshot, width: int, view: str = "board") -> list[StyledLine]:
-    width = max(56, width)
-    if snap.role == "chief":
-        return _render_chief(snap, width, view)
-    return _render_control(snap, width, view)
-
-
-def _render_control(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine]:
-    lines: list[StyledLine] = []
-    proj_name = snap.cwd.name.removesuffix("_workspace").removesuffix("-workspace").upper()
-    repo_badge = ""
-    if snap.repos:
-        r0 = snap.repos[0]
-        dirty = "*" if r0.dirty else "clean"
-        repo_badge = f"{r0.branch}: {r0.head_sha} ({dirty})"
-        if len(snap.repos) > 1:
-            repo_badge += f" +{len(snap.repos) - 1}r"
-    right_hdr = f"{repo_badge} · {snap.collected_at}".strip(" ·")
-    lines.append(StyledLine(_box_top(f"{proj_name} BOARD", right_hdr, width), "header"))
-
-    # Meta bar
+def _render_header(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine]:
     hosts_seen = sorted({s.get("host", "") for s in snap.live_sessions if s.get("host")})
     host_lbl = "+".join(h.title() for h in hosts_seen) if hosts_seen else (snap.status.host or "local")
-    default_lbl = snap.status.default_runner or "unset"
-    lines.append(StyledLine(_box_row(f"Host: {host_lbl} │ Disk: {snap.disk} │ Default: {default_lbl}", width), "dim"))
+    disk_short = snap.disk.split(" Finder")[0] + " free" if " Finder" in snap.disk else snap.disk
+    right_top = f"{host_lbl} · {disk_short} · {snap.collected_at}".strip(" ·")
+
+    if snap.role == "chief":
+        title_str = "CHIEF BOARD"
+        sub_str = f"  {len(snap.projects)} projects · {len(snap.live_sessions)} live"
+        tab_specs = [("board", "1 Portfolio"), ("roadmap", "2 Sessions"), ("archive", "3 Archive"), ("ideas", "4 Ideas")]
+    else:
+        proj = snap.cwd.name.removesuffix("_workspace").removesuffix("-workspace").upper()
+        title_str = f"{proj} BOARD"
+        sub_str = ""
+        if snap.repos:
+            r0 = snap.repos[0]
+            dirty = " *" if r0.dirty else ""
+            extra = f" +{len(snap.repos) - 1}r" if len(snap.repos) > 1 else ""
+            sub_str = f"  {r0.branch}@{r0.head_sha}{dirty}{extra}"
+        tab_specs = [("board", "1 Board"), ("roadmap", "2 Roadmap"), ("archive", "3 Archive"), ("ideas", "4 Policies")]
+
+    row1_inner = lr_spans(
+        [Span(title_str, "title"), Span(sub_str, "muted")],
+        [Span(right_top, "muted")],
+        width - 2,
+        min_gap=2,
+    )
+
+    tab_spans: list[Span] = []
+    active_start = 1
+    active_len = 9
+    cursor_x = 1
+    for idx, (vkey, vlbl) in enumerate(tab_specs):
+        if idx > 0:
+            tab_spans.append(Span("   ", "normal"))
+            cursor_x += 3
+        is_act = vkey == view
+        tab_spans.append(Span(vlbl, "title" if is_act else "muted"))
+        w_lbl = display_width(vlbl)
+        if is_act:
+            active_start = cursor_x
+            active_len = w_lbl
+        cursor_x += w_lbl
+
     if snap.status.quota:
-        lines.append(StyledLine(_box_row(f"Quota: {snap.status.quota}", width), "warn"))
+        right_meta = [Span(f"⚠ {snap.status.quota}", "warn")]
+    elif snap.status.default_runner:
+        right_meta = [Span(snap.status.default_runner, "muted")]
+    else:
+        right_meta = []
 
-    if view == "roadmap":
-        lines.append(StyledLine(_box_sep(f"FULL ROADMAP ({snap.plan_source or 'none'})", width), "section"))
-        if not snap.plan_queue:
-            lines.append(StyledLine(_box_row("(no ## Queue or Plan: configured yet)", width), "dim"))
-        else:
-            last_grp = ""
-            for q in snap.plan_queue:
-                if q.group and q.group != last_grp:
-                    lines.append(StyledLine(_box_row(f"[{q.group}]", width), "section"))
-                    last_grp = q.group
-                st_style = "ok" if q.state == "x" else ("active" if q.state == "~" else "normal")
-                lines.append(StyledLine(_box_row(f"  [{q.state}] {q.label}", width), st_style))
-        lines.append(StyledLine(_box_bottom("[1] Board  [2]*Roadmap  [3] Archive  [4] Policies/Ideas  [r] refresh  [q] quit", width), "header"))
-        return lines
+    row2_inner = lr_spans(tab_spans, right_meta, width - 2, min_gap=2)
 
-    if view == "archive":
-        lines.append(StyledLine(_box_sep(f"RECENTLY LANDED & ARCHIVE ({len(snap.status.recently_landed) + len(snap.archive)})", width), "section"))
-        shown = 0
-        for item in snap.status.recently_landed:
-            lines.append(StyledLine(_box_row(f"✓ {item}", width), "ok"))
-            shown += 1
-        for item in snap.archive:
-            lines.append(StyledLine(_box_row(f"· {item}", width), "dim"))
-            shown += 1
-        if shown == 0:
-            for row in snap.status.closed_work[:20]:
-                lines.append(StyledLine(_box_row(f"· {row.work} — {row.progress}", width), "dim"))
-                shown += 1
-        if shown == 0:
-            lines.append(StyledLine(_box_row("(no archived items yet)", width), "dim"))
-        lines.append(StyledLine(_box_bottom("[1] Board  [2] Roadmap  [3]*Archive  [4] Policies/Ideas  [r] refresh  [q] quit", width), "header"))
-        return lines
+    # Hairline with accent underline directly under active tab
+    u_start = max(0, min(width, active_start - 1))
+    u_end = max(u_start, min(width, active_start + active_len + 1))
+    rule_spans: list[Span] = []
+    if u_start > 0:
+        rule_spans.append(Span("─" * u_start, "hairline"))
+    rule_spans.append(Span("━" * (u_end - u_start), "accent"))
+    if u_end < width:
+        rule_spans.append(Span("─" * (width - u_end), "hairline"))
 
-    if view == "ideas":
-        lines.append(StyledLine(_box_sep(f"POLICIES ({len(snap.status.policies)})", width), "section"))
-        if snap.status.policies:
-            for p in snap.status.policies:
-                lines.append(StyledLine(_box_row(f"• {p}", width), "normal"))
-        else:
-            lines.append(StyledLine(_box_row("(no ## Policies entries yet)", width), "dim"))
-        lines.append(StyledLine(_box_sep(f"TO-DOS & IDEAS ({len(snap.status.ideas)})", width), "section"))
-        if snap.status.ideas:
-            for idea in snap.status.ideas:
-                lines.append(StyledLine(_box_row(f"· {idea}", width), "normal"))
-        else:
-            lines.append(StyledLine(_box_row("(none)", width), "dim"))
-        lines.append(StyledLine(_box_bottom("[1] Board  [2] Roadmap  [3] Archive  [4]*Policies/Ideas  [r] refresh  [q] quit", width), "header"))
-        return lines
+    return [
+        StyledLine([Span(" ", "normal"), *row1_inner, Span(" ", "normal")]),
+        StyledLine([Span(" ", "normal"), *row2_inner, Span(" ", "normal")]),
+        StyledLine(pad_spans(rule_spans, width, "hairline")),
+        StyledLine([Span(" " * width, "normal")]),
+    ]
 
-    # Default view == "board"
-    # 1. NEEDS YOU (status.md + live blocked sessions)
-    needs: list[tuple[str, dict[str, str] | None]] = [(n, None) for n in snap.status.needs_you]
+
+def _render_column_sections(
+    sections: list[ColumnSection],
+    col_w: int,
+    col_idx: int,
+    focus_col: int,
+    focus_idx: int,
+) -> RenderedColumn:
+    rows: list[list[Span]] = []
+    card_spans: list[tuple[int, int, Card]] = []
+    card_counter = 0
+    content_w = max(8, col_w - 2)
+
+    for s_idx, sec in enumerate(sections):
+        if s_idx > 0:
+            rows.append([Span(" " * col_w, "normal")])
+        hdr_left = [Span(f"{sec.icon} ", sec.icon_style), Span(sec.title, "title")]
+        hdr_right = [Span(sec.right_badge, sec.right_style)] if sec.right_badge else []
+        rows.append(lr_spans(hdr_left, hdr_right, col_w, min_gap=1))
+        rows.append([Span("─" * col_w, "hairline")])
+
+        any_card = False
+        for g_idx, grp in enumerate(sec.groups):
+            if grp.label:
+                if g_idx > 0:
+                    rows.append([Span(" " * col_w, "normal")])
+                for gl in wrap_display(grp.label, content_w):
+                    rows.append(pad_spans([Span("  ", "normal"), Span(gl, "group")], col_w))
+
+            for c_idx, card in enumerate(grp.cards):
+                any_card = True
+                is_sel = (col_idx == focus_col) and (card_counter == focus_idx)
+                prev_multi = c_idx > 0 and len(grp.cards[c_idx - 1].lines) > 1
+                cur_multi = len(card.lines) > 1
+                if c_idx > 0 and (not card.is_dense or prev_multi or cur_multi):
+                    rows.append([Span(" " * col_w, "normal")])
+
+                start_r = len(rows)
+                gutter_span = Span("▌ ", "accent") if is_sel else Span("  ", "normal")
+                for line_spans in card.lines:
+                    rows.append([gutter_span, *pad_spans(line_spans, content_w)])
+                end_r = len(rows)
+                card_spans.append((start_r, end_r, card))
+                card_counter += 1
+
+        if not any_card:
+            rows.append(pad_spans([Span(f"  {sec.empty_text}", "muted")], col_w))
+        if sec.footer_note:
+            rows.append([Span(" " * col_w, "normal")])
+            for fl in wrap_display(sec.footer_note, content_w):
+                rows.append(pad_spans([Span("  ", "normal"), Span(fl, "muted")], col_w))
+
+    return RenderedColumn(width=col_w, rows=rows, card_spans=card_spans)
+
+
+# ---------------------------------------------------------------------------
+# Card builders for control and chief roles
+# ---------------------------------------------------------------------------
+
+
+def _build_control_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
+    w = max(12, col_w - 2)
+    raw_items: list[tuple[str, dict[str, str] | None]] = [(n, None) for n in snap.status.needs_you]
     known_txt = " ".join(snap.status.needs_you).lower()
     for s in snap.live_sessions:
         if s.get("state") == "blocked":
             sname = s.get("name", "")
             if sname and sname.lower() not in known_txt:
-                needs.append((f"{sname} ({s.get('host', '')} {s.get('label', '')}): blocked on prompt/dialog", s))
+                raw_items.insert(0, (f"{sname} (tab {s.get('label', '')}): blocked on prompt/dialog", s))
 
-    lines.append(StyledLine(_box_sep(f"NEEDS YOU ({len(needs)})", width), "alert" if needs else "section"))
-    if not needs:
-        lines.append(StyledLine(_box_row("none", width), "dim"))
-    else:
-        for idx, (item, target) in enumerate(needs[:6], 1):
-            lines.append(StyledLine(_box_row(f"[!] {idx}. {item}", width), "alert", focus_target=target))
+    cards: list[Card] = []
+    for raw, explicit_tgt in raw_items:
+        title, body, matched = parse_needs_item(raw, snap.live_sessions, workspace_id=snap.workspace_id)
+        tgt = explicit_tgt or matched
+        hdr_lines, _ = wrapped_card_header_spans(
+            "● ", "alert", title, "title", "⏎" if tgt else "", "accent", w, min_gap=1,
+        )
+        body_lines = [
+            [Span("  ", "normal"), Span(wl, "muted")]
+            for wl in wrap_display(body, max(6, w - 2))
+        ] if body else []
 
-    # Overlaps (only show if present)
-    if snap.status.overlaps:
-        lines.append(StyledLine(_box_sep(f"OVERLAPS ({len(snap.status.overlaps)})", width), "warn"))
-        for ov in snap.status.overlaps[:3]:
-            lines.append(StyledLine(_box_row(f"⚠ {ov}", width), "warn"))
+        meta_parts: list[str] = []
+        for row in snap.status.active_work:
+            rslug = row.work.split(" (", 1)[0].strip()
+            if rslug.lower() == title.lower():
+                wt = _match_worktree(row, snap.worktrees)
+                if wt:
+                    ahead = f"+{wt.commits_ahead}c" if wt.commits_ahead else f"base {wt.head_sha}"
+                    bits = [ahead]
+                    if wt.dirty:
+                        bits.append("dirty")
+                    if wt.commits_ahead and wt.last_commit_age:
+                        bits.append(wt.last_commit_age)
+                    meta_parts.append(f"Branch: {wt.branch} ({' · '.join(bits)})")
+                elif row.branch and row.branch not in ("—", "-"):
+                    meta_parts.append(f"Branch: {row.branch}")
+                if row.stage:
+                    meta_parts.append(f"Stage: {row.stage}")
+                break
 
-    # 2. IN PROGRESS / ACTIVE WORK
-    active_rows = list(snap.status.active_work)
-    # Also surface untracked worktrees on disk if not listed
+        cards.append(
+            Card(
+                category="NEEDS YOU",
+                title=title,
+                lines=hdr_lines + body_lines,
+                inspector_left=f"NEEDS YOU · {title}",
+                inspector_right=_format_jump_hint(title, tgt, "status.md"),
+                inspector_meta=" · ".join(meta_parts),
+                focus_target=tgt,
+            )
+        )
+
+    for ov in snap.status.overlaps:
+        hdr_lines = [
+            [Span("⚠ " if i == 0 else "  ", "warn"), Span(wl, "warn" if i == 0 else "muted")]
+            for i, wl in enumerate(wrap_display(f"Overlap: {ov}", max(6, w - 2)))
+        ]
+        cards.append(
+            Card(
+                category="OVERLAP",
+                title="Overlap warning",
+                lines=hdr_lines,
+                inspector_left="OVERLAP WARNING",
+                inspector_right="status.md",
+                inspector_meta=ov,
+            )
+        )
+
+    return ColumnSection(
+        icon="●",
+        icon_style="alert" if cards else "muted",
+        title="NEEDS YOU",
+        right_badge=str(len(cards)),
+        right_style="alert" if cards else "muted",
+        groups=[SectionGroup("", cards)] if cards else [],
+        empty_text="none",
+    )
+
+
+def _build_control_progress_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
+    w = max(12, col_w - 2)
     matched_wts: set[Path] = set()
-    lines.append(StyledLine(_box_sep(f"IN PROGRESS ({len(active_rows)} tracked · {len(snap.worktrees)} wt)", width), "section"))
-    if not active_rows and not snap.worktrees:
-        lines.append(StyledLine(_box_row("(no active work sessions)", width), "dim"))
-    else:
-        for row in active_rows[:6]:
-            live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
-            wt = _match_worktree(row, snap.worktrees)
-            if wt:
-                matched_wts.add(wt.path)
-            slug = row.work.split(" (", 1)[0].strip()
-            st_val = (live.get("state") if live else row.state) or "idle"
-            host_tag = live.get("host", "").title() if live else ""
-            runner_tag = live.get("runner", "") if live else ""
-            meta = " · ".join(x for x in (st_val, host_tag, runner_tag) if x)
-            age = f"  last: {wt.last_commit_age}" if (wt and wt.last_commit_age) else ""
-            dot = "●" if st_val == "working" else ("!" if st_val == "blocked" else "○")
-            row_style = "alert" if st_val == "blocked" else ("active" if st_val == "working" else "normal")
-            head = f"{dot} {slug}  [{meta}]{age}"
-            lines.append(StyledLine(_box_row(head, width), row_style, focus_target=live))
+    cards: list[Card] = []
 
-            branch_disp = wt.branch if wt else row.branch
-            if branch_disp:
-                ahead = f" (+{wt.commits_ahead}c)" if (wt and wt.commits_ahead) else ""
-                dirty = " [dirty]" if (wt and wt.dirty) else ""
-                lines.append(StyledLine(_box_row(f"  branch : {branch_disp}{ahead}{dirty}", width), "dim"))
+    for row in snap.status.active_work:
+        live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
+        wt = _match_worktree(row, snap.worktrees)
+        if wt:
+            matched_wts.add(wt.path)
 
-            stage_disp = (wt.spec_stage if (wt and wt.spec_stage) else row.stage) or ""
-            t_bar = progress_bar(wt.tickets_done, wt.tickets_total) if (wt and wt.tickets_total > 0) else ""
-            if stage_disp or t_bar:
-                parts = [p for p in (f"tickets: {t_bar}" if t_bar else "", f"stage: {stage_disp}" if stage_disp else "") if p]
-                lines.append(StyledLine(_box_row("  " + " │ ".join(parts), width), "normal"))
+        slug = row.work.split(" (", 1)[0].strip()
+        st_val = (live.get("state") if live else row.state) or "idle"
+        r_short = short_runner(live.get("runner", "")) if live else ""
+        dot = "●" if st_val == "working" else ("!" if st_val == "blocked" else "○")
+        dot_style = "alert" if st_val == "blocked" else ("ok" if st_val == "working" else "muted")
+        badge = f"{st_val} · {r_short}" if r_short else st_val
+        badge_style = "alert" if st_val == "blocked" else ("ok" if st_val == "working" else "muted")
 
-            if wt and wt.last_commit_subject:
-                lines.append(StyledLine(_box_row(f"  latest : {wt.head_sha} {wt.last_commit_subject}", width), "dim"))
-            elif row.progress:
-                lines.append(StyledLine(_box_row(f"  note   : {row.progress}", width), "dim"))
+        hdr_lines, badge_overflowed = wrapped_card_header_spans(
+            f"{dot} ", dot_style, slug, "title", badge, badge_style, w, min_gap=1,
+        )
 
-        for wt in snap.worktrees:
-            if wt.path in matched_wts:
-                continue
-            t_bar = f" │ {progress_bar(wt.tickets_done, wt.tickets_total)}" if wt.tickets_total else ""
-            lines.append(
-                StyledLine(
-                    _box_row(f"◌ {wt.path.name} ({wt.branch}, +{wt.commits_ahead}c{t_bar}) [untracked wt]", width),
-                    "warn",
+        meta_bits: list[str] = [badge] if badge_overflowed else []
+        branch_full = wt.branch if wt else row.branch
+        br_disp = clean_branch_display(branch_full, slug)
+        if br_disp:
+            meta_bits.append(f"⎇ {br_disp}")
+        if wt:
+            if wt.commits_ahead > 0:
+                meta_bits.append(f"+{wt.commits_ahead}c")
+            if wt.dirty:
+                meta_bits.append("dirty")
+            if wt.commits_ahead > 0 and wt.last_commit_age:
+                meta_bits.append(wt.last_commit_age)
+            elif wt.commits_ahead == 0 and wt.head_sha:
+                meta_bits.append(f"base {wt.head_sha}")
+            if wt.tickets_total > 0:
+                meta_bits.append(f"tickets {progress_bar(wt.tickets_done, wt.tickets_total, width=6)}")
+        valid_wt_stage = wt.spec_stage if (wt and wt.spec_stage and not _is_spec_closed(wt.spec_status, wt.spec_stage)) else ""
+        stage_disp = row.stage or valid_wt_stage or ""
+        if stage_disp:
+            meta_bits.append(stage_disp)
+
+        body_lines: list[list[Span]] = []
+        if meta_bits:
+            meta_str = " · ".join(meta_bits)
+            for ml in wrap_display(meta_str, max(6, w - 2)):
+                body_lines.append([Span("  ", "normal"), Span(ml, "group" if "tickets " in ml else "muted")])
+        if row.progress:
+            for pl in wrap_display(row.progress, max(6, w - 2)):
+                body_lines.append([Span("  ", "normal"), Span(pl, "normal")])
+        elif wt and wt.commits_ahead > 0 and wt.last_commit_subject:
+            for ll in wrap_display(f"{wt.head_sha} {wt.last_commit_subject}", max(6, w - 2)):
+                body_lines.append([Span("  ", "normal"), Span(ll, "muted")])
+
+        d_meta_parts: list[str] = []
+        if branch_full and branch_full not in ("—", "-"):
+            ahead = f" (+{wt.commits_ahead}c)" if (wt and wt.commits_ahead) else (f" (base {wt.head_sha})" if wt else "")
+            dirty_s = " [dirty]" if (wt and wt.dirty) else ""
+            d_meta_parts.append(f"Branch: {branch_full}{ahead}{dirty_s}")
+        if wt and wt.commits_ahead > 0 and wt.last_commit_subject:
+            d_meta_parts.append(f"Latest: {wt.head_sha} {wt.last_commit_subject}")
+        elif stage_disp:
+            d_meta_parts.append(f"Stage: {stage_disp}")
+
+        cards.append(
+            Card(
+                category="IN PROGRESS",
+                title=slug,
+                lines=hdr_lines + body_lines,
+                inspector_left=f"IN PROGRESS · {slug}",
+                inspector_right=_format_jump_hint(slug, live, row.session or "no live session"),
+                inspector_meta=" · ".join(d_meta_parts),
+                focus_target=live,
+            )
+        )
+
+    for wt in snap.worktrees:
+        if wt.path in matched_wts:
+            continue
+        t_part = f" · {progress_bar(wt.tickets_done, wt.tickets_total, width=6)}" if wt.tickets_total else ""
+        hdr_lines, _ = wrapped_card_header_spans(
+            "◌ ", "warn", wt.path.name, "title", "untracked wt", "warn", w, min_gap=1,
+        )
+        sub_str = f"⎇ {wt.branch} · +{wt.commits_ahead}c{t_part}"
+        sub_lines = [[Span("  ", "normal"), Span(sl, "muted")] for sl in wrap_display(sub_str, max(6, w - 2))]
+        cards.append(
+            Card(
+                category="WORKTREE",
+                title=wt.path.name,
+                lines=hdr_lines + sub_lines,
+                inspector_left=f"UNTRACKED WORKTREE · {wt.path.name}",
+                inspector_right=str(wt.path),
+                inspector_meta=f"Branch: {wt.branch} (+{wt.commits_ahead}c) · {wt.head_sha}",
+            )
+        )
+
+    return ColumnSection(
+        icon="▸",
+        icon_style="accent",
+        title="IN PROGRESS",
+        right_badge=f"{len(cards)} active" if cards else "0",
+        groups=[SectionGroup("", cards)] if cards else [],
+        empty_text="(no active work sessions)",
+    )
+
+
+def _build_control_upnext_section(snap: BoardSnapshot, col_w: int, max_items: int) -> ColumnSection:
+    w = max(12, col_w - 2)
+    done_cnt = sum(1 for q in snap.plan_queue if q.state == "x")
+    tot_cnt = len(snap.plan_queue)
+
+    if snap.plan_queue:
+        active_or_todo = [q for q in snap.plan_queue if q.state != "x"]
+        if not active_or_todo:
+            done_card = Card(
+                category="UP NEXT",
+                title="All queued items complete",
+                lines=[[Span("✓ ", "ok"), Span("All queued items complete!", "ok")]],
+                inspector_left="UP NEXT",
+                inspector_right=f"{done_cnt}/{tot_cnt} done",
+            )
+            return ColumnSection(
+                icon="◌",
+                icon_style="ok",
+                title="UP NEXT",
+                right_badge=f"{done_cnt}/{tot_cnt} done",
+                right_style="ok",
+                groups=[SectionGroup("", [done_card])],
+            )
+
+        groups_ordered: list[SectionGroup] = []
+        grp_map: dict[str, SectionGroup] = {}
+        for q in active_or_todo[:max_items]:
+            mark = "▸" if q.state == "~" else "○"
+            mark_style = "accent" if q.state == "~" else "muted"
+            text_style = "title" if q.state == "~" else "normal"
+            lbl = re.sub(r"\s*\((?:m1-[a-z0-9-]+|raven-[a-z0-9-]+)[^)]*\)\s*$", "", q.label).strip()
+            wrapped = wrap_display(lbl, max(6, w - 2))
+            clines = [
+                [Span(f"{mark} " if i == 0 else "  ", mark_style if i == 0 else "normal"), Span(wl, text_style)]
+                for i, wl in enumerate(wrapped)
+            ]
+            c = Card(
+                category="UP NEXT",
+                title=q.label,
+                lines=clines,
+                inspector_left=f"UP NEXT · {q.group or 'Queue'}",
+                inspector_right=f"{'in progress' if q.state == '~' else 'queued'} · {snap.plan_source}",
+                inspector_meta=q.label,
+                is_dense=True,
+            )
+            gkey = q.group or ""
+            if gkey not in grp_map:
+                sg = SectionGroup(gkey, [])
+                grp_map[gkey] = sg
+                groups_ordered.append(sg)
+            grp_map[gkey].cards.append(c)
+
+        more_note = f"+{len(active_or_todo) - max_items} more · press [2] Roadmap" if len(active_or_todo) > max_items else ""
+        return ColumnSection(
+            icon="◌",
+            icon_style="accent",
+            title="UP NEXT",
+            right_badge=f"{done_cnt}/{tot_cnt} done",
+            groups=groups_ordered,
+            footer_note=more_note,
+        )
+
+    if snap.status.next_items:
+        cards = []
+        for n in snap.status.next_items[:4]:
+            wrapped = wrap_display(n, max(6, w - 2))
+            clines = [
+                [Span("→ " if i == 0 else "  ", "accent" if i == 0 else "normal"), Span(wl, "normal")]
+                for i, wl in enumerate(wrapped)
+            ]
+            cards.append(
+                Card(
+                    category="NEXT",
+                    title=n,
+                    lines=clines,
+                    inspector_left="NEXT",
+                    inspector_right="status.md",
+                )
+            )
+        return ColumnSection(icon="◌", icon_style="accent", title="NEXT", right_badge=str(len(cards)), groups=[SectionGroup("", cards)])
+
+    return ColumnSection(icon="◌", icon_style="muted", title="UP NEXT", right_badge="0", empty_text="(none)")
+
+
+def _build_control_landed_section(snap: BoardSnapshot, col_w: int, limit: int) -> ColumnSection:
+    w = max(12, col_w - 2)
+    recent = list(snap.status.recently_landed[:limit])
+    if not recent and snap.status.closed_work:
+        recent = [f"{r.work} — {r.progress}" for r in snap.status.closed_work[:limit]]
+    total_hist = len(snap.status.recently_landed) + len(snap.archive) + (0 if snap.status.recently_landed else len(snap.status.closed_work))
+
+    cards: list[Card] = []
+    for raw in recent:
+        fdate, sdate, sha, slug, summary = parse_landed_item(raw)
+        if slug:
+            hdr_lines, _ = wrapped_card_header_spans("✓ ", "ok", slug, "title", sdate, "muted", w, min_gap=1)
+            body_lines = [[Span("  ", "normal"), Span(wl, "muted")] for wl in wrap_display(summary, max(6, w - 2))]
+            d_right = " · ".join(x for x in (fdate, sha) if x)
+            cards.append(
+                Card(
+                    category="LANDED",
+                    title=slug,
+                    lines=hdr_lines + body_lines,
+                    inspector_left=f"LANDED · {slug}",
+                    inspector_right=d_right,
+                    inspector_meta=summary,
+                )
+            )
+        else:
+            wrapped = wrap_display(raw, max(6, w - 2))
+            clines = [
+                [Span("✓ " if i == 0 else "  ", "ok" if i == 0 else "normal"), Span(wl, "normal")]
+                for i, wl in enumerate(wrapped)
+            ]
+            cards.append(
+                Card(
+                    category="LANDED",
+                    title=raw,
+                    lines=clines,
+                    inspector_left="LANDED",
+                    inspector_right="status.md",
                 )
             )
 
-    # 3. UP NEXT / ROADMAP QUEUE
-    done_cnt = sum(1 for q in snap.plan_queue if q.state == "x")
-    tot_cnt = len(snap.plan_queue)
-    q_hdr = f"UP NEXT ({done_cnt}/{tot_cnt} done · {snap.plan_source})" if tot_cnt else "NEXT"
-    lines.append(StyledLine(_box_sep(q_hdr, width), "section"))
-    if snap.plan_queue:
-        # Show active + next upcoming items (compact)
-        active_or_todo = [q for q in snap.plan_queue if q.state != "x"]
-        if not active_or_todo:
-            lines.append(StyledLine(_box_row("✓ All queued items complete!", width), "ok"))
-        else:
-            for q in active_or_todo[:5]:
-                st_style = "active" if q.state == "~" else "normal"
-                grp = f"({q.group}) " if q.group else ""
-                lines.append(StyledLine(_box_row(f"  [{q.state}] {grp}{q.label}", width), st_style))
-            if len(active_or_todo) > 5:
-                lines.append(StyledLine(_box_row(f"  … +{len(active_or_todo) - 5} more (press [2] for full roadmap)", width), "dim"))
-    elif snap.status.next_items:
-        for n in snap.status.next_items[:3]:
-            lines.append(StyledLine(_box_row(f"  → {n}", width), "normal"))
-    else:
-        lines.append(StyledLine(_box_row("  (none)", width), "dim"))
-
-    # 4. RECENTLY LANDED (top 4)
-    recent = snap.status.recently_landed[:4]
-    if not recent and snap.status.closed_work:
-        recent = [f"{r.work} — {r.progress}" for r in snap.status.closed_work[:4]]
-    total_hist = len(snap.status.recently_landed) + len(snap.archive) + (0 if snap.status.recently_landed else len(snap.status.closed_work))
-    lines.append(StyledLine(_box_sep(f"RECENTLY LANDED ({min(4, len(recent))} of {total_hist})", width), "section"))
-    if recent:
-        for item in recent:
-            lines.append(StyledLine(_box_row(f"✓ {item}", width), "ok"))
-    else:
-        lines.append(StyledLine(_box_row("(none yet)", width), "dim"))
-
-    lines.append(StyledLine(_box_bottom("[1]*Board  [2] Roadmap  [3] Archive  [4] Policies  [Enter] jump  [r] refresh", width), "header"))
-    return lines
+    badge = f"{len(cards)}/{total_hist}" if total_hist else "0"
+    return ColumnSection(
+        icon="✓",
+        icon_style="ok",
+        title="LANDED",
+        right_badge=badge,
+        groups=[SectionGroup("", cards)] if cards else [],
+        empty_text="(none yet)",
+    )
 
 
-def _render_chief(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine]:
-    lines: list[StyledLine] = []
-    hosts_seen = sorted({s.get("host", "") for s in snap.live_sessions if s.get("host")})
-    host_lbl = "+".join(h.title() for h in hosts_seen) if hosts_seen else (snap.status.host or "local")
-    lines.append(StyledLine(_box_top("CHIEF PORTFOLIO BOARD", f"{host_lbl} · {snap.collected_at}", width), "header"))
-    lines.append(StyledLine(_box_row(f"Disk: {snap.disk} │ Live sessions: {len(snap.live_sessions)} │ Projects: {len(snap.projects)}", width), "dim"))
+def _build_chief_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
+    w = max(12, col_w - 2)
+    groups: list[SectionGroup] = []
+    seen_texts: list[str] = []
 
-    if view == "roadmap":
-        # View 2 for chief: All Live Sessions across Rex + Herdr
-        lines.append(StyledLine(_box_sep(f"ALL LIVE SESSIONS ({len(snap.live_sessions)})", width), "section"))
-        if not snap.live_sessions:
-            lines.append(StyledLine(_box_row("(no live sessions detected)", width), "dim"))
-        else:
-            for s in snap.live_sessions:
-                st = s.get("state", "?")
-                style = "alert" if st == "blocked" else ("active" if st == "working" else "normal")
-                txt = f"[{s.get('host', '?'):5s}] {s.get('name', '?')} ({s.get('label', '')}) · {s.get('runner', '')} · {st}"
-                lines.append(StyledLine(_box_row(txt, width), style, focus_target=s))
-        lines.append(StyledLine(_box_bottom("[1] Portfolio  [2]*Sessions  [3] Archive  [4] Ideas  [Enter] jump  [q] quit", width), "header"))
-        return lines
+    def _make_card(proj: str, raw: str, explicit_tgt: dict[str, str] | None, fallback_ctrl: dict[str, str] | None) -> Card:
+        title, body, matched = parse_needs_item(raw, snap.live_sessions, project_prefix=proj)
+        tgt = explicit_tgt or matched or fallback_ctrl
+        hdr_lines, _ = wrapped_card_header_spans(
+            "● ", "alert", title, "title", "⏎" if tgt else "", "accent", w, min_gap=1,
+        )
+        body_lines = [[Span("  ", "normal"), Span(wl, "muted")] for wl in wrap_display(body, max(6, w - 2))] if body else []
+        d_left = f"NEEDS YOU · {proj} / {title}" if proj else f"NEEDS YOU · {title}"
+        d_meta = f"Source: {proj}/control/status.md" if proj and proj != "chief" else "Source: chief/status.md"
+        return Card(
+            category="NEEDS YOU",
+            title=title,
+            lines=hdr_lines + body_lines,
+            inspector_left=d_left,
+            inspector_right=_format_jump_hint(title, tgt, f"{proj} (offline)" if proj else "status.md"),
+            inspector_meta=d_meta,
+            focus_target=tgt,
+        )
 
-    if view == "archive":
-        lines.append(StyledLine(_box_sep("CHIEF RECENTLY LANDED & ARCHIVE", width), "section"))
-        items = list(snap.status.recently_landed) + list(snap.archive)
-        if not items:
-            items = [f"{r.work} — {r.progress}" for r in snap.status.closed_work[:20]]
-        if not items:
-            lines.append(StyledLine(_box_row("(none yet)", width), "dim"))
-        else:
-            for it in items[:25]:
-                lines.append(StyledLine(_box_row(f"✓ {it}", width), "dim"))
-        lines.append(StyledLine(_box_bottom("[1] Portfolio  [2] Sessions  [3]*Archive  [4] Ideas  [r] refresh  [q] quit", width), "header"))
-        return lines
+    # 1. Chief's own items
+    chief_own = [n for n in snap.status.needs_you if n.lower().startswith("chief /")]
+    if chief_own:
+        seen_texts.extend(chief_own)
+        cards = [_make_card("chief", n, None, None) for n in chief_own]
+        groups.append(SectionGroup(f"chief ({len(cards)})", cards))
 
-    if view == "ideas":
-        lines.append(StyledLine(_box_sep(f"POLICIES ({len(snap.status.policies)})", width), "section"))
-        for p in snap.status.policies or ["(none)"]:
-            lines.append(StyledLine(_box_row(f"• {p}", width), "normal" if snap.status.policies else "dim"))
-        lines.append(StyledLine(_box_sep(f"TO-DOS & IDEAS ({len(snap.status.ideas)})", width), "section"))
-        for idea in snap.status.ideas or ["(none)"]:
-            lines.append(StyledLine(_box_row(f"· {idea}", width), "normal" if snap.status.ideas else "dim"))
-        lines.append(StyledLine(_box_bottom("[1] Portfolio  [2] Sessions  [3] Archive  [4]*Ideas  [r] refresh  [q] quit", width), "header"))
-        return lines
-
-    # Default view == "board" (Portfolio)
-    # Aggregate Needs You live from every project's control/status.md + chief/status.md
-    agg_needs: list[tuple[str, dict[str, str] | None]] = []
-    for n in snap.status.needs_you:
-        if n.lower().startswith("chief /"):
-            agg_needs.append((n, None))
+    # 2. Per-project Needs You grouped cleanly by project
     for pe, p_status, _, _ in snap.projects:
-        for n in p_status.needs_you:
-            agg_needs.append((f"{pe.name} / {n}", None))
-    if not agg_needs:
-        agg_needs = [(n, None) for n in snap.status.needs_you]
-    # Also surface any live blocked session not already listed
-    seen_low = " ".join(t for t, _ in agg_needs).lower()
+        if not p_status.needs_you:
+            continue
+        ctrl_sess = _find_project_ctrl_session(pe, p_status, snap.live_sessions)
+        seen_texts.extend(p_status.needs_you)
+        cards = [_make_card(pe.name, n, None, ctrl_sess) for n in p_status.needs_you]
+        groups.append(SectionGroup(f"{pe.name} ({len(cards)})", cards))
+
+    # Fallback to chief status.md if no project had entries
+    if not groups and snap.status.needs_you:
+        seen_texts.extend(snap.status.needs_you)
+        cards = [_make_card("", n, None, None) for n in snap.status.needs_you]
+        groups.append(SectionGroup("", cards))
+
+    # 3. Live blocked sessions not already covered
+    seen_low = " ".join(seen_texts).lower()
+    blocked_cards: list[Card] = []
     for s in snap.live_sessions:
         if s.get("state") == "blocked":
             sn = s.get("name", "")
             if sn and sn.lower() not in seen_low:
-                agg_needs.insert(0, (f"{sn} ({s.get('host', '')} {s.get('label', '')}): blocked", s))
+                raw = f"{sn} (tab {s.get('label', '')}): blocked on prompt/dialog ({s.get('host', '')})"
+                blocked_cards.append(_make_card("", raw, s, None))
+    if blocked_cards:
+        groups.insert(0, SectionGroup(f"live blocked ({len(blocked_cards)})", blocked_cards))
 
-    lines.append(StyledLine(_box_sep(f"NEEDS YOU ({len(agg_needs)})", width), "alert" if agg_needs else "section"))
-    if not agg_needs:
-        lines.append(StyledLine(_box_row("none", width), "dim"))
-    else:
-        for idx, (txt, tgt) in enumerate(agg_needs[:6], 1):
-            lines.append(StyledLine(_box_row(f"[!] {idx}. {txt}", width), "alert", focus_target=tgt))
-        if len(agg_needs) > 6:
-            lines.append(StyledLine(_box_row(f"  … +{len(agg_needs) - 6} more", width), "dim"))
+    total_cnt = sum(len(g.cards) for g in groups)
+    return ColumnSection(
+        icon="●",
+        icon_style="alert" if total_cnt else "muted",
+        title="NEEDS YOU",
+        right_badge=str(total_cnt),
+        right_style="alert" if total_cnt else "muted",
+        groups=groups,
+        empty_text="none",
+    )
 
-    # Projects portfolio matrix
-    lines.append(StyledLine(_box_sep(f"PROJECTS ({len(snap.projects)})", width), "section"))
+
+def _build_chief_projects_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
+    w = max(12, col_w - 2)
+    cards: list[Card] = []
     for pe, p_status, p_repos, p_wts in snap.projects:
-        raw_status_txt = ""
-        if pe.workspace and (pe.workspace / "control" / "status.md").is_file():
-            try:
-                raw_status_txt = (pe.workspace / "control" / "status.md").read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                pass
-        ctrl_sess = next(
-            (
-                s for s in snap.live_sessions
-                if (
-                    pe.name.lower() in s.get("name", "").lower()
-                    and ("ctrl" in s.get("name", "").lower() or "control" in s.get("name", "").lower() or s.get("label", "").lower().startswith("ctrl:"))
-                )
-                or (
-                    s.get("pane_id")
-                    and bool(re.search(rf"(?<![A-Za-z0-9_:-]){re.escape(s['pane_id'])}(?![A-Za-z0-9_:-])", raw_status_txt))
-                    and ("coordinator" in raw_status_txt.lower() or "ctrl" in s.get("name", "").lower())
-                    and not any(s.get("pane_id") in (r.session or "") for r in p_status.active_work)
-                )
-            ),
-            None,
-        )
-        ctrl_tag = f"ctrl: {ctrl_sess.get('host', '').title()}" if ctrl_sess else ("standalone" if not pe.workspace else "ctrl: offline")
-        act_cnt = len(p_status.active_work)
-        wt_cnt = len(p_wts)
-        age_tag = ""
+        ctrl_sess = _find_project_ctrl_session(pe, p_status, snap.live_sessions)
         stale_warn = False
+        age_tag = ""
         if p_status.mtime > 0:
             age_days = (time.time() - p_status.mtime) / 86400.0
             if age_days >= 3.0:
@@ -1239,37 +1935,624 @@ def _render_chief(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine
                 stale_warn = True
             else:
                 age_tag = f"upd {_rel_age(p_status.mtime)}"
-        repo_sha = ""
-        if p_repos:
-            repo_sha = f"{p_repos[0].branch}@{p_repos[0].head_sha}"
-            if len(p_repos) > 1:
-                repo_sha += f" +{len(p_repos) - 1}r"
+
         dot = "●" if ctrl_sess else ("⚠" if stale_warn else "○")
-        st_style = "warn" if stale_warn else ("active" if ctrl_sess else "normal")
-        summary = f"{dot} {pe.name:8s} │ {ctrl_tag:13s} │ {act_cnt} active / {wt_cnt} wt │ {repo_sha}"
+        dot_style = "warn" if stale_warn else ("ok" if ctrl_sess else "muted")
+        host_tag = ctrl_sess.get("host", "").title() if ctrl_sess else ("standalone" if not pe.workspace else "offline")
+        right_meta = f"{host_tag} · {len(p_status.active_work)} act · {len(p_wts)} wt" if pe.workspace else "standalone"
+        right_style = "warn" if stale_warn else ("muted" if not ctrl_sess else "normal")
+
+        hdr_lines, overflow = wrapped_card_header_spans(
+            f"{dot} ", dot_style, pe.name, "title", right_meta, right_style, w, min_gap=1,
+        )
+        sub_bits: list[str] = [right_meta] if overflow else []
+        if p_repos:
+            r0 = p_repos[0]
+            extra = f" (+{len(p_repos) - 1}r)" if len(p_repos) > 1 else ""
+            sub_bits.append(f"{r0.branch}@{r0.head_sha}{extra}")
         if age_tag:
-            summary += f" │ {age_tag}"
-        lines.append(StyledLine(_box_row(summary, width), st_style, focus_target=ctrl_sess))
+            sub_bits.append(age_tag)
+        sub_lines = [
+            [Span("  ", "normal"), Span(sl, "warn" if stale_warn and "STALE" in sl else "muted")]
+            for sl in wrap_display(" · ".join(sub_bits), max(6, w - 2))
+        ] if sub_bits else []
 
-    # Chief outside work
-    chief_active = [r for r in snap.status.active_work if r.work.lower().startswith("chief") or not any(r.work.lower().startswith(p.name.lower()) for p, _, _, _ in snap.projects)]
-    lines.append(StyledLine(_box_sep(f"CHIEF OUTSIDE WORK ({len(chief_active)})", width), "section"))
-    if not chief_active:
-        lines.append(StyledLine(_box_row("(no active outside work)", width), "dim"))
+        all_repo_str = " · ".join(
+            f"{r.name} ({r.branch}@{r.head_sha}{'*' if r.dirty else ''})" for r in p_repos
+        )
+        cards.append(
+            Card(
+                category="PROJECT",
+                title=pe.name,
+                lines=hdr_lines + sub_lines,
+                inspector_left=f"PROJECT · {pe.name}",
+                inspector_right=_format_jump_hint(pe.name, ctrl_sess, host_tag),
+                inspector_meta=all_repo_str or str(pe.checkout or pe.workspace or ""),
+                focus_target=ctrl_sess,
+            )
+        )
+
+    return ColumnSection(
+        icon="▸",
+        icon_style="accent",
+        title="PROJECTS",
+        right_badge=str(len(cards)),
+        groups=[SectionGroup("", cards)] if cards else [],
+        empty_text="(no projects in projects.md)",
+    )
+
+
+def _build_chief_outside_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
+    w = max(12, col_w - 2)
+    chief_active = [
+        r for r in snap.status.active_work
+        if r.work.lower().startswith("chief")
+        or not any(r.work.lower().startswith(p.name.lower()) for p, _, _, _ in snap.projects)
+    ]
+    cards: list[Card] = []
+    for row in chief_active:
+        live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
+        slug = re.sub(r"^chief\s*/\s*", "", row.work, flags=re.I).strip() or row.work
+        st = (live.get("state") if live else row.state) or "idle"
+        rs = short_runner(live.get("runner", "")) if live else ""
+        dot = "●" if st == "working" else ("!" if st == "blocked" else "○")
+        dot_style = "alert" if st == "blocked" else ("ok" if st == "working" else "muted")
+        badge = f"{st} · {rs}" if rs else st
+        hdr_lines, overflow = wrapped_card_header_spans(
+            f"{dot} ", dot_style, slug, "title", badge, dot_style, w, min_gap=1,
+        )
+        body_lines: list[list[Span]] = []
+        if overflow:
+            body_lines.append([Span("  ", "normal"), Span(badge, dot_style)])
+        if row.stage:
+            for sl in wrap_display(row.stage, max(6, w - 2)):
+                body_lines.append([Span("  ", "normal"), Span(sl, "muted")])
+        if row.progress:
+            for pl in wrap_display(row.progress, max(6, w - 2)):
+                body_lines.append([Span("  ", "normal"), Span(pl, "normal")])
+        cards.append(
+            Card(
+                category="OUTSIDE WORK",
+                title=slug,
+                lines=hdr_lines + body_lines,
+                inspector_left=f"OUTSIDE WORK · {slug}",
+                inspector_right=_format_jump_hint(slug, live, row.session or "status.md"),
+                inspector_meta=f"Branch: {row.branch}" if row.branch else "",
+                focus_target=live,
+            )
+        )
+
+    return ColumnSection(
+        icon="▸",
+        icon_style="accent",
+        title="OUTSIDE WORK",
+        right_badge=str(len(cards)),
+        groups=[SectionGroup("", cards)] if cards else [],
+        empty_text="(no active outside work)",
+    )
+
+
+def _build_ideas_section(snap: BoardSnapshot, col_w: int, limit: int = 10) -> ColumnSection:
+    w = max(12, col_w - 2)
+    cards: list[Card] = []
+    for idea in snap.status.ideas[:limit]:
+        m_id = re.match(r"^(?P<date>\d{4}-\d{2}-\d{2})\s+\((?P<tag>[^)]+)\):\s+(?P<body>.+)$", idea)
+        if m_id:
+            hdr_lines, _ = wrapped_card_header_spans(
+                "· ", "accent", m_id.group("tag"), "title", m_id.group("date")[5:], "muted", w, min_gap=1,
+            )
+            body_lines = [[Span("  ", "normal"), Span(wl, "muted")] for wl in wrap_display(m_id.group("body"), max(6, w - 2))]
+            clines = hdr_lines + body_lines
+            d_right = m_id.group("date")
+        else:
+            wrapped = wrap_display(idea, max(6, w - 2))
+            clines = [
+                [Span("· " if i == 0 else "  ", "accent" if i == 0 else "normal"), Span(wl, "normal")]
+                for i, wl in enumerate(wrapped)
+            ]
+            d_right = "status.md"
+        cards.append(
+            Card(
+                category="IDEA",
+                title=idea,
+                lines=clines,
+                inspector_left="IDEA / FOLLOW-UP",
+                inspector_right=d_right,
+                inspector_meta=idea,
+            )
+        )
+
+    return ColumnSection(
+        icon="◌",
+        icon_style="accent",
+        title="IDEAS",
+        right_badge=str(len(snap.status.ideas)),
+        groups=[SectionGroup("", cards)] if cards else [],
+        empty_text="(none)",
+    )
+
+
+def _build_policies_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
+    w = max(12, col_w - 2)
+    cards: list[Card] = []
+    for pol in snap.status.policies:
+        m_pol = re.match(r"^(?P<head>[^:：]{2,60})(?::\s+|：\s*)(?P<body>.+)$", pol)
+        if m_pol:
+            hdr_lines, _ = wrapped_card_header_spans("• ", "accent", m_pol.group("head").strip(), "title", "", "muted", w)
+            body_lines = [[Span("  ", "normal"), Span(wl, "normal")] for wl in wrap_display(m_pol.group("body"), max(6, w - 2))]
+            clines = hdr_lines + body_lines
+            title = m_pol.group("head").strip()
+        else:
+            wrapped = wrap_display(pol, max(6, w - 2))
+            clines = [
+                [Span("• " if i == 0 else "  ", "accent" if i == 0 else "normal"), Span(wl, "normal")]
+                for i, wl in enumerate(wrapped)
+            ]
+            title = pol
+        cards.append(
+            Card(
+                category="POLICY",
+                title=title,
+                lines=clines,
+                inspector_left=f"POLICY · {title}",
+                inspector_right="status.md",
+            )
+        )
+
+    return ColumnSection(
+        icon="◆",
+        icon_style="accent",
+        title="POLICIES",
+        right_badge=str(len(cards)),
+        groups=[SectionGroup("", cards)] if cards else [],
+        empty_text="(no ## Policies entries yet)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# View composition (Views 1..4 for both control and chief)
+# ---------------------------------------------------------------------------
+
+
+def _build_columns_for_view(snap: BoardSnapshot, width: int, view: str) -> tuple[list[list[ColumnSection]], list[int], str]:
+    """Return (columns_sections, col_widths, gutter)."""
+    if view == "board":
+        col_widths, gutter = _column_geometry(width, max_cols=3)
+        n = len(col_widths)
+        if snap.role == "chief":
+            if n == 3:
+                cols = [
+                    [_build_chief_needs_section(snap, col_widths[0])],
+                    [_build_chief_projects_section(snap, col_widths[1])],
+                    [_build_chief_outside_section(snap, col_widths[2]), _build_ideas_section(snap, col_widths[2], limit=4)],
+                ]
+            elif n == 2:
+                cols = [
+                    [_build_chief_needs_section(snap, col_widths[0])],
+                    [
+                        _build_chief_projects_section(snap, col_widths[1]),
+                        _build_chief_outside_section(snap, col_widths[1]),
+                        _build_ideas_section(snap, col_widths[1], limit=3),
+                    ],
+                ]
+            else:
+                cols = [[
+                    _build_chief_needs_section(snap, col_widths[0]),
+                    _build_chief_projects_section(snap, col_widths[0]),
+                    _build_chief_outside_section(snap, col_widths[0]),
+                    _build_ideas_section(snap, col_widths[0], limit=3),
+                ]]
+            return cols, col_widths, gutter
+
+        # control role
+        if n == 3:
+            cols = [
+                [_build_control_needs_section(snap, col_widths[0]), _build_control_progress_section(snap, col_widths[0])],
+                [_build_control_upnext_section(snap, col_widths[1], max_items=8)],
+                [_build_control_landed_section(snap, col_widths[2], limit=5)],
+            ]
+        elif n == 2:
+            cols = [
+                [_build_control_needs_section(snap, col_widths[0]), _build_control_progress_section(snap, col_widths[0])],
+                [_build_control_upnext_section(snap, col_widths[1], max_items=6), _build_control_landed_section(snap, col_widths[1], limit=3)],
+            ]
+        else:
+            cols = [[
+                _build_control_needs_section(snap, col_widths[0]),
+                _build_control_progress_section(snap, col_widths[0]),
+                _build_control_upnext_section(snap, col_widths[0], max_items=6),
+                _build_control_landed_section(snap, col_widths[0], limit=3),
+            ]]
+        return cols, col_widths, gutter
+
+    if view == "roadmap":
+        col_widths, gutter = _column_geometry(width, max_cols=1)
+        w = max(12, col_widths[0] - 2)
+        if snap.role == "chief":
+            cards: list[Card] = []
+            for s in snap.live_sessions:
+                st = s.get("state", "?")
+                host = s.get("host", "?").title()
+                sname = s.get("name", "?")
+                slabel = s.get("label", "")
+                runner = short_runner(s.get("runner", ""))
+                dot = "●" if st == "working" else ("!" if st == "blocked" else "○")
+                dot_style = "alert" if st == "blocked" else ("ok" if st == "working" else "muted")
+                badge = f"{host} · {runner} · {st}"
+                hdr_lines, overflow = wrapped_card_header_spans(
+                    f"{dot} ", dot_style, sname, "title", badge, dot_style, w, min_gap=2,
+                )
+                sub_parts = ([badge] if overflow else []) + ([f"tab: {slabel}"] if slabel and slabel != sname else [])
+                sub_lines = [[Span("  ", "normal"), Span(" · ".join(sub_parts), "muted")]] if sub_parts else []
+                cards.append(
+                    Card(
+                        category="SESSION",
+                        title=sname,
+                        lines=hdr_lines + sub_lines,
+                        inspector_left=f"SESSION · {sname}",
+                        inspector_right=_format_jump_hint(sname, s, host),
+                        inspector_meta=f"Pane: {s.get('pane_id', '')} · Tab: {slabel}",
+                        focus_target=s,
+                    )
+                )
+            sec = ColumnSection(
+                icon="▸",
+                icon_style="accent",
+                title="ALL LIVE SESSIONS",
+                right_badge=str(len(cards)),
+                groups=[SectionGroup("", cards)] if cards else [],
+                empty_text="(no live sessions detected)",
+            )
+            return [[sec]], col_widths, gutter
+
+        # control roadmap
+        groups_ordered: list[SectionGroup] = []
+        grp_items: dict[str, list[QueueItem]] = {}
+        for q in snap.plan_queue:
+            gkey = q.group or "Roadmap"
+            grp_items.setdefault(gkey, []).append(q)
+        for gkey, qlist in grp_items.items():
+            g_done = sum(1 for q in qlist if q.state == "x")
+            g_hdr = f"{gkey}  {progress_bar(g_done, len(qlist), width=8)}"
+            gcards: list[Card] = []
+            for q in qlist:
+                mark = "✓" if q.state == "x" else ("▸" if q.state == "~" else "○")
+                m_style = "ok" if q.state == "x" else ("accent" if q.state == "~" else "muted")
+                t_style = "muted" if q.state == "x" else ("title" if q.state == "~" else "normal")
+                wrapped = wrap_display(q.label, max(6, w - 2))
+                clines = [
+                    [Span(f"{mark} " if i == 0 else "  ", m_style if i == 0 else "normal"), Span(wl, t_style)]
+                    for i, wl in enumerate(wrapped)
+                ]
+                gcards.append(
+                    Card(
+                        category="ROADMAP",
+                        title=q.label,
+                        lines=clines,
+                        inspector_left=f"ROADMAP · {gkey}",
+                        inspector_right="done" if q.state == "x" else ("in progress" if q.state == "~" else "queued"),
+                        inspector_meta=f"Source: {snap.plan_source or 'status.md'}",
+                        is_dense=True,
+                    )
+                )
+            groups_ordered.append(SectionGroup(g_hdr, gcards))
+
+        done_cnt = sum(1 for q in snap.plan_queue if q.state == "x")
+        sec = ColumnSection(
+            icon="◌",
+            icon_style="accent",
+            title=f"FULL ROADMAP ({snap.plan_source or 'none'})",
+            right_badge=f"{done_cnt}/{len(snap.plan_queue)} done" if snap.plan_queue else "0",
+            groups=groups_ordered,
+            empty_text="(no ## Queue or Plan: configured yet)",
+        )
+        return [[sec]], col_widths, gutter
+
+    if view == "archive":
+        col_widths, gutter = _column_geometry(width, max_cols=1)
+        w = max(12, col_widths[0] - 2)
+        cards: list[Card] = []
+        for raw in snap.status.recently_landed:
+            fdate, sdate, sha, slug, summary = parse_landed_item(raw)
+            if slug:
+                hdr_lines, _ = wrapped_card_header_spans("✓ ", "ok", slug, "title", fdate, "muted", w, min_gap=2)
+                body_lines = [[Span("  ", "normal"), Span(wl, "normal")] for wl in wrap_display(summary, max(6, w - 2))]
+                cards.append(
+                    Card(
+                        category="LANDED",
+                        title=slug,
+                        lines=hdr_lines + body_lines,
+                        inspector_left=f"LANDED · {slug}",
+                        inspector_right=" · ".join(x for x in (fdate, sha) if x),
+                        inspector_meta=summary,
+                    )
+                )
+            else:
+                wrapped = wrap_display(raw, max(6, w - 2))
+                cards.append(
+                    Card(
+                        category="LANDED",
+                        title=raw,
+                        lines=[[Span("✓ " if i == 0 else "  ", "ok"), Span(wl, "normal")] for i, wl in enumerate(wrapped)],
+                        inspector_left="LANDED",
+                        inspector_right="status.md",
+                    )
+                )
+        for raw in snap.archive:
+            wrapped = wrap_display(raw, max(6, w - 2))
+            cards.append(
+                Card(
+                    category="ARCHIVE",
+                    title=raw,
+                    lines=[[Span("· " if i == 0 else "  ", "muted"), Span(wl, "muted")] for i, wl in enumerate(wrapped)],
+                    inspector_left="ARCHIVE",
+                    inspector_right="archive.md",
+                )
+            )
+        if not cards:
+            for row in snap.status.closed_work[:20]:
+                txt = f"{row.work} — {row.progress}"
+                wrapped = wrap_display(txt, max(6, w - 2))
+                cards.append(
+                    Card(
+                        category="ARCHIVE",
+                        title=row.work,
+                        lines=[[Span("· " if i == 0 else "  ", "muted"), Span(wl, "muted")] for i, wl in enumerate(wrapped)],
+                        inspector_left=f"CLOSED · {row.work}",
+                        inspector_right="status.md",
+                    )
+                )
+        sec = ColumnSection(
+            icon="✓",
+            icon_style="ok",
+            title="RECENTLY LANDED & ARCHIVE",
+            right_badge=str(len(cards)),
+            groups=[SectionGroup("", cards)] if cards else [],
+            empty_text="(no archived items yet)",
+        )
+        return [[sec]], col_widths, gutter
+
+    # view == "ideas" (Policies + Ideas: 2-column when >= 80 cols)
+    col_widths, gutter = _column_geometry(width, max_cols=2)
+    if len(col_widths) == 2:
+        cols = [
+            [_build_policies_section(snap, col_widths[0])],
+            [_build_ideas_section(snap, col_widths[1], limit=25)],
+        ]
     else:
-        for row in chief_active[:4]:
-            live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
-            st = (live.get("state") if live else row.state) or "idle"
-            lines.append(StyledLine(_box_row(f"● {row.work}  [{st}]  {row.progress}", width), "active" if st == "working" else "normal", focus_target=live))
+        cols = [[
+            _build_policies_section(snap, col_widths[0]),
+            _build_ideas_section(snap, col_widths[0], limit=25),
+        ]]
+    return cols, col_widths, gutter
 
-    # Pinned ideas
-    if snap.status.ideas:
-        lines.append(StyledLine(_box_sep(f"IDEAS / FOLLOW-UPS ({len(snap.status.ideas)})", width), "section"))
-        for idea in snap.status.ideas[:3]:
-            lines.append(StyledLine(_box_row(f"· {idea}", width), "dim"))
 
-    lines.append(StyledLine(_box_bottom("[1]*Portfolio  [2] Sessions  [3] Archive  [4] Ideas  [Enter] jump  [r] refresh", width), "header"))
-    return lines
+def _build_inspector_and_footer(
+    width: int,
+    selected_card: Card | None,
+    show_inspector: bool,
+    status_msg: str = "",
+) -> list[StyledLine]:
+    out: list[StyledLine] = []
+    if show_inspector and selected_card is not None:
+        out.append(StyledLine([Span(" " * width, "normal")]))
+        out.append(StyledLine([Span("─" * width, "hairline")]))
+        right_style = "accent" if selected_card.inspector_right.startswith("⏎") else "muted"
+        l1 = lr_spans(
+            [Span(selected_card.inspector_left, "title")],
+            [Span(selected_card.inspector_right, right_style)] if selected_card.inspector_right else [],
+            width - 2,
+            min_gap=1,
+        )
+        out.append(StyledLine([Span(" ", "normal"), *l1, Span(" ", "normal")]))
+        if selected_card.inspector_meta:
+            for ml in wrap_display(selected_card.inspector_meta, width - 2, max_lines=2):
+                out.append(StyledLine([Span(" ", "normal"), *pad_spans([Span(ml, "muted")], width - 2), Span(" ", "normal")]))
+    out.append(StyledLine([Span("─" * width, "hairline")]))
+    default_footer = (
+        "h/l col · j/k card · Enter jump · d info · 1-4 view · r refresh · ? help · q quit"
+        if width >= 84
+        else "h/l · j/k · Enter jump · d info · 1-4 · r · ? help · q"
+    )
+    footer_txt = status_msg if status_msg else default_footer
+    footer_style = "accent" if status_msg else "muted"
+    out.append(StyledLine([Span(" ", "normal"), *pad_spans([Span(footer_txt, footer_style)], width - 2), Span(" ", "normal")]))
+    return out
+
+
+def _render_help_overlay(base_lines: list[StyledLine], width: int, height: int) -> list[StyledLine]:
+    help_rows = [
+        ("KEYBOARD SHORTCUTS", "title"),
+        ("", "normal"),
+        ("h / l  or  ← / → / Tab    Switch Kanban column", "normal"),
+        ("j / k  or  ↑ / ↓          Move card / scroll column", "normal"),
+        ("Enter                     Focus target Rex/Herdr tab (⏎)", "normal"),
+        ("d                         Toggle bottom info bar", "normal"),
+        ("1 - 4                     Switch view tab", "normal"),
+        ("r                         Force refresh (git/files/hosts)", "normal"),
+        ("?                         Toggle this help", "normal"),
+        ("q                         Quit board", "normal"),
+        ("", "normal"),
+        ("Press any key to close", "muted"),
+    ]
+    box_w = min(width - 4, 62)
+    box_h = len(help_rows) + 2
+    if box_w < 24 or height < box_h + 2:
+        return base_lines
+
+    out = list(base_lines)
+    while len(out) < height:
+        out.append(StyledLine([Span(" " * width, "normal")]))
+
+    top_y = max(0, (height - box_h) // 2)
+    left_x = max(0, (width - box_w) // 2)
+
+    box_lines: list[list[Span]] = [[Span("┌" + "─" * (box_w - 2) + "┐", "accent")]]
+    for txt, st in help_rows:
+        inner = pad_spans([Span(txt, st)], box_w - 4)
+        box_lines.append([Span("│ ", "accent"), *inner, Span(" │", "accent")])
+    box_lines.append([Span("└" + "─" * (box_w - 2) + "┘", "accent")])
+
+    for i, bspans in enumerate(box_lines):
+        y = top_y + i
+        if y >= len(out):
+            break
+        line_sp: list[Span] = []
+        if left_x > 0:
+            line_sp.append(Span(" " * left_x, "normal"))
+        line_sp.extend(bspans)
+        out[y] = StyledLine(pad_spans(line_sp, width))
+    return out
+
+
+@dataclass
+class FrameRender:
+    lines: list[StyledLine]
+    col_card_counts: list[int]
+    focus_col: int
+    focus_idx: int
+    selected_card: Card | None
+    col_scrolls: list[int]
+
+
+def render_board_frame(
+    snap: BoardSnapshot,
+    width: int,
+    view: str = "board",
+    *,
+    height: int = 0,
+    focus_col: int = 0,
+    focus_idx: int = 0,
+    col_scrolls: list[int] | None = None,
+    show_inspector: bool = True,
+    status_msg: str = "",
+    show_help: bool = False,
+) -> FrameRender:
+    width = max(56, width)
+    cols_sections, col_widths, gutter = _build_columns_for_view(snap, width, view)
+    n_cols = len(cols_sections)
+
+    # First pass to count cards per column and clamp focus cleanly
+    probe_cols = [
+        _render_column_sections(cols_sections[ci], col_widths[ci], ci, -1, -1)
+        for ci in range(n_cols)
+    ]
+    counts = [len(pc.card_spans) for pc in probe_cols]
+    non_empty = [ci for ci, c in enumerate(counts) if c > 0]
+    if non_empty:
+        if focus_col < 0 or focus_col >= n_cols or counts[focus_col] == 0:
+            focus_col = non_empty[0]
+        focus_idx = max(0, min(focus_idx, counts[focus_col] - 1))
+    else:
+        focus_col = 0
+        focus_idx = 0
+
+    rendered_cols = [
+        _render_column_sections(cols_sections[ci], col_widths[ci], ci, focus_col, focus_idx)
+        for ci in range(n_cols)
+    ]
+
+    selected_card: Card | None = None
+    if 0 <= focus_col < n_cols and rendered_cols[focus_col].card_spans:
+        _, _, selected_card = rendered_cols[focus_col].card_spans[focus_idx]
+
+    header_lines = _render_header(snap, width, view)
+    footer_lines = _build_inspector_and_footer(width, selected_card, show_inspector, status_msg=status_msg)
+
+    scrolls = list(col_scrolls[:n_cols]) if col_scrolls else []
+    while len(scrolls) < n_cols:
+        scrolls.append(0)
+
+    if height > 0:
+        body_h = max(3, height - len(header_lines) - len(footer_lines))
+    else:
+        body_h = max((len(rc.rows) for rc in rendered_cols), default=1)
+
+    # Per-column independent scrolling + keep focused card visible
+    sliced_cols: list[list[list[Span]]] = []
+    for ci, rc in enumerate(rendered_cols):
+        tot = len(rc.rows)
+        max_sc = max(0, tot - body_h)
+        sc = max(0, min(scrolls[ci], max_sc))
+        if ci == focus_col and rc.card_spans and tot > body_h:
+            st_r, en_r, _ = rc.card_spans[focus_idx]
+            if st_r < sc:
+                sc = max(0, st_r - 1)
+            elif en_r > sc + body_h:
+                if (en_r - st_r) >= body_h:
+                    sc = st_r
+                else:
+                    sc = min(max_sc, en_r - body_h + 1)
+            sc = max(0, min(sc, max_sc))
+        scrolls[ci] = sc
+
+        if tot <= body_h:
+            chunk = list(rc.rows)
+        else:
+            has_top = sc > 0
+            has_bot = (sc + body_h) < tot
+            avail = body_h - (1 if has_top else 0) - (1 if has_bot else 0)
+            avail = max(1, avail)
+            body_slice = list(rc.rows[sc : sc + avail])
+            chunk = []
+            if has_top:
+                chunk.append(pad_spans([Span(f"  ▲ {sc} lines above", "muted")], rc.width))
+            chunk.extend(body_slice)
+            if has_bot:
+                rem = max(0, tot - (sc + avail))
+                chunk.append(pad_spans([Span(f"  ▼ {rem} lines below", "muted")], rc.width))
+        sliced_cols.append(chunk)
+
+    out_lines: list[StyledLine] = list(header_lines)
+    gutter_span = [Span(gutter, "hairline")] if gutter else []
+    actual_body_h = body_h if height > 0 else max((len(sc) for sc in sliced_cols), default=0)
+    for r in range(actual_body_h):
+        row_spans: list[Span] = [Span(" ", "normal")]
+        for ci in range(n_cols):
+            if ci > 0 and gutter_span:
+                row_spans.extend(gutter_span)
+            if r < len(sliced_cols[ci]):
+                row_spans.extend(sliced_cols[ci][r])
+            else:
+                row_spans.append(Span(" " * col_widths[ci], "normal"))
+        row_spans.append(Span(" ", "normal"))
+        out_lines.append(StyledLine(pad_spans(row_spans, width)))
+
+    out_lines.extend(footer_lines)
+
+    if show_help:
+        out_lines = _render_help_overlay(out_lines, width, height if height > 0 else len(out_lines))
+
+    return FrameRender(
+        lines=out_lines,
+        col_card_counts=counts,
+        focus_col=focus_col,
+        focus_idx=focus_idx,
+        selected_card=selected_card,
+        col_scrolls=scrolls,
+    )
+
+
+def render_board_lines(
+    snap: BoardSnapshot,
+    width: int,
+    view: str = "board",
+    *,
+    height: int = 0,
+    focus_col: int = 0,
+    focus_idx: int = 0,
+    show_inspector: bool = True,
+) -> list[StyledLine]:
+    frame = render_board_frame(
+        snap,
+        width,
+        view=view,
+        height=height,
+        focus_col=focus_col,
+        focus_idx=focus_idx,
+        show_inspector=show_inspector,
+    )
+    return frame.lines
 
 
 # ---------------------------------------------------------------------------
@@ -1373,21 +2656,23 @@ def _watch_targets(snap: BoardSnapshot) -> list[Path]:
 
 
 # ---------------------------------------------------------------------------
-# Interactive curses loop
+# Interactive curses loop (256-color theme-safe palette + 2D navigation)
 # ---------------------------------------------------------------------------
 
 
-def _focus_session(target: dict[str, str]) -> None:
+def _focus_session(target: dict[str, str]) -> tuple[bool, str]:
     host = target.get("host", "")
     name = target.get("pane_id") or target.get("name") or ""
     ws = target.get("workspace_id", "")
+    label = target.get("label") or target.get("name") or name
     if not name:
-        return
+        return False, "No live session for this card"
     try:
         backend = lib.get_backend(host or "auto")
         backend.focus(target=name, workspace_id=ws)
-    except Exception:
-        pass
+        return True, f"Focused {label}"
+    except Exception as exc:
+        return False, f"Focus failed: {exc}"
 
 
 def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
@@ -1396,43 +2681,61 @@ def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
         stdscr.nodelay(True)
         stdscr.keypad(True)
         has_colors = curses.has_colors()
+        use_256 = False
         if has_colors:
             curses.start_color()
             curses.use_default_colors()
-            curses.init_pair(1, curses.COLOR_CYAN, -1)     # header
-            curses.init_pair(2, curses.COLOR_BLUE, -1)     # section
-            curses.init_pair(3, curses.COLOR_RED, -1)      # alert
-            curses.init_pair(4, curses.COLOR_GREEN, -1)    # ok / active
-            curses.init_pair(5, curses.COLOR_YELLOW, -1)   # warn
-            curses.init_pair(6, curses.COLOR_WHITE, -1)    # normal
-
-        def _attr(style: str, selected: bool) -> int:
-            a = curses.A_NORMAL
-            if has_colors:
-                if style == "header":
-                    a = curses.color_pair(1) | curses.A_BOLD
-                elif style == "section":
-                    a = curses.color_pair(2) | curses.A_BOLD
-                elif style == "alert":
-                    a = curses.color_pair(3) | curses.A_BOLD
-                elif style in ("ok", "active"):
-                    a = curses.color_pair(4) | (curses.A_BOLD if style == "active" else 0)
-                elif style == "warn":
-                    a = curses.color_pair(5) | curses.A_BOLD
-                elif style == "dim":
-                    a = curses.A_DIM
+            use_256 = getattr(curses, "COLORS", 8) >= 256
+            if use_256:
+                curses.init_pair(1, 75, -1)   # accent (sky cyan)
+                curses.init_pair(2, 203, -1)  # alert (soft coral red)
+                curses.init_pair(3, 114, -1)  # ok (calm green)
+                curses.init_pair(4, 215, -1)  # warn (amber)
+                curses.init_pair(5, 245, -1)  # muted (readable gray)
+                curses.init_pair(6, 240, -1)  # hairline (subtle gray)
+                curses.init_pair(7, 110, -1)  # group (steel blue)
             else:
-                if style in ("header", "section", "alert", "active"):
-                    a = curses.A_BOLD
-                elif style == "dim":
-                    a = curses.A_DIM
-            if selected:
-                a |= curses.A_REVERSE
-            return a
+                curses.init_pair(1, curses.COLOR_CYAN, -1)
+                curses.init_pair(2, curses.COLOR_RED, -1)
+                curses.init_pair(3, curses.COLOR_GREEN, -1)
+                curses.init_pair(4, curses.COLOR_YELLOW, -1)
+                curses.init_pair(5, -1, -1)
+                curses.init_pair(6, -1, -1)
+                curses.init_pair(7, curses.COLOR_BLUE, -1)
+
+        def _attr(style: str) -> int:
+            if not has_colors:
+                if style in ("title", "accent", "alert", "warn"):
+                    return curses.A_BOLD
+                if style in ("muted", "hairline"):
+                    return curses.A_DIM
+                return curses.A_NORMAL
+            if style == "title":
+                return curses.A_BOLD
+            if style == "accent":
+                return curses.color_pair(1) | curses.A_BOLD
+            if style == "alert":
+                return curses.color_pair(2) | curses.A_BOLD
+            if style == "ok":
+                return curses.color_pair(3)
+            if style == "warn":
+                return curses.color_pair(4) | curses.A_BOLD
+            if style == "muted":
+                return curses.color_pair(5) if use_256 else curses.A_DIM
+            if style == "hairline":
+                return curses.color_pair(6) if use_256 else curses.A_DIM
+            if style == "group":
+                return curses.color_pair(7) | curses.A_BOLD
+            return curses.A_NORMAL
 
         view = args.view
-        scroll = 0
-        sel_idx = 0
+        focus_col = 0
+        focus_idx = 0
+        col_scrolls: list[int] = [0, 0, 0]
+        show_inspector = not args.no_inspector
+        show_help = False
+        status_msg = ""
+        status_until = 0.0
         last_disk_at = 0.0
         cached_disk = ""
         last_refresh = 0.0
@@ -1441,7 +2744,6 @@ def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
         dirty = True
 
         try:
-            # Announce pane title via OSC 0 so Herdr terminal_title_stripped identifies the board
             try:
                 sys.stdout.write(f"\033]0;{lib.BOARD_PANE_LABEL}\007")
                 sys.stdout.flush()
@@ -1450,8 +2752,10 @@ def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
 
             while True:
                 now = time.monotonic()
+                if status_msg and now >= status_until:
+                    status_msg = ""
+
                 if snap is None or dirty or (now - last_refresh) >= args.interval or (watcher and watcher.changed(0.0)):
-                    # Release watcher FDs BEFORE spawning git/host subprocesses
                     if watcher is not None:
                         watcher.close()
                         watcher = None
@@ -1469,68 +2773,95 @@ def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
                     watcher = DirWatcher(_watch_targets(snap))
 
                 max_y, max_x = stdscr.getmaxyx()
-                lines = render_board_lines(snap, max(56, max_x - 1), view=view)
-                jumpable = [i for i, ln in enumerate(lines) if ln.focus_target is not None]
-                if jumpable:
-                    sel_idx = max(0, min(sel_idx, len(jumpable) - 1))
-                    selected_line_idx = jumpable[sel_idx]
-                else:
-                    selected_line_idx = -1
-
-                max_scroll = max(0, len(lines) - max_y)
-                scroll = max(0, min(scroll, max_scroll))
+                render_w = max(56, max_x - 1)
+                frame = render_board_frame(
+                    snap,
+                    render_w,
+                    view=view,
+                    height=max_y,
+                    focus_col=focus_col,
+                    focus_idx=focus_idx,
+                    col_scrolls=col_scrolls,
+                    show_inspector=show_inspector,
+                    status_msg=status_msg,
+                    show_help=show_help,
+                )
+                focus_col = frame.focus_col
+                focus_idx = frame.focus_idx
+                col_scrolls = frame.col_scrolls
 
                 stdscr.erase()
-                for row_i in range(max_y):
-                    line_i = scroll + row_i
-                    if line_i >= len(lines):
-                        break
-                    ln = lines[line_i]
-                    txt = truncate_display(ln.text, max(1, max_x - 1))
-                    try:
-                        stdscr.addstr(row_i, 0, txt, _attr(ln.style, line_i == selected_line_idx))
-                    except curses.error:
-                        pass
+                for row_i in range(min(max_y, len(frame.lines))):
+                    ln = frame.lines[row_i]
+                    col_x = 0
+                    for sp in ln.spans:
+                        if not sp.text or col_x >= max_x - 1:
+                            continue
+                        avail = (max_x - 1) - col_x
+                        piece = truncate_display(sp.text, avail) if display_width(sp.text) > avail else sp.text
+                        try:
+                            stdscr.addstr(row_i, col_x, piece, _attr(sp.style))
+                        except curses.error:
+                            pass
+                        col_x += display_width(piece)
                 stdscr.refresh()
 
                 ch = stdscr.getch()
                 if ch == -1:
                     time.sleep(0.12)
                     continue
+
+                if show_help:
+                    show_help = False
+                    continue
+
                 if ch in (ord("q"), ord("Q")):
                     return 0
-                if ch in (ord("r"), ord("R")):
+                if ch == ord("?"):
+                    show_help = True
+                elif ch in (ord("d"), ord("D")):
+                    show_inspector = not show_inspector
+                elif ch in (ord("r"), ord("R")):
                     last_disk_at = 0.0
                     dirty = True
-                elif ch == ord("1"):
-                    view = "board"
-                    scroll = 0
-                    sel_idx = 0
-                elif ch == ord("2"):
-                    view = "roadmap"
-                    scroll = 0
-                    sel_idx = 0
-                elif ch == ord("3"):
-                    view = "archive"
-                    scroll = 0
-                    sel_idx = 0
-                elif ch == ord("4"):
-                    view = "ideas"
-                    scroll = 0
-                    sel_idx = 0
+                    status_msg = "Refreshed"
+                    status_until = now + 1.5
+                elif ch in (ord("1"), ord("2"), ord("3"), ord("4")):
+                    view_map = {ord("1"): "board", ord("2"): "roadmap", ord("3"): "archive", ord("4"): "ideas"}
+                    view = view_map[ch]
+                    focus_col = 0
+                    focus_idx = 0
+                    col_scrolls = [0, 0, 0]
                 elif ch in (ord("j"), curses.KEY_DOWN):
-                    if jumpable and sel_idx + 1 < len(jumpable):
-                        sel_idx += 1
-                    elif scroll < max_scroll:
-                        scroll += 1
+                    cnt = frame.col_card_counts[focus_col] if focus_col < len(frame.col_card_counts) else 0
+                    if cnt > 0 and focus_idx + 1 < cnt:
+                        focus_idx += 1
+                    else:
+                        col_scrolls[focus_col] = col_scrolls[focus_col] + 1
                 elif ch in (ord("k"), curses.KEY_UP):
-                    if jumpable and sel_idx > 0:
-                        sel_idx -= 1
-                    elif scroll > 0:
-                        scroll -= 1
+                    if focus_idx > 0:
+                        focus_idx -= 1
+                    elif focus_col < len(col_scrolls) and col_scrolls[focus_col] > 0:
+                        col_scrolls[focus_col] = col_scrolls[focus_col] - 1
+                elif ch in (ord("l"), curses.KEY_RIGHT, 9):  # Tab
+                    non_empty = [ci for ci, c in enumerate(frame.col_card_counts) if c > 0]
+                    if len(non_empty) > 1 and focus_col in non_empty:
+                        nxt = non_empty[(non_empty.index(focus_col) + 1) % len(non_empty)]
+                        focus_col = nxt
+                        focus_idx = min(focus_idx, frame.col_card_counts[nxt] - 1)
+                elif ch in (ord("h"), curses.KEY_LEFT, curses.KEY_BTAB):
+                    non_empty = [ci for ci, c in enumerate(frame.col_card_counts) if c > 0]
+                    if len(non_empty) > 1 and focus_col in non_empty:
+                        prv = non_empty[(non_empty.index(focus_col) - 1) % len(non_empty)]
+                        focus_col = prv
+                        focus_idx = min(focus_idx, frame.col_card_counts[prv] - 1)
                 elif ch in (10, 13, curses.KEY_ENTER):
-                    if selected_line_idx >= 0 and lines[selected_line_idx].focus_target:
-                        _focus_session(lines[selected_line_idx].focus_target or {})
+                    if frame.selected_card and frame.selected_card.focus_target:
+                        _, msg = _focus_session(frame.selected_card.focus_target)
+                    else:
+                        msg = "No live session for this card"
+                    status_msg = msg
+                    status_until = now + 2.5
                 elif ch == curses.KEY_RESIZE:
                     pass
         finally:
@@ -1548,13 +2879,15 @@ def run_curses(args: argparse.Namespace, cwd: Path, role: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bstack-board",
-        description="Companion Kanban/Dashboard pane for bstack-control (control & chief).",
+        description="Companion multi-column Kanban/Dashboard pane for bstack-control (control & chief).",
     )
     p.add_argument("--role", choices=("auto", "control", "chief"), default="auto")
     p.add_argument("--cwd", default=os.getcwd(), help="Coordinator workspace directory (default: cwd)")
     p.add_argument("--view", choices=("board", "roadmap", "archive", "ideas"), default="board")
     p.add_argument("--once", action="store_true", help="Render one snapshot to stdout and exit")
     p.add_argument("--cols", type=int, default=0, help="Override column width for --once")
+    p.add_argument("--height", type=int, default=0, help="Optional fixed viewport height for --once (0 = full)")
+    p.add_argument("--no-inspector", action="store_true", help="Hide bottom context inspector bar by default")
     p.add_argument("--interval", type=float, default=8.0, help="Periodic git/host refresh interval in seconds (default: 8)")
     p.add_argument("--no-host-probe", action="store_true", help="Skip querying live Rex/Herdr sessions")
     return p
@@ -1570,7 +2903,14 @@ def main(argv: list[str]) -> int:
     if args.once or not sys.stdout.isatty():
         cols = args.cols or shutil.get_terminal_size(fallback=(108, 40)).columns
         snap = collect_snapshot(cwd=cwd, role=role, probe_hosts=not args.no_host_probe)
-        for ln in render_board_lines(snap, cols, view=args.view):
+        lines = render_board_lines(
+            snap,
+            cols,
+            view=args.view,
+            height=max(0, args.height),
+            show_inspector=not args.no_inspector,
+        )
+        for ln in lines:
             print(ln.text)
         return 0
 

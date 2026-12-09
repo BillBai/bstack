@@ -328,6 +328,183 @@ class TestBstackBoard(unittest.TestCase):
             self.assertIn("PROJ BOARD", res.stdout)
             self.assertIn("First task", res.stdout)
 
+    def test_wrap_display_cjk_english_zero_truncation(self) -> None:
+        text = "已提交 772ad70c，等待老板确认是否启动 pre-landing 全量 CI 验证流程。"
+        wrapped = board.wrap_display(text, 22)
+        self.assertGreater(len(wrapped), 1)
+        for ln in wrapped:
+            self.assertLessEqual(board.display_width(ln), 22)
+            self.assertFalse(ln.startswith(("，", "。", "、")), f"leading CJK punct: {ln!r}")
+            self.assertNotIn("…", ln)
+        joined = "".join(ln.replace(" ", "") for ln in wrapped)
+        self.assertEqual(joined, text.replace(" ", ""))
+
+    def test_parse_needs_item_strips_prefix_handles_colon_in_parens_and_matches_session(self) -> None:
+        sessions = [
+            {
+                "host": "rex",
+                "name": "work-m1-side-7-ci-release-devche",
+                "label": "work:m1-side-7-ci-release-devchecks",
+                "runner": "antigravity",
+                "state": "done",
+                "pane_id": "block:b7",
+                "workspace_id": "s1",
+            }
+        ]
+        raw = (
+            "work-m1-side-7-ci-release-devche (Rex tab work:m1-side-7-ci-release-devchecks): "
+            "round 1 review complete; confirm full CI gate."
+        )
+        title, body, tgt = board.parse_needs_item(raw, sessions, workspace_id="s1")
+        self.assertEqual(title, "m1-side-7-ci-release-devchecks")
+        self.assertEqual(body, "Round 1 review complete; confirm full CI gate.")
+        self.assertIsNotNone(tgt)
+        self.assertEqual(tgt["pane_id"], "block:b7")
+
+        # Prose-sentence head without tab hint stays readable
+        t2, b2, tgt2 = board.parse_needs_item(
+            "Pick the next active change from OCS master (6fca6d6e): recommended rfix-unzip.",
+            sessions,
+        )
+        self.assertEqual(t2, "Pick the next active change from OCS master")
+        self.assertEqual(b2, "Recommended rfix-unzip.")
+        self.assertIsNone(tgt2)
+
+    def test_scan_worktree_tickets_exact_dir_lock_and_multiline_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "m1-i5-objc-cpp-hotfix-skeleton"
+            # Exact slug directory exists with only grill.md (no spec.md yet)
+            (wt / "work-docs" / "m1-i5-objc-cpp-hotfix-skeleton").mkdir(parents=True)
+            (wt / "work-docs" / "m1-i5-objc-cpp-hotfix-skeleton" / "grill.md").write_text("# Grill\n", encoding="utf-8")
+            # Historical landed sibling sharing tokens 'objc' and 'cpp'
+            old = wt / "work-docs" / "cpp-objc-fixtures"
+            (old / "tickets").mkdir(parents=True)
+            (old / "spec.md").write_text(
+                "# Old\n\n**Status:** landed\n**Stage:** landed. Old change.\n",
+                encoding="utf-8",
+            )
+            (old / "tickets" / "01.md").write_text("**Status:** done\n", encoding="utf-8")
+
+            st, sg, dn, tot, ch_dir = board.scan_worktree_tickets(
+                wt, slug_hint="m1-i5-objc-cpp-hotfix-skeleton-feat/m1-i5-objc-cpp-hotfix-skeleton"
+            )
+            self.assertEqual((st, sg, dn, tot), ("", "", 0, 0))
+            self.assertEqual(ch_dir, wt / "work-docs" / "m1-i5-objc-cpp-hotfix-skeleton")
+
+            # Multi-line wrapped Stage paragraph extracts concise first sentence cleanly
+            (wt / "work-docs" / "m1-i5-objc-cpp-hotfix-skeleton" / "spec.md").write_text(
+                "# Spec\n\n**Status:** draft\n**Stage:** spec design review. Round 1 with Codex\nwhich the owner is reviewing.\n",
+                encoding="utf-8",
+            )
+            st2, sg2, _, _, _ = board.scan_worktree_tickets(
+                wt, slug_hint="m1-i5-objc-cpp-hotfix-skeleton-feat/m1-i5-objc-cpp-hotfix-skeleton"
+            )
+            self.assertEqual(st2, "draft")
+            self.assertEqual(sg2, "spec design review")
+
+    def test_kanban_breakpoints_zero_truncation_scroll_and_help_overlay(self) -> None:
+        long_q = (
+            "Round 1 code review complete (772ad70c, doc blocker fixed); waiting on your disposition "
+            "of 3 non-blocking suggestions and approval to run the pre-landing full CI gate."
+        )
+        snap = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/demo_workspace"),
+            collected_at="12:34",
+            disk="200 GB Finder / 100Gi df",
+            status=board.StatusDoc(
+                title="Status: demo",
+                host="rex",
+                default_runner="claude/opus/high",
+                needs_you=[f"work-demo-a (Rex tab work:demo-a): {long_q}"],
+                active_work=[
+                    board.WorkRow(
+                        work="demo-a",
+                        branch="feat/demo-a",
+                        session="work-demo-a",
+                        stage="Pre-review gate",
+                        state="waiting",
+                        progress="Implemented fixture round and passed light CI; waiting on owner.",
+                    )
+                ],
+                recently_landed=[
+                    "2026-12-09 5051d489 prev-change — Full summary with CI #606 and zero failures."
+                ],
+                policies=["Review cap: never waive the 2-round hard cap on design or code review."],
+                ideas=["2026-12-09 (demo): Evaluate remote test fleet integration."],
+            ),
+            archive=["2026-12-01 `00001111` `bootstrap` — Initial repo setup"],
+            live_sessions=[
+                {
+                    "host": "rex",
+                    "name": "work-demo-a",
+                    "label": "work:demo-a",
+                    "runner": "antigravity",
+                    "state": "done",
+                    "pane_id": "block:b1",
+                }
+            ],
+            repos=[board.RepoInfo(name="demo", path=Path("/tmp/demo_workspace/demo"), branch="main", head_sha="5051d489")],
+            worktrees=[
+                board.WorktreeInfo(
+                    repo="demo",
+                    path=Path("/tmp/demo_workspace/worktrees/demo/demo-a"),
+                    branch="feat/demo-a",
+                    head_sha="5051d489",
+                    commits_ahead=0,
+                    last_commit_age="14d ago",
+                    last_commit_subject="unrelated parent commit on main",
+                )
+            ],
+            plan_queue=[
+                board.QueueItem("x", "Step 1: done", group="M1 Main Line"),
+                board.QueueItem("~", "Step 2: Objective-C & C++ hot-fix skeleton full title", group="M1 Main Line"),
+                board.QueueItem(" ", "Step 3: Swift hot-fix skeleton and full test suite", group="M1 Main Line"),
+            ],
+            plan_source="status.md",
+        )
+
+        # Verify 1-col (72), 2-col (100, 120), 3-col (150) exact widths + zero text truncation
+        for w in (72, 100, 120, 150):
+            frame = board.render_board_frame(snap, w, view="board")
+            full_text = "\n".join(ln.text for ln in frame.lines)
+            for ln in frame.lines:
+                self.assertEqual(board.display_width(ln.text), w, f"width={w}: {ln.text!r}")
+            # Full NEEDS YOU question and full UP NEXT text must appear without truncation
+            self.assertIn("pre-landing", full_text)
+            self.assertIn("CI gate.", full_text)
+            self.assertIn("Swift hot-fix", full_text)
+            self.assertIn("test suite", full_text)
+            self.assertEqual(sum(ln.text.count("…") - ln.text.count("/…") for ln in frame.lines), 0)
+            self.assertIn("base 5051d489", full_text)
+            self.assertNotIn("unrelated parent commit on main", full_text)
+            # Needs You item resolved live jump target
+            self.assertIsNotNone(frame.selected_card)
+            self.assertIsNotNone(frame.selected_card.focus_target)
+            self.assertEqual(frame.selected_card.focus_target["pane_id"], "block:b1")
+
+        # 2-col (100) has 2 columns; 3-col (150) has 3 columns; 1-col (72) has 1 column
+        self.assertEqual(len(board.render_board_frame(snap, 72, view="board").col_card_counts), 1)
+        self.assertEqual(len(board.render_board_frame(snap, 100, view="board").col_card_counts), 2)
+        self.assertEqual(len(board.render_board_frame(snap, 150, view="board").col_card_counts), 3)
+
+        # Fixed short viewport clips independently with scroll hint and exact line widths
+        short_frame = board.render_board_frame(snap, 100, view="board", height=16, show_help=True)
+        self.assertEqual(len(short_frame.lines), 16)
+        for ln in short_frame.lines:
+            self.assertEqual(board.display_width(ln.text), 100)
+        self.assertIn("KEYBOARD SHORTCUTS", "\n".join(ln.text for ln in short_frame.lines))
+
+    def test_discover_managed_repos_prefers_checkout_and_workspace_stem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "raven_workspace"
+            for name in ("llvmm", "raven-ohos", "z-extra"):
+                (ws / name / ".git").mkdir(parents=True)
+            ordered = board.discover_managed_repos(ws)
+            self.assertEqual([p.name for p in ordered], ["raven-ohos", "llvmm", "z-extra"])
+            pref = board.discover_managed_repos(ws, preferred=ws / "z-extra")
+            self.assertEqual(pref[0].name, "z-extra")
+
 
 if __name__ == "__main__":
     unittest.main()
