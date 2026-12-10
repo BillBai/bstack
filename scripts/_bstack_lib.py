@@ -2224,15 +2224,43 @@ class RexBackend:
         _run([self.bin, "block", "close", *s_args, resolved["block_id"]])
         return {"host": "rex", "closed": resolved["block_id"]}
 
+    def _select_session_in_client(self, session_id: str, window_id: str = "") -> tuple[bool, str]:
+        """Ask the connected Rex GUI client to show (session_id, window_id) via Remote Control."""
+        if not session_id:
+            return False, ""
+        cmd = [self.bin, "--autostart=false", "do", "session.select", f"session_id={session_id}"]
+        if window_id:
+            cmd.append(f"window_id={window_id}")
+        res = _run(cmd, check=False, timeout_s=3.0)
+        if res.returncode == 0:
+            return True, ""
+        detail = (res.stderr or res.stdout).strip()
+        if "not accepting actions" in detail.lower() or "remote control" in detail.lower():
+            return False, "Enable Rex Settings > General > Remote Control for cross-session jump"
+        return False, detail
+
     def focus(self, *, target: str, workspace_id: str = "") -> dict[str, str]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
-        s_args = self._session_arg(resolved["session_id"])
-        if resolved["window_id"]:
-            _run([self.bin, "window", "focus", *s_args, resolved["window_id"]])
-        if resolved["block_id"]:
-            _run([self.bin, "block", "focus", *s_args, resolved["block_id"]], check=False)
-        return {"host": "rex", "focused": resolved["window_id"] or resolved["block_id"]}
+        target_sid = resolved["session_id"]
+        target_wid = resolved["window_id"]
+        target_bid = resolved["block_id"]
+        s_args = self._session_arg(target_sid)
+        if target_wid:
+            _run([self.bin, "window", "focus", *s_args, target_wid])
+        if target_bid:
+            _run([self.bin, "block", "focus", *s_args, target_bid], check=False)
+
+        out: dict[str, str] = {"host": "rex", "focused": target_wid or target_bid}
+        if target_sid:
+            cur_sid = self.detect().workspace_id if self.env.get("REX_BLOCK") else ""
+            is_cross_session = bool(cur_sid and cur_sid != target_sid)
+            switched, err = self._select_session_in_client(target_sid, target_wid)
+            if switched:
+                out["client_switched"] = "true"
+            elif is_cross_session and err:
+                out["note"] = err
+        return out
 
     def _find_board_in_window_with_view(
         self,

@@ -2669,7 +2669,9 @@ def _focus_session(target: dict[str, str]) -> tuple[bool, str]:
         return False, "No live session for this card"
     try:
         backend = lib.get_backend(host or "auto")
-        backend.focus(target=name, workspace_id=ws)
+        res = backend.focus(target=name, workspace_id=ws)
+        if isinstance(res, dict) and res.get("note"):
+            return False, str(res["note"])
         return True, f"Focused {label}"
     except Exception as exc:
         return False, f"Focus failed: {exc}"

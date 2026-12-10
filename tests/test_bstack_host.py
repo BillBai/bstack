@@ -1397,6 +1397,58 @@ class TestBstackHost(unittest.TestCase):
             self.assertEqual(d5["cols"], 0)
             self.assertEqual(d5["cols_source"], "unknown")
 
+    def test_rex_focus_invokes_client_session_select_and_reports_remote_control_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mode_file = tmp_path / "mode.txt"
+            log_file = tmp_path / "rex.log"
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"mode = Path({str(mode_file)!r}).read_text().strip()\n"
+                f"lf = Path({str(log_file)!r})\n"
+                "raw_args = sys.argv[1:]\n"
+                "with lf.open('a') as fh: fh.write(json.dumps(raw_args) + '\\n')\n"
+                "args = [a for a in raw_args if not a.startswith('--autostart')]\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:chief', 'window_id': 'window:w_chief', 'block_id': 'block:b_chief'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:tater', 'windows': [{'window_id': 'window:w_work', "
+                "'label': 'work:feat', 'focused_block_id': 'block:b_work', "
+                "'layers': [{'blocks': [{'block_id': 'block:b_work', 'label': 'work-feat'}]}]}]}))\n"
+                "elif args[:2] == ['do', 'session.select']:\n"
+                "    if mode == 'blocked':\n"
+                "        print('Error: Rex.app is not accepting actions. Turn on Remote Control in its Settings under General.', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    print('null')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {"REX_BLOCK": "block:b_chief", "REX_BIN": str(mock_rex)}
+
+            # With Remote Control enabled: switches client session + window
+            mode_file.write_text("ok", encoding="utf-8")
+            r_ok = self.run_host(["focus", "block:b_work", "--session", "session:tater", "--json"], env)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            d_ok = json.loads(r_ok.stdout)
+            self.assertEqual(d_ok["focused"], "window:w_work")
+            self.assertEqual(d_ok["client_switched"], "true")
+            self.assertNotIn("note", d_ok)
+            calls = [json.loads(l) for l in log_file.read_text().splitlines()]
+            do_call = next(c for c in calls if "session.select" in c)
+            self.assertIn("session_id=session:tater", do_call)
+            self.assertIn("window_id=window:w_work", do_call)
+
+            # With Remote Control disabled on cross-session jump: surfaces clear actionable note
+            mode_file.write_text("blocked", encoding="utf-8")
+            r_blk = self.run_host(["focus", "block:b_work", "--session", "session:tater", "--json"], env)
+            self.assertEqual(r_blk.returncode, 0, r_blk.stderr)
+            d_blk = json.loads(r_blk.stdout)
+            self.assertIn("Remote Control", d_blk.get("note", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
