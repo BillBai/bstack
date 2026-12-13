@@ -39,7 +39,7 @@ Only Claude has an XL tier (`Fable`); all other families start at Large. Replace
 | Family | Tier | Current version | Runner / provider model ID | Effort syntax |
 | --- | --- | --- | --- | --- |
 | Claude | XL / Large / Medium / Small | Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 / Haiku 5.5 | `claude`: `fable` / `opus` / `sonnet` / `haiku`; `cursor`: `claude-opus-5-5-<effort>` / `claude-sonnet-5-5-<effort>`; `pi`: `<provider>/claude-opus-5.5` / `claude-sonnet-5.5` | `claude`: `high`/`xhigh`/`medium`/`low`; `pi`: `high`/`max`/`medium`/`low` |
-| OpenAI | Large / Medium / Small | GPT-6.2 Astra / GPT-6.2 Sol / GPT-6.1 Terra | `codex`: `gpt-6.2-astra` / `gpt-6.2-sol` / `gpt-6.1-terra` | `xhigh`/`high`/`medium`/`low` |
+| OpenAI | Large / Medium / Small | GPT-6.3 Astra / GPT-6.2 Sol / GPT-6.1 Terra | `codex`: `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6.1-terra` | `xhigh`/`high`/`medium`/`low` |
 | Gemini | Large & Medium / Small | Gemini 4 Carbon, Gemini 4 Neon / Gemini 4 Hydrogen | `agy`: `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen`; `cursor`: `gemini-4-carbon-<effort>` / `gemini-4-neon-<effort>` | `xhigh`/`high`/`medium`/`low` (`carbon` max: `high`) |
 | Grok | Small | Grok 4.7 | `cursor`: `grok-4.7-<effort>` | encoded in model ID |
 | Kimi | Medium | Kimi K3.1 Pro | `pi`: `<provider>/kimi-k3.1-pro` | `--thinking <level>` |

@@ -216,7 +216,7 @@ class TestBstackHost(unittest.TestCase):
                     "--cwd", str(tmp_path),
                     "--label", "worker",
                     "--runner", "codex",
-                    "--model", "gpt-6.2-astra",
+                    "--model", "gpt-6.3-astra",
                     "--effort", "xhigh",
                     "--prompt", "- fix the bug",
                     "--wait",

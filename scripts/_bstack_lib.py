@@ -56,7 +56,7 @@ MODELS_TABLE = """\
 Canonical runners and model identifiers (docs/agents/agent-environment.md):
 
   claude : fable | opus | sonnet | haiku                      (--effort high|xhigh|medium|low)
-  codex  : gpt-6.2-astra | gpt-6.2-sol | gpt-6.1-terra        (--effort xhigh|high|medium|low)
+  codex  : gpt-6.3-astra | gpt-6.2-sol | gpt-6.1-terra        (--effort xhigh|high|medium|low)
   agy    : gemini-4-neon | gemini-4-carbon | gemini-4-hydrogen (--effort xhigh|high|medium|low; carbon max: high)
   cursor : claude-opus-5-5-<effort> | claude-sonnet-5-5-<effort> | gemini-4-neon-<effort> | gemini-4-carbon-<effort> | grok-4.7-<effort>
   pi     : <provider>/<model-id>                              (--effort high|max|medium|low)

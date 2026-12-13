@@ -161,7 +161,7 @@ class TestBstackReview(unittest.TestCase):
             base, cand = make_test_repo(repo)
             cases = [
                 (["--runner", "claude", "--model", "opus", "--effort", "xhigh"], "--permission-mode auto"),
-                (["--runner", "codex", "--model", "gpt-6.2-astra", "--effort", "xhigh"], "-s workspace-write"),
+                (["--runner", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"], "-s workspace-write"),
                 (["--runner", "agy", "--model", "gemini-4-neon", "--effort", "xhigh"], "--dangerously-skip-permissions"),
                 (["--runner", "cursor", "--model", "claude-opus-5-5-xhigh"], "--trust --force"),
                 (["--runner", "pi", "--model", "provider/claude-opus-5.5", "--effort", "high"], "--thinking high --no-mcp"),
@@ -186,7 +186,7 @@ class TestBstackReview(unittest.TestCase):
             res = self.run_review(
                 [
                     "--runner", "codex",
-                    "--model", "gpt-6.2-astra",
+                    "--model", "gpt-6.3-astra",
                     "--effort", "xhigh",
                     "--base", base,
                     "--candidate", cand,
@@ -438,7 +438,7 @@ class TestBstackReview(unittest.TestCase):
                     "--host", "rex",
                     "--session", "session:s1",
                     "--runner", "codex",
-                    "--model", "gpt-6.2-astra",
+                    "--model", "gpt-6.3-astra",
                     "--effort", "xhigh",
                     "--range", f"{base}..{cand}",
                     "--repo", str(repo),
@@ -493,7 +493,7 @@ class TestBstackReview(unittest.TestCase):
 
             # Codex still receives --add-dir even when Claude settings cover the review root
             r_codex = self.run_review(
-                ["--runner", "codex", "--model", "gpt-6.2-astra", "--effort", "xhigh",
+                ["--runner", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh",
                  "--range", f"{base}..{cand}", "--repo", str(repo), "--dry-run"],
                 env=env,
             )
