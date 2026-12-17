@@ -384,6 +384,8 @@ def main(argv: list[str]) -> int:
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 
         if args.cmd == "pair":
+            if getattr(args, "current", False) and args.target:
+                raise lib.BstackError("Cannot specify both a positional target and --current.")
             pair_target = "" if getattr(args, "current", False) else args.target
             if args.pair_action == "status":
                 res = backend.pair_status(target=pair_target, workspace_id=args.workspace)
@@ -401,6 +403,7 @@ def main(argv: list[str]) -> int:
                 cwd=cwd,
                 add_dirs=args.add_dir,
                 extra_args=args.extra_arg,
+                read_only_pair=True,
             )
             res = backend.pair_open(
                 target=pair_target,

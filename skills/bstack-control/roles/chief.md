@@ -70,7 +70,7 @@ project or source.
 Customer questions, consultations, ad-hoc ideas, file organization, agent configuration,
 and other work that belongs to no project come to you. Dispatch it in your own host
 workspace/session, using `work/<name>/` for the work's notes and outputs (and optional
-`work/<name>/pair/` + `briefs/pair-<name>.md` if paired; see
+`work/<name>/pair/` + `briefs/pairs/<name>.md` if paired; see
 [../references/sessions.md](../references/sessions.md), "Pair companions"). When a piece of
 work needs a project's repository changed, recommend that the owner hand it to that
 project's control session.

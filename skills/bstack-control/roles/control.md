@@ -127,17 +127,19 @@ The owner lands a change in its work session.
      cannot fast-forward or if the worktree/submodule has uncommitted or unpushed changes.
      If the harness's permission check blocks the command, give the owner the command to
      run with `!`.
-  2. **Close and remove:** close the tab/session you created for it (`bstack-host close`;
-     if a narrow-screen fallback `pair:<name>` tab exists, also run
-     `bstack-host pair close <name>`) and remove the clean worktree
+  2. **Close and remove:** if a narrow-screen fallback `pair:<name>` tab exists, close it
+     **first** while the main handle is live (`bstack-host pair close <main-pane>` or
+     `bstack-host close <pair-name-or-pane-id>`) and verify closure; then close the main
+     tab/session (`bstack-host close <main-pane>`) and remove the clean worktree
      (`git -C <repo> worktree remove <worktree>`, or `--force` when clean with an
      initialized submodule whose commit is pushed). **Keep the branch.**
   3. **Rotate records:** remove the closed row from `## Work`, add a 1-line entry at the
      top of `## Recently landed` (rotating entries beyond 5 into `control/archive.md`),
-     mark the item `[x]` in `## Queue`, and move `control/briefs/<name>.md` (plus
-     `control/briefs/pair-<name>.md` when present) to `control/archive/briefs/`. If
-     `control/work/<name>/pair/` exists and is empty (or holds only an `AGENTS.local.md`
-     symlink), remove it; if it contains saved notes, keep it on disk and mention its path.
+     mark the item `[x]` in `## Queue`, move `control/briefs/<name>.md` to
+     `control/archive/briefs/`, and (when present) move `control/briefs/pairs/<name>.md` to
+     `control/archive/briefs/pairs/`. If `control/work/<name>/pair/` exists and is empty (or
+     holds only an `AGENTS.local.md` symlink), remove it; if it contains saved notes, keep it
+     on disk and mention its path.
   4. **Remind about parallel work & propose next:** if another work session planned the
      next change beside it, remind the owner (as a pointer) that it should rebase onto the
      updated main branch before implementing; then propose the next item from `## Queue`

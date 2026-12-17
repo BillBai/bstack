@@ -1805,6 +1805,25 @@ class TestBstackHost(unittest.TestCase):
                 "elif args[:2] == ['agent', 'list']:\n"
                 "    print(json.dumps({'result': {'agents': [{'name': 'work-foo', 'tab_label': 'work:foo',\n"
                 "        'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1', 'kind': 'claude', 'agent_status': 'idle'}]}}))\n"
+                "elif args[:2] == ['tab', 'list']:\n"
+                "    tabs = [\n"
+                "        {'tab_id': 'w1:t1', 'workspace_id': 'w1', 'label': 'work:foo', 'pane_count': 2 if st['pair_mode'] == 'split' else 1},\n"
+                "        {'tab_id': 'w1:t9', 'workspace_id': 'w1', 'label': 'work:shared', 'pane_count': 2},\n"
+                "    ]\n"
+                "    if st['pair_mode'] == 'tab':\n"
+                "        tabs.append({'tab_id': 'w1:t3', 'workspace_id': 'w1', 'label': 'pair:foo', 'pane_count': 1})\n"
+                "    print(json.dumps({'result': {'tabs': tabs}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    panes = [\n"
+                "        {'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'},\n"
+                "        {'pane_id': 'w1:p9a', 'tab_id': 'w1:t9', 'workspace_id': 'w1'},\n"
+                "        {'pane_id': 'w1:p9b', 'tab_id': 'w1:t9', 'workspace_id': 'w1'},\n"
+                "    ]\n"
+                "    if st['pair_mode'] == 'split':\n"
+                "        panes.append({'pane_id': 'w1:p2', 'tab_id': 'w1:t1', 'workspace_id': 'w1'})\n"
+                "    elif st['pair_mode'] == 'tab':\n"
+                "        panes.append({'pane_id': 'w1:p3', 'tab_id': 'w1:t3', 'workspace_id': 'w1'})\n"
+                "    print(json.dumps({'result': {'panes': panes}}))\n"
                 "elif args[:2] == ['pane', 'layout']:\n"
                 "    print(json.dumps({'result': {'layout': {'tab_id': 'w1:t1', 'panes': [{'pane_id': 'w1:p1', 'rect': {'width': 220, 'height': 50}}]}}}))\n"
                 "elif args[:2] == ['pane', 'split']:\n"
@@ -1866,6 +1885,25 @@ class TestBstackHost(unittest.TestCase):
                 "        print('not found', file=sys.stderr)\n"
                 "        sys.exit(1)\n"
                 "    print(json.dumps({'result': {'agent': found}}))\n"
+                "elif args[:2] == ['tab', 'list']:\n"
+                "    tabs = [\n"
+                "        {'tab_id': 'w1:t1', 'workspace_id': 'w1', 'label': 'work:foo', 'pane_count': 2 if st['pair_mode'] == 'split' else 1},\n"
+                "        {'tab_id': 'w1:t9', 'workspace_id': 'w1', 'label': 'work:shared', 'pane_count': 2},\n"
+                "    ]\n"
+                "    if st['pair_mode'] == 'tab':\n"
+                "        tabs.append({'tab_id': 'w1:t3', 'workspace_id': 'w1', 'label': 'pair:foo', 'pane_count': 1})\n"
+                "    print(json.dumps({'result': {'tabs': tabs}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    panes = [\n"
+                "        {'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'},\n"
+                "        {'pane_id': 'w1:p9a', 'tab_id': 'w1:t9', 'workspace_id': 'w1'},\n"
+                "        {'pane_id': 'w1:p9b', 'tab_id': 'w1:t9', 'workspace_id': 'w1'},\n"
+                "    ]\n"
+                "    if st['pair_mode'] == 'split':\n"
+                "        panes.append({'pane_id': 'w1:p2', 'tab_id': 'w1:t1', 'workspace_id': 'w1'})\n"
+                "    elif st['pair_mode'] == 'tab':\n"
+                "        panes.append({'pane_id': 'w1:p3', 'tab_id': 'w1:t3', 'workspace_id': 'w1'})\n"
+                "    print(json.dumps({'result': {'panes': panes}}))\n"
                 "elif args[:2] == ['pane', 'layout']:\n"
                 "    print(json.dumps({'result': {'layout': {'tab_id': 'w1:t1', 'panes': [{'pane_id': 'w1:p1', 'rect': {'width': st['width'], 'height': 50}}]}}}))\n"
                 "elif args[:2] == ['pane', 'split']:\n"
@@ -1965,6 +2003,285 @@ class TestBstackHost(unittest.TestCase):
             cl_u = self.run_host(["close", "work-a", "--json"], env)
             self.assertEqual(cl_u.returncode, 0, cl_u.stderr)
             self.assertEqual(json.loads(cl_u.stdout), {"host": "herdr", "closed": "w1:p9a", "scope": "pane"})
+
+    def test_rex_and_herdr_pair_review_blocker_regressions(self) -> None:
+        """Regression tests for B1-B6, I1-I5, and N1."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # B1: Rex transitions idle -> blocked at final pre-send snapshot -> zero send/send-key calls
+            b1_log = tmp_path / "b1.log"
+            b1_cnt = tmp_path / "b1_cnt.txt"
+            b1_cnt.write_text("0", encoding="utf-8")
+            mock_b1 = tmp_path / "mock-b1"
+            mock_b1.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\nfrom pathlib import Path\n"
+                f"lf = Path({str(b1_log)!r}); cf = Path({str(b1_cnt)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', 'label': 'work:foo',\n"
+                "        'focused_block_id': 'block:b2', 'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'work-foo'}]}]}]}))\n"
+                "elif args[:1] == ['split']:\n"
+                "    print(json.dumps({'block_id': 'block:new'}))\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    if m == 'size': print(json.dumps({'columns': 220, 'rows': 50, 'owner': 'c1', 'desired': [{'columns': 220, 'rows': 50}]}))\n"
+                "    elif m == 'program_status':\n"
+                "        n = int(cf.read_text()) + 1; cf.write_text(str(n))\n"
+                "        # Call 1 (startup ready) = idle, Call 2 (_is_blocked) = idle, Call 3 (before_ps) = blocked\n"
+                "        st = 'blocked' if n >= 3 else 'idle'\n"
+                "        print(json.dumps({'records': [{'state': st, 'app': 'agy', 'updated_at': f't{n}'}]}))\n"
+                "    elif m == 'process': print(json.dumps({'last_exit': None, 'foreground': {'name': 'agy', 'pid': 1}}))\n"
+                "elif args[:1] == ['capture']: print('clean screen')\n"
+                "elif args[:1] == ['events']: pass\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_b1.chmod(mock_b1.stat().st_mode | stat.S_IXUSR)
+            r_b1 = self.run_host(
+                ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--prompt", "BRIEF", "--wait", "--timeout", "200", "--json"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_b1), "BSTACK_REX_SEND_DELAY": "0"},
+            )
+            self.assertEqual(r_b1.returncode, 2, r_b1.stdout + r_b1.stderr)
+            d_b1 = json.loads(r_b1.stdout)
+            self.assertEqual(d_b1["status"], "blocked")
+            self.assertFalse(d_b1["submitted"])
+            b1_calls = b1_log.read_text(encoding="utf-8")
+            self.assertNotIn('"send"', b1_calls)
+            self.assertNotIn('"send-key"', b1_calls)
+
+            # B3, B4, B5, I1, I2, I3, I4, I5, N1 on Rex
+            rex_log = tmp_path / "rex_reg.log"
+            rex_mode = tmp_path / "rex_mode.txt"
+            rex_mode.write_text("ok", encoding="utf-8")
+            mock_rex = tmp_path / "mock-rex-reg"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\nfrom pathlib import Path\n"
+                f"lf = Path({str(rex_log)!r}); mf = Path({str(rex_mode)!r})\n"
+                "args = [a for a in sys.argv[1:] if not a.startswith('--autostart')]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "mode = mf.read_text().strip()\n"
+                "def _flag(f): return args[args.index(f) + 1] if f in args and args.index(f) + 1 < len(args) else ''\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:wpp', 'block_id': 'block:m'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    wins = [\n"
+                "        {'window_id': 'window:wfoo', 'label': 'work:foo', 'focused_block_id': 'block:bf',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:bf', 'label': 'work-foo'}]}]},\n"
+                "        {'window_id': 'window:wpf', 'label': 'pair:foo', 'focused_block_id': 'block:wo',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:wo', 'label': 'work-other'}, {'block_id': 'block:pf', 'label': 'pair-foo'}]}]},\n"
+                "        {'window_id': 'window:wempty', 'label': 'pair:gone', 'focused_block_id': 'block:wg',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:wg', 'label': 'work-unrelated'}]}]},\n"
+                "        {'window_id': 'window:wa', 'label': 'work:abcdefghijklmnopqrstuvwxyz1-a', 'focused_block_id': 'block:ba',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:ba', 'label': 'work-a'}, {'block_id': 'block:pa', 'label': 'pair-abcdefghijklmnopqrstuvwxyz1'}]}]},\n"
+                "        {'window_id': 'window:wb', 'label': 'work:abcdefghijklmnopqrstuvwxyz1-b', 'focused_block_id': 'block:bb',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:bb', 'label': 'work-b'}]}]},\n"
+                "        {'window_id': 'window:wsh', 'label': 'work:shared', 'focused_block_id': 'block:s1',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:s1', 'label': 'work-s1'}, {'block_id': 'block:s2', 'label': 'work-s2'}, {'block_id': 'block:ps1', 'label': 'pair-s1'}]}]},\n"
+                "        {'window_id': 'window:wpp', 'label': 'Pair Programming', 'focused_block_id': 'block:m',\n"
+                "         'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:m'}, 'blocks': [{'block_id': 'block:m', 'label': ''}]}]},\n"
+                "        {'window_id': 'window:wsplit_unr', 'label': 'work:half', 'focused_block_id': 'block:bh1',\n"
+                "         'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'split': {'direction': 'horizontal', 'ratio': 0.5,\n"
+                "            'before': {'rect': [0, 0, 0.5, 1], 'block_id': 'block:bh1'},\n"
+                "            'after': {'rect': [0.5, 0, 0.5, 1], 'block_id': 'block:bh2'}}},\n"
+                "            'blocks': [{'block_id': 'block:bh1', 'label': 'work-half'}, {'block_id': 'block:bh2', 'label': 'shell'}]}]},\n"
+                "        {'window_id': 'window:wact', 'label': 'ctrl:demo', 'focused_block_id': 'block:act',\n"
+                "         'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:act'},\n"
+                "            'blocks': [{'block_id': 'block:act', 'label': 'ctrl-demo', 'owner': 'client:app1'}]}]},\n"
+                "        {'window_id': 'window:wblk', 'label': 'work:blk', 'focused_block_id': 'block:bm',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:bm', 'label': 'work-blk'}, {'block_id': 'block:bp', 'label': 'pair-blk'}]}]},\n"
+                "        {'window_id': 'window:wex', 'label': 'work:ex', 'focused_block_id': 'block:em',\n"
+                "         'layers': [{'blocks': [{'block_id': 'block:em', 'label': 'work-ex'}, {'block_id': 'block:ep', 'label': 'pair-ex'}]}]},\n"
+                "    ]\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'active_window_id': 'window:wact', 'windows': wins}))\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    if mode == 'rename_fail':\n"
+                "        print('rename denied', file=sys.stderr); sys.exit(1)\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]; bid = _flag('-b')\n"
+                "    if m == 'size':\n"
+                "        if bid == 'block:bh1': print(json.dumps({'columns': 80, 'rows': 24, 'owner': None, 'desired': []}))\n"
+                "        else: print(json.dumps({'columns': 220, 'rows': 50, 'owner': 'client:app1', 'desired': [{'columns': 220, 'rows': 50}]}))\n"
+                "    elif m == 'program_status':\n"
+                "        if bid in ('block:bp', 'block:ep'): print(json.dumps({'records': []}))\n"
+                "        else: print(json.dumps({'records': [{'state': 'idle', 'app': 'agy', 'updated_at': 't0'}]}))\n"
+                "    elif m == 'process':\n"
+                "        if bid == 'block:ep': print(json.dumps({'last_exit': 1, 'foreground': {'name': 'agy', 'pid': 1}}))\n"
+                "        else: print(json.dumps({'last_exit': None, 'foreground': {'name': 'agy', 'pid': 1}}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    bid = _flag('-b')\n"
+                "    if bid == 'block:bp': print('Trust this folder?\\nYes, proceed')\n"
+                "    else: print('ready')\n"
+                "elif args[:1] == ['split']:\n"
+                "    print(json.dumps({'block_id': 'block:newp'}))\n"
+                "elif args[:1] == ['events']: pass\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env_r = {"REX_BLOCK": "block:m", "REX_BIN": str(mock_rex), "BSTACK_REX_SEND_DELAY": "0"}
+
+            # B3: pair:foo has [work-other, pair-foo] -> BOTH work-foo and pair:foo target block:pf (block close), NEVER work-other
+            for tgt in ("work-foo", "pair:foo"):
+                r3 = self.run_host(["pair", "close", tgt, "--dry-run", "--json"], env_r)
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                d3 = json.loads(r3.stdout)
+                self.assertEqual(d3["pane_id"], "block:pf")
+                self.assertIn("block close", d3["planned_commands"][0])
+                self.assertNotIn("window close", d3["planned_commands"][0])
+            # B3: pair:gone has only work-unrelated -> must fail closed
+            r3_empty = self.run_host(["pair", "close", "pair:gone", "--dry-run"], env_r)
+            self.assertNotEqual(r3_empty.returncode, 0)
+
+            # B4: 32-char collision across tabs -> work-b does NOT get A's already-open and does NOT close A's split
+            r4_open = self.run_host(["pair", "open", "work-b", "--cwd", str(tmp_path), "--runner", "agy"], env_r)
+            self.assertNotEqual(r4_open.returncode, 0)
+            self.assertIn("already exists", r4_open.stderr)
+            r4_cl = json.loads(self.run_host(["pair", "close", "work-b", "--dry-run", "--json"], env_r).stdout)
+            self.assertEqual(r4_cl["status"], "not-open")
+            # B4: shared tab [work-s1, work-s2, pair-s1] -> work-s2 is not-open, work:shared fails ambiguous
+            self.assertEqual(json.loads(self.run_host(["pair", "close", "work-s2", "--dry-run", "--json"], env_r).stdout)["status"], "not-open")
+            self.assertNotEqual(self.run_host(["pair", "open", "work:shared", "--cwd", str(tmp_path), "--runner", "agy"], env_r).returncode, 0)
+
+            # B5: window titled "Pair Programming" renames unnamed block:m to work-pair-programming (NEVER pair-*)
+            rex_log.write_text("", encoding="utf-8")
+            r5 = self.run_host(["pair", "open", "--current", "--cwd", str(tmp_path), "--runner", "agy", "--json"], env_r)
+            self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
+            d5 = json.loads(r5.stdout)
+            self.assertEqual(d5["anchor_name"], "work-pair-programming")
+            self.assertFalse(d5["anchor_name"].startswith("pair-"))
+            # B5: rename failure fails closed BEFORE splitting
+            rex_mode.write_text("rename_fail", encoding="utf-8")
+            rex_log.write_text("", encoding="utf-8")
+            r5_fail = self.run_host(["pair", "open", "--current", "--cwd", str(tmp_path), "--runner", "agy"], env_r)
+            self.assertNotEqual(r5_fail.returncode, 0)
+            self.assertNotIn('"split"', rex_log.read_text(encoding="utf-8"))
+            rex_mode.write_text("ok", encoding="utf-8")
+
+            # I1: codex pair open omits --add-dir; N1: --ratio 35 and --dry-run --cols 100
+            r_codex = self.run_host(
+                ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "codex", "--add-dir", "/tmp/ro-repo", "--ratio", "35", "--dry-run", "--json"],
+                env_r,
+            )
+            self.assertEqual(r_codex.returncode, 0, r_codex.stderr)
+            c_cmd = json.loads(r_codex.stdout)["planned_commands"][0]
+            self.assertNotIn("--add-dir", c_cmd)
+            self.assertIn("--ratio 35", c_cmd)
+            r_dry_skip = json.loads(
+                self.run_host(["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--cols", "100", "--on-narrow", "skip", "--dry-run", "--json"], env_r).stdout
+            )
+            self.assertTrue(r_dry_skip["would_skip"])
+
+            # I2: custom --name without pair- prefix rejected; non-ASCII topic derives pair-agent
+            self.assertNotEqual(
+                self.run_host(["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--name", "buddy", "--dry-run"], env_r).returncode,
+                0,
+            )
+            r_nonascii = json.loads(
+                self.run_host(["pair", "open", "work:登录", "--cwd", str(tmp_path), "--runner", "agy", "--dry-run", "--json"], env_r).stdout
+            )
+            self.assertEqual(r_nonascii["name"], "pair-agent")
+
+            # I3: simultaneous target + --current rejected
+            self.assertNotEqual(self.run_host(["pair", "status", "work-foo", "--current"], env_r).returncode, 0)
+
+            # I4: retry on blocked pair preserves exit 2; retry on exited pair fails closed; list sees blocked non-OSC pane
+            r_blk_retry = self.run_host(["pair", "open", "work-blk", "--cwd", str(tmp_path), "--runner", "agy", "--json"], env_r)
+            self.assertEqual(r_blk_retry.returncode, 2, r_blk_retry.stdout + r_blk_retry.stderr)
+            self.assertTrue(json.loads(r_blk_retry.stdout)["already_open"])
+            r_ex_retry = self.run_host(["pair", "open", "work-ex", "--cwd", str(tmp_path), "--runner", "agy"], env_r)
+            self.assertNotEqual(r_ex_retry.returncode, 0)
+            self.assertIn("exited", r_ex_retry.stderr)
+            ls_items = json.loads(self.run_host(["list", "--json"], env_r).stdout)
+            bp_item = next(i for i in ls_items if i["pane_id"] == "block:bp")
+            self.assertEqual(bp_item["state"], "blocked")
+
+            # I5: unfocused already-split Rex window (0.5 * 220 = 110 < 160) skips cleanly
+            r_i5 = json.loads(
+                self.run_host(["pair", "open", "work-half", "--cwd", str(tmp_path), "--runner", "agy", "--on-narrow", "skip", "--json"], env_r).stdout
+            )
+            self.assertEqual(r_i5["status"], "skipped")
+            self.assertEqual(r_i5["cols"], 110)
+
+            # B2, B6, I3, N1 on Herdr (real Herdr 0.9.5 schema: AgentInfo has NO tab_label, TabInfo via tab list)
+            h_mode = tmp_path / "h_mode.txt"
+            h_mode.write_text("schema_ok", encoding="utf-8")
+            h_log = tmp_path / "h_reg.log"
+            mock_h = tmp_path / "mock-h-reg"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\nfrom pathlib import Path\n"
+                f"mf = Path({str(h_mode)!r}); lf = Path({str(h_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "mode = mf.read_text().strip()\n"
+                "agents = [\n"
+                "    {'name': 'work-foo', 'agent': 'claude', 'agent_status': 'idle', 'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'},\n"
+                "    {'name': 'pair-foo', 'agent': 'agy', 'agent_status': 'idle', 'pane_id': 'w1:p2', 'tab_id': 'w1:t1', 'workspace_id': 'w1'},\n"
+                "    {'name': 'work-test', 'agent': 'codex', 'agent_status': 'idle', 'pane_id': 'w1:p5', 'tab_id': 'w1:t5', 'workspace_id': 'w1'},\n"
+                "]\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    if mode == 'get_fail': sys.exit(1)\n"
+                "    f = next((a for a in agents if a['name'] == args[2] or a['pane_id'] == args[2]), None)\n"
+                "    if not f: sys.exit(1)\n"
+                "    print(json.dumps({'result': {'agent': f}}))\n"
+                "elif args[:2] == ['agent', 'list']:\n"
+                "    if mode == 'list_fail': sys.exit(1)\n"
+                "    print(json.dumps({'result': {'agents': agents}}))\n"
+                "elif args[:2] == ['tab', 'list']:\n"
+                "    if mode == 'list_fail': sys.exit(1)\n"
+                "    print(json.dumps({'result': {'tabs': [\n"
+                "        {'tab_id': 'w1:t1', 'workspace_id': 'w1', 'label': 'work:foo', 'pane_count': 2},\n"
+                "        {'tab_id': 'w1:t5', 'workspace_id': 'w1', 'label': 'work:test', 'pane_count': 1},\n"
+                "    ]}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    if mode == 'list_fail': sys.exit(1)\n"
+                "    print(json.dumps({'result': {'panes': [\n"
+                "        {'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'},\n"
+                "        {'pane_id': 'w1:p2', 'tab_id': 'w1:t1', 'workspace_id': 'w1'},\n"
+                "        {'pane_id': 'w1:p5', 'tab_id': 'w1:t5', 'workspace_id': 'w1'},\n"
+                "    ]}}))\n"
+                "elif args[:2] == ['pane', 'layout']:\n"
+                "    print(json.dumps({'result': {'layout': {'tab_id': 'w1:t1', 'workspace_id': 'w1', 'panes': [{'pane_id': 'w1:p1', 'rect': {'width': 220, 'height': 50}}]}}}))\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+            env_h = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1", "HERDR_BIN": str(mock_h)}
+
+            # B6: real Herdr 0.9.5 schema (no tab_label on AgentInfo) + work:test not hijacked by HERDR_TAB_ID_RE
+            st_h = json.loads(self.run_host(["pair", "status", "work:foo", "--workspace", "w1", "--json"], env_h).stdout)
+            self.assertTrue(st_h["open"])
+            self.assertEqual(st_h["pane_id"], "w1:p2")
+            cl_wt = self.run_host(["close", "work:test", "--workspace", "w1", "--json"], env_h)
+            self.assertEqual(cl_wt.returncode, 0, cl_wt.stderr)
+            self.assertEqual(json.loads(cl_wt.stdout), {"host": "herdr", "closed": "w1:t5", "scope": "tab"})
+
+            # B2: when discovery fails, pair close pair-foo and close work-foo NEVER widen to tab close!
+            h_mode.write_text("list_fail", encoding="utf-8")
+            pcl_fail = json.loads(self.run_host(["pair", "close", "pair-foo", "--dry-run", "--json"], env_h).stdout)
+            self.assertIn("pane close w1:p2", pcl_fail["planned_commands"][0])
+            cl_wf_fail = json.loads(self.run_host(["close", "work-foo", "--json"], env_h).stdout)
+            self.assertEqual(cl_wf_fail, {"host": "herdr", "closed": "w1:p1", "scope": "pane"})
+
+            # B2: when agent get fails transiently, synthetic name must NOT match as tab label!
+            h_mode.write_text("get_fail", encoding="utf-8")
+            r_gf = self.run_host(["close", "pair-foo"], env_h)
+            self.assertNotEqual(r_gf.returncode, 0)
+            h_mode.write_text("schema_ok", encoding="utf-8")
+
+            # I3: Herdr --current --workspace w2 from w1:p1 must fail closed
+            r_ws_bad = self.run_host(["pair", "open", "--current", "--workspace", "w2", "--cwd", str(tmp_path), "--runner", "agy", "--cols", "210"], env_h)
+            self.assertNotEqual(r_ws_bad.returncode, 0)
+
+            # N1: Herdr --ratio 35 inverts to left_ratio 0.65
+            r_h35 = json.loads(
+                self.run_host(["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--ratio", "35", "--dry-run", "--json"], env_h).stdout
+            )
+            self.assertIn("--ratio 0.65", r_h35["planned_commands"][0])
 
 
 if __name__ == "__main__":

@@ -664,6 +664,79 @@ class TestBstackBoard(unittest.TestCase):
             v2_text.index("pair-m1-side-7-ci-release-devche"),
         )
 
+    def test_pair_board_review_regressions_scope_roles_shared_tabs_and_narrow_rendering(self) -> None:
+        """Regression tests for B4, I6, I7, and I8."""
+        # I6: cross-workspace and cross-host pair-foo must never badge s1 main work-foo
+        s1_main = {"host": "rex", "name": "work-foo", "label": "work:foo", "runner": "claude", "state": "working", "pane_id": "block:m1", "tab_id": "window:w1", "workspace_id": "s1"}
+        s2_pair = {"host": "rex", "name": "pair-foo", "label": "pair:foo", "runner": "agy", "state": "blocked", "pane_id": "block:p2", "tab_id": "window:w2", "workspace_id": "s2"}
+        h_pair = {"host": "herdr", "name": "pair-foo", "label": "pair:foo", "runner": "agy", "state": "idle", "pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "s1"}
+        other_work_pair = {"host": "rex", "name": "pair-foo", "label": "work:bar", "runner": "agy", "state": "idle", "pane_id": "block:p3", "tab_id": "window:w9", "workspace_id": "s1"}
+        row_foo = board.WorkRow(work="foo", session="`work-foo` + `pair-foo`", stage="Spec", state="working")
+        self.assertIsNone(board._match_pair_session(row_foo, s1_main, [s1_main, s2_pair, h_pair, other_work_pair], workspace_id="s1"))
+
+        # B4: shared tab [work-a, work-b, pair-a] badges ONLY work-a, never work-b; Chief View 2 puts pair-a under work-a
+        wa = {"host": "rex", "name": "work-a", "label": "work:shared", "runner": "claude", "state": "working", "pane_id": "block:a", "tab_id": "window:ws", "workspace_id": "s1"}
+        wb = {"host": "rex", "name": "work-b", "label": "work:shared", "runner": "codex", "state": "idle", "pane_id": "block:b", "tab_id": "window:ws", "workspace_id": "s1"}
+        pa = {"host": "rex", "name": "pair-a", "label": "work:shared", "runner": "agy", "state": "idle", "pane_id": "block:pa", "tab_id": "window:ws", "workspace_id": "s1"}
+        self.assertEqual(board._match_pair_session(board.WorkRow(work="a", session="`work-a`"), wa, [wb, wa, pa], workspace_id="s1")["pane_id"], "block:pa")
+        self.assertIsNone(board._match_pair_session(board.WorkRow(work="b", session="`work-b`"), wb, [wb, wa, pa], workspace_id="s1"))
+        chief_shared = board.BoardSnapshot(role="chief", cwd=Path("/tmp/c"), collected_at="12:00", disk="ok", status=board.StatusDoc(), archive=[], live_sessions=[wb, wa, pa])
+        v2_shared = "\n".join(ln.text for ln in board.render_board_lines(chief_shared, 100, view="roadmap"))
+        self.assertLess(v2_shared.index("work-a"), v2_shared.index("└ ○ pair-a"))
+
+        # I7: work topic starting with pair- (work-pair-foo + pair-pair-foo) never inverts roles or self-badges
+        wpf = {"host": "rex", "name": "work-pair-foo", "label": "work:pair-foo", "runner": "claude", "state": "working", "pane_id": "block:wpf", "tab_id": "window:wpf", "workspace_id": "s1"}
+        ppf = {"host": "rex", "name": "pair-pair-foo", "label": "work:pair-foo", "runner": "agy", "state": "idle", "pane_id": "block:ppf", "tab_id": "window:wpf", "workspace_id": "s1"}
+        pf_other = {"host": "rex", "name": "pair-foo", "label": "pair:foo", "runner": "agy", "state": "idle", "pane_id": "block:pf", "tab_id": "window:pf", "workspace_id": "s1"}
+        _, _, m_wpf = board.parse_needs_item("work-pair-foo (tab work:pair-foo): choose", [wpf, ppf], workspace_id="s1")
+        self.assertIsNotNone(m_wpf)
+        self.assertEqual(m_wpf["pane_id"], "block:wpf")
+        # Stale pair-foo bullet must return None rather than jumping to work-foo
+        _, _, m_stale = board.parse_needs_item("pair-foo (tab work:foo): blocked", [s1_main], workspace_id="s1")
+        self.assertIsNone(m_stale)
+        row_pf = board.WorkRow(work="pair-foo", session="`work-pair-foo` + `pair-pair-foo`")
+        main_pf = board._match_live_session(row_pf, [pf_other, wpf, ppf], workspace_id="s1")
+        self.assertEqual(main_pf["pane_id"], "block:wpf")
+        pair_pf = board._match_pair_session(row_pf, main_pf, [pf_other, wpf, ppf], workspace_id="s1")
+        self.assertEqual(pair_pf["pane_id"], "block:ppf")
+        # Explicit pair-only row must never self-badge
+        self.assertIsNone(board._match_pair_session(board.WorkRow(work="pair-foo", session="`pair-foo`"), pf_other, [pf_other], workspace_id="s1"))
+
+        # I8: at 80 cols with long topic + blocked pair + long commit, +pair!agy keeps alert style and Pair: stays in inspector;
+        # Chief View 2 wraps a 48-char tab name at 56 cols without ellipsis
+        long_slug = "m1-side-7-ci-release-devchecks-extended-long-topic"
+        long_main = {"host": "rex", "name": "work-m1-side-7-ci-release-devche", "label": f"work:{long_slug}", "runner": "claude", "state": "working", "pane_id": "block:lm", "tab_id": "window:wl", "workspace_id": "s1"}
+        long_pair = {"host": "rex", "name": "pair-m1-side-7-ci-release-devche", "label": f"work:{long_slug}", "runner": "antigravity", "state": "blocked", "pane_id": "block:lp", "tab_id": "window:wl", "workspace_id": "s1"}
+        snap_narrow = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/demo_workspace"),
+            collected_at="12:34",
+            disk="200 GB Finder",
+            status=board.StatusDoc(
+                title="Status: demo",
+                active_work=[board.WorkRow(work=long_slug, branch=f"feat/{long_slug}", session="`work-m1-side-7-ci-release-devche` + `pair-m1-side-7-ci-release-devche`", stage="Review", state="working")],
+            ),
+            archive=[],
+            live_sessions=[long_main, long_pair],
+            workspace_id="s1",
+            worktrees=[board.WorktreeInfo(repo="demo", path=Path(f"/tmp/wt/{long_slug}"), branch=f"feat/{long_slug}", head_sha="23560f98", commits_ahead=3, last_commit_subject="feat(host,board,control,pair): add side-by-side pair-programming companion")],
+        )
+        # Select the IN PROGRESS card (focus_idx=1 because blocked pair-m1-... is index 0 in NEEDS YOU)
+        frame_80 = board.render_board_frame(snap_narrow, 80, view="board", focus_col=0, focus_idx=1)
+        alert_spans = [sp.text for ln in frame_80.lines for sp in ln.spans if sp.style == "alert"]
+        self.assertTrue(any("+pair!agy" in t for t in alert_spans), f"Expected alert-styled +pair!agy span, got: {alert_spans}")
+        frame_text = "\n".join(ln.text for ln in frame_80.lines)
+        self.assertIn("Pair: pair-m1-side-7-ci-release-devche (agy, blocked)", frame_text)
+
+        chief_56 = board.BoardSnapshot(role="chief", cwd=Path("/tmp/c"), collected_at="12:00", disk="ok", status=board.StatusDoc(), archive=[], live_sessions=[long_main, long_pair])
+        v2_56 = board.render_board_frame(chief_56, 56, view="roadmap", show_inspector=False)
+        for ln in v2_56.lines:
+            self.assertEqual(board.display_width(ln.text), 56)
+        v2_56_txt = "\n".join(ln.text for ln in v2_56.lines)
+        self.assertNotIn("…", v2_56_txt)
+        v2_56_joined = "".join(ln.text.strip() for ln in v2_56.lines)
+        self.assertIn("extended-long-topic", v2_56_joined)
+
 
 if __name__ == "__main__":
     unittest.main()

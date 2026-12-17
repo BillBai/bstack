@@ -783,10 +783,12 @@ def parse_needs_item(
         head = m_colon.group("head").strip()
         rest = m_colon.group("body").strip()
         head_no_paren = re.sub(r"\([^)]*\)", "", head).strip()
+        head_first_tok = head_no_paren.split(" ", 1)[0].strip("`").lower()
+        want_pair = lib.is_pair_tab_label(tab_hint) or lib.is_pair_agent_name(head_first_tok)
         if len(head_no_paren.split()) <= 3 or tab_hint or "worktree" in head.lower():
-            if head_no_paren.lower().startswith("pair-"):
+            if lib.is_pair_agent_name(head_no_paren):
                 title = head_no_paren
-            elif tab_hint and tab_hint.lower().startswith("pair:"):
+            elif tab_hint and lib.is_pair_tab_label(tab_hint):
                 title = "pair-" + tab_hint.split(":", 1)[1].strip()
             elif tab_hint:
                 title = re.sub(r"^(?:work|rev|ctrl|crew|drive|pair):", "", tab_hint)
@@ -797,46 +799,70 @@ def parse_needs_item(
             title = head_no_paren or head
             body = rest
     else:
+        head_no_paren = ""
+        head_first_tok = text.split(" ", 1)[0].strip("`").lower()
+        want_pair = lib.is_pair_tab_label(tab_hint) or lib.is_pair_agent_name(head_first_tok)
         title = text
         body = ""
 
-    want_pair = (
-        tab_hint.lower().startswith("pair:")
-        or title.lower().startswith("pair-")
-        or bool(re.match(r"^pair-[a-z0-9_-]+\b", text, re.I))
-    )
-
     target: dict[str, str] | None = None
-    ordered = sorted(
-        live_sessions,
-        key=lambda s: (
-            0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1,
-            0 if (_is_pair_session(s) == want_pair) else 1,
-        ),
+    role_sessions = sorted(
+        (s for s in live_sessions if _is_pair_session(s) == want_pair),
+        key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
     )
-    cand_tokens: set[str] = set()
-    if tab_hint:
-        cand_tokens.add(tab_hint.lower())
-        cand_tokens.add(re.sub(r"^(?:work|rev|ctrl|crew|drive|pair):", "", tab_hint).lower())
-    if title:
-        tlow = title.lower()
-        cand_tokens.add(tlow)
-        cand_tokens.add(f"work:{tlow}")
-        cand_tokens.add(f"work-{tlow}")
-        if want_pair:
-            cand_tokens.add(f"pair:{tlow}")
-            cand_tokens.add(f"pair-{tlow}")
 
-    for s in ordered:
-        sname = s.get("name", "").lower()
-        slabel = s.get("label", "").lower()
-        if slabel in cand_tokens or sname in cand_tokens:
-            target = s
-            break
+    # Pass 1: exact name match on original head token first
+    if head_first_tok:
+        for s in role_sessions:
+            if s.get("name", "").lower() == head_first_tok:
+                target = s
+                break
+
+    # Pass 2: candidate name / tab-label matching within the matching role only
+    if target is None:
+        cand_names: set[str] = set()
+        cand_labels: set[str] = set()
+        if head_first_tok:
+            cand_names.add(head_first_tok)
+        if tab_hint:
+            th_low = tab_hint.lower()
+            cand_labels.add(th_low)
+            th_topic = re.sub(r"^(?:work|rev|ctrl|crew|drive|pair):", "", th_low)
+            if want_pair:
+                cand_names.add(f"pair-{th_topic}")
+                cand_names.add(f"pair-{th_topic}"[:32].rstrip("-"))
+            else:
+                cand_names.add(th_topic)
+                cand_names.add(f"work-{th_topic}")
+                cand_names.add(f"work-{th_topic}"[:32].rstrip("-"))
+        if title:
+            tlow = title.lower()
+            cand_names.add(tlow)
+            if want_pair:
+                pbase = tlow.removeprefix("pair-")
+                cand_names.add(f"pair-{pbase}")
+                cand_names.add(f"pair-{pbase}"[:32].rstrip("-"))
+                cand_labels.add(f"pair:{pbase}")
+            else:
+                cand_names.add(f"work-{tlow}")
+                cand_names.add(f"work-{tlow}"[:32].rstrip("-"))
+                cand_labels.add(f"work:{tlow}")
+
+        for s in role_sessions:
+            sname = s.get("name", "").lower()
+            slabel = (s.get("tab_label") or s.get("label") or "").lower()
+            if sname in cand_names:
+                target = s
+                break
+            if slabel in cand_labels and (not want_pair or lib.is_pair_tab_label(slabel)):
+                target = s
+                break
+
     if target is None and title:
-        tlow = title.lower()
-        for s in ordered:
-            sbase = s.get("name", "").lower().removeprefix("work-").removeprefix("pair-")
+        tlow = title.lower().removeprefix("pair-") if want_pair else title.lower()
+        for s in role_sessions:
+            sname = s.get("name", "").lower()
+            sbase = sname.removeprefix("pair-") if want_pair else sname.removeprefix("work-")
             if len(sbase) >= 14 and tlow.startswith(sbase):
                 target = s
                 break
@@ -1281,8 +1307,8 @@ def collect_snapshot(
 
 def _is_pair_session(s: dict[str, str]) -> bool:
     nm = s.get("name", "").strip().lower()
-    lb = s.get("label", "").strip().lower()
-    return nm.startswith("pair-") or lb.startswith("pair:")
+    lb = (s.get("tab_label") or s.get("label") or "").strip().lower()
+    return lib.is_pair_agent_name(nm) or lib.is_pair_tab_label(lb)
 
 
 def _format_pair_badge(pair_live: dict[str, str] | None) -> tuple[str, str]:
@@ -1301,7 +1327,7 @@ def _match_live_session(
 ) -> dict[str, str] | None:
     w_slug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
     s_tok = row.session.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
-    pane_ids_in_row = set(re.findall(r"(?:block:[A-Za-z0-9-]+|w[A-Za-z0-9]+:p[A-Za-z0-9]+)", row.session))
+    pane_ids_in_row = set(re.findall(r"(?:block:[A-Za-z0-9-]+|w\d+:p\d+)", row.session))
     if "/" in row.work:
         w_slug = row.work.rsplit("/", 1)[-1].split(" (", 1)[0].strip(" `").lower()
 
@@ -1315,7 +1341,9 @@ def _match_live_session(
         return nm.startswith("ctrl-") or lb.startswith("ctrl:")
 
     is_ctrl_row = "control" in row.work.lower() or row.work.lower().startswith("ctrl")
-    is_pair_row = w_slug.startswith("pair-")
+    is_pair_row = lib.is_pair_agent_name(s_tok) or (
+        (not s_tok or s_tok in ("none", "closed")) and lib.is_pair_agent_name(w_slug)
+    )
 
     ordered = sorted(
         live_sessions,
@@ -1354,47 +1382,59 @@ def _match_live_session(
     return None
 
 
+def _session_derived_pair_names(s: dict[str, str]) -> set[str]:
+    names: set[str] = set()
+    sname = s.get("name", "").lower()
+    slabel = (s.get("tab_label") or s.get("label") or "").lower()
+    if sname:
+        base = lib.extract_topic("", sname)
+        if base:
+            names.add(lib.derive_pair_name("", base).lower())
+    if slabel and ":" in slabel:
+        topic = lib.extract_topic(slabel, "")
+        if topic:
+            names.add(lib.derive_pair_name(slabel, "").lower())
+    return names
+
+
 def _match_pair_session(
     row: WorkRow,
     main_live: dict[str, str] | None,
     live_sessions: list[dict[str, str]],
     workspace_id: str = "",
 ) -> dict[str, str] | None:
+    main_pane = (main_live.get("pane_id") or "") if main_live else ""
+    main_host = (main_live.get("host") or "") if main_live else ""
+    main_ws = (main_live.get("workspace_id") or "") if main_live else ""
+    main_tab = (main_live.get("tab_id") or "") if main_live else ""
+
     ordered = sorted(
         live_sessions,
         key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
     )
-    pair_cands = [s for s in ordered if _is_pair_session(s)]
+    pair_cands: list[dict[str, str]] = []
+    for s in ordered:
+        if not _is_pair_session(s):
+            continue
+        if main_pane and s.get("pane_id") == main_pane:
+            continue
+        if main_live:
+            if main_host and s.get("host") and s.get("host") != main_host:
+                continue
+            if main_ws and s.get("workspace_id") and s.get("workspace_id") != main_ws:
+                continue
+        pair_cands.append(s)
     if not pair_cands:
         return None
 
-    # Pass 1: structural same-tab match (immune to 32-char name truncation)
-    if main_live and main_live.get("tab_id"):
-        m_host = main_live.get("host", "")
-        m_ws = main_live.get("workspace_id", "")
-        m_tab = main_live.get("tab_id", "")
-        m_pane = main_live.get("pane_id", "")
-        for s in pair_cands:
-            if s.get("pane_id") and s.get("pane_id") == m_pane:
-                continue
-            if (
-                s.get("tab_id") == m_tab
-                and (not m_host or not s.get("host") or s.get("host") == m_host)
-                and (not m_ws or not s.get("workspace_id") or s.get("workspace_id") == m_ws)
-            ):
-                return s
-
-    # Pass 2: explicit pair-<name> token in status.md Session cell
-    explicit_pairs = {m.lower() for m in re.findall(r"\bpair-[a-z0-9_-]+\b", row.session, re.I)}
-    if explicit_pairs:
-        for s in pair_cands:
-            if s.get("name", "").lower() in explicit_pairs:
-                return s
-
-    # Pass 3: slug or fallback sibling tab pair:<slug> match
+    # Build expected pair names & fallback tab labels for this work row
     w_slug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
     if "/" in row.work:
         w_slug = row.work.rsplit("/", 1)[-1].split(" (", 1)[0].strip(" `").lower()
+    explicit_pairs = {
+        m.lower()
+        for m in re.findall(r"(?<![A-Za-z0-9_-])pair-[a-z0-9_-]+\b", row.session, re.I)
+    }
     name_targets: set[str] = set()
     label_targets: set[str] = set()
     if w_slug and w_slug not in ("none", "closed"):
@@ -1402,19 +1442,55 @@ def _match_pair_session(
         name_targets.add(f"pair-{w_slug}"[:32].rstrip("-"))
         label_targets.add(f"pair:{w_slug}")
     if main_live:
-        m_name = main_live.get("name", "").lower()
-        m_base = m_name.removeprefix("work-").removeprefix("drive-").removeprefix("ctrl-")
-        if m_base:
-            name_targets.add(f"pair-{m_base}"[:32].rstrip("-"))
-        m_lbl = main_live.get("label", "").lower()
+        name_targets.update(_session_derived_pair_names(main_live))
+        m_lbl = (main_live.get("tab_label") or main_live.get("label") or "").lower()
         if ":" in m_lbl:
             m_topic = m_lbl.split(":", 1)[1].strip()
             if m_topic:
                 label_targets.add(f"pair:{m_topic}")
-                name_targets.add(f"pair-{m_topic}"[:32].rstrip("-"))
+
+    # Pass 1: structural same-tab match (ownership-aware when multiple workers share a tab)
+    if main_live and main_tab:
+        same_tab_pairs = [s for s in pair_cands if s.get("tab_id") == main_tab]
+        if same_tab_pairs:
+            same_tab_workers = [
+                w for w in live_sessions
+                if not _is_pair_session(w)
+                and w.get("tab_id") == main_tab
+                and (not main_host or not w.get("host") or w.get("host") == main_host)
+                and (not main_ws or not w.get("workspace_id") or w.get("workspace_id") == main_ws)
+            ]
+            preferred = name_targets | explicit_pairs
+            for s in same_tab_pairs:
+                if s.get("name", "").lower() in preferred:
+                    return s
+            if len(same_tab_workers) <= 1 and len(same_tab_pairs) == 1:
+                return same_tab_pairs[0]
+
+    def _allowed_cross_tab(s: dict[str, str], *, explicit: bool) -> bool:
+        s_tab = s.get("tab_id", "")
+        if not main_tab or not s_tab or s_tab == main_tab:
+            return True
+        s_lbl = (s.get("tab_label") or s.get("label") or "").strip().lower()
+        if lib.is_pair_tab_label(s_lbl):
+            return True
+        # Never steal a split pair living inside a different work:* / drive:* tab
+        if explicit and not s_lbl.startswith(("work:", "drive:", "ctrl:", "rev:", "crew:")):
+            return True
+        return False
+
+    # Pass 2: explicit pair-<name> token in status.md Session cell (within same host/workspace)
+    if explicit_pairs:
+        for s in pair_cands:
+            if s.get("name", "").lower() in explicit_pairs and _allowed_cross_tab(s, explicit=True):
+                return s
+
+    # Pass 3: slug or confirmed fallback sibling tab pair:<slug> match
     for s in pair_cands:
+        if not _allowed_cross_tab(s, explicit=False):
+            continue
         sname = s.get("name", "").lower()
-        slabel = s.get("label", "").lower()
+        slabel = (s.get("tab_label") or s.get("label") or "").lower()
         if sname in name_targets or slabel in label_targets:
             return s
     return None
@@ -1744,7 +1820,7 @@ def _build_control_progress_section(snap: BoardSnapshot, col_w: int) -> ColumnSe
             f"{dot} ", dot_style, slug, "title", badge, badge_style, w, min_gap=1,
         )
 
-        meta_bits: list[str] = [badge] if badge_overflowed else []
+        meta_bits: list[str] = []
         branch_full = wt.branch if wt else row.branch
         br_disp = clean_branch_display(branch_full, slug)
         if br_disp:
@@ -1766,6 +1842,9 @@ def _build_control_progress_section(snap: BoardSnapshot, col_w: int) -> ColumnSe
             meta_bits.append(stage_disp)
 
         body_lines: list[list[Span]] = []
+        if badge_overflowed:
+            for bl in wrap_display(badge, max(6, w - 2)):
+                body_lines.append([Span("  ", "normal"), Span(bl, badge_style)])
         if meta_bits:
             meta_str = " · ".join(meta_bits)
             for ml in wrap_display(meta_str, max(6, w - 2)):
@@ -1778,6 +1857,10 @@ def _build_control_progress_section(snap: BoardSnapshot, col_w: int) -> ColumnSe
                 body_lines.append([Span("  ", "normal"), Span(ll, "muted")])
 
         d_meta_parts: list[str] = []
+        if pair_live:
+            pr = short_runner(pair_live.get("runner", "")) or "?"
+            pst = pair_live.get("state", "?")
+            d_meta_parts.append(f"Pair: {pair_live.get('name', 'pair')} ({pr}, {pst})")
         if branch_full and branch_full not in ("—", "-"):
             ahead = f" (+{wt.commits_ahead}c)" if (wt and wt.commits_ahead) else (f" (base {wt.head_sha})" if wt else "")
             dirty_s = " [dirty]" if (wt and wt.dirty) else ""
@@ -1786,10 +1869,6 @@ def _build_control_progress_section(snap: BoardSnapshot, col_w: int) -> ColumnSe
             d_meta_parts.append(f"Latest: {wt.head_sha} {wt.last_commit_subject}")
         elif stage_disp:
             d_meta_parts.append(f"Stage: {stage_disp}")
-        if pair_live:
-            pr = short_runner(pair_live.get("runner", "")) or "?"
-            pst = pair_live.get("state", "?")
-            d_meta_parts.append(f"Pair: {pair_live.get('name', 'pair')} ({pr}, {pst})")
 
         cards.append(
             Card(
@@ -2298,28 +2377,41 @@ def _build_columns_for_view(snap: BoardSnapshot, width: int, view: str) -> tuple
         col_widths, gutter = _column_geometry(width, max_cols=1)
         w = max(12, col_widths[0] - 2)
         if snap.role == "chief":
-            # Group same-tab pair-* sessions right beneath their parent work session
+            # Group same-tab pair-* sessions right beneath their owning parent work session
             ordered_live: list[tuple[dict[str, str], bool]] = []
-            attached_pairs: dict[tuple[str, str, str], list[dict[str, str]]] = {}
-            parent_tabs: set[tuple[str, str, str]] = set()
+            parents_by_tab: dict[tuple[str, str, str], list[dict[str, str]]] = {}
             for s in snap.live_sessions:
                 tkey = (s.get("host", ""), s.get("workspace_id", ""), s.get("tab_id", ""))
                 if not _is_pair_session(s) and tkey[2]:
-                    parent_tabs.add(tkey)
+                    parents_by_tab.setdefault(tkey, []).append(s)
+
+            attached_by_parent: dict[int, list[dict[str, str]]] = {}
+            attached_pair_ids: set[int] = set()
             for s in snap.live_sessions:
+                if not _is_pair_session(s):
+                    continue
                 tkey = (s.get("host", ""), s.get("workspace_id", ""), s.get("tab_id", ""))
-                if _is_pair_session(s) and tkey[2] and tkey in parent_tabs:
-                    attached_pairs.setdefault(tkey, []).append(s)
-            emitted_tabs: set[tuple[str, str, str]] = set()
+                tab_parents = parents_by_tab.get(tkey, [])
+                if not tab_parents:
+                    continue
+                owner_parent: dict[str, str] | None = None
+                sname = s.get("name", "").lower()
+                if len(tab_parents) == 1:
+                    owner_parent = tab_parents[0]
+                else:
+                    matched_parents = [p for p in tab_parents if sname in _session_derived_pair_names(p)]
+                    if len(matched_parents) == 1:
+                        owner_parent = matched_parents[0]
+                if owner_parent is not None:
+                    attached_by_parent.setdefault(id(owner_parent), []).append(s)
+                    attached_pair_ids.add(id(s))
+
             for s in snap.live_sessions:
-                tkey = (s.get("host", ""), s.get("workspace_id", ""), s.get("tab_id", ""))
-                if _is_pair_session(s) and tkey[2] and tkey in parent_tabs:
+                if id(s) in attached_pair_ids:
                     continue
                 ordered_live.append((s, False))
-                if tkey[2] and tkey in attached_pairs and tkey not in emitted_tabs:
-                    emitted_tabs.add(tkey)
-                    for ps in attached_pairs[tkey]:
-                        ordered_live.append((ps, True))
+                for ps in attached_by_parent.get(id(s), []):
+                    ordered_live.append((ps, True))
 
             cards: list[Card] = []
             for s, is_child_pair in ordered_live:
@@ -2336,8 +2428,14 @@ def _build_columns_for_view(snap: BoardSnapshot, width: int, view: str) -> tuple
                     prefix, dot_style, sname, "title", badge, dot_style, w, min_gap=2,
                 )
                 sub_indent = "      " if is_child_pair else "  "
-                sub_parts = ([badge] if overflow else []) + ([f"tab: {slabel}"] if slabel and slabel != sname else [])
-                sub_lines = [[Span(sub_indent, "normal"), Span(" · ".join(sub_parts), "muted")]] if sub_parts else []
+                sub_w = max(6, w - display_width(sub_indent))
+                sub_lines: list[list[Span]] = []
+                if overflow:
+                    for bl in wrap_display(badge, sub_w):
+                        sub_lines.append([Span(sub_indent, "normal"), Span(bl, dot_style)])
+                if slabel and slabel != sname:
+                    for tl in wrap_display(f"tab: {slabel}", sub_w):
+                        sub_lines.append([Span(sub_indent, "normal"), Span(tl, "muted")])
                 cards.append(
                     Card(
                         category="SESSION",

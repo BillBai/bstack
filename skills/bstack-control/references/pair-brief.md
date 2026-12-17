@@ -2,9 +2,10 @@
 
 A pair companion is a **read-only side-by-side co-pilot** opened in the right half of a
 work session's tab (`pair-<topic>` beside `work-<topic>`). It starts with no chat history,
-so everything it needs is in this brief or in files this brief names. Write it to
-`control/briefs/pair-<topic>.md` (control session) or `briefs/pair-<topic>.md`
-(chief-of-staff); the startup prompt names that file.
+so everything it needs is in this brief or in files this brief names. Write it to the
+disjoint companion directory `control/briefs/pairs/<topic>.md` (control session) or
+`briefs/pairs/<topic>.md` (chief-of-staff) so it never collides with a work item named
+`pair-*`; the startup prompt names that file.
 
 Use an isolated plain cwd (`control/work/<topic>/pair/` for control, `work/<topic>/pair/`
 for chief) outside any Git worktree so companion notes never dirty `git status`. Cite
@@ -28,8 +29,8 @@ communication preferences and follow them strictly.
 - **Strictly read-only** over all repository, worktree, and main-session output directories:
   - Tracked worktree / work dir (read-only): `<path>` (branch `<branch>`, records `<path>`).
   - Tracked main session (read-only): tab `<work:topic>`, pane `<work-topic>`
-    (`<runner>/<model>`). Read its live screen via:
-    `bstack-host read <work-topic> --lines 100`
+    (stable ID `<anchor-pane-id>`, `<runner>/<model>`). Read its live screen via:
+    `bstack-host read <anchor-name-or-pane-id> --lines 100`
   - Main checkout (read-only): `<path>` (`<main>` @ `<commit>`).
   - <Optional probes, logs, or extra reference paths (read-only).>
 - Edit nothing outside your plain cwd, and never send commands or messages into

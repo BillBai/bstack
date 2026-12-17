@@ -105,15 +105,24 @@ bstack-host pair close <main-pane>
   while naming the right pane `pair-<topic>`. On narrower screens, falls back to a sibling
   tab `pair:<topic>` (`placement=tab`) with a warning (pass `--on-narrow skip` to skip
   instead, or `--force` to split anyway).
+- **Read-only boundary & CWD:** always pass an isolated plain `--cwd` outside any Git
+  worktree (e.g., `control/work/<topic>/pair/`). For `codex`, `pair open` automatically
+  omits `--add-dir` so repository/workspace paths are not marked writable under
+  `workspace-write`; on runners without a write-root sandbox (`claude`, `agy`, `cursor`,
+  `pi`), read-only isolation over repository files is behavioral via the isolated cwd and
+  explicit brief rules.
 - **Idempotent & safe:** calling `pair open` when a pair pane is already attached returns
-  `status=already-open`. `pair close <main-pane>` (or `bstack-host close pair-<topic>`)
-  closes **only** the pair pane (or its fallback `pair:<topic>` tab), leaving the main work
-  session untouched.
+  `status=already-open` (or `status=blocked` with exit code `2` if it is still waiting on a
+  trust prompt, and fails cleanly if a `--keep-open` pair process exited). `pair close
+  <main-pane>` (or `bstack-host close <pair-name>`) closes **only** the pair pane (or its
+  confirmed sole-pane fallback `pair:<topic>` tab), leaving the main work session untouched.
 - **Directory trust dialogs (strict):** never send keys to bypass a trust prompt. If
   `pair open` exits `2` (`status=blocked`), notify the owner to approve it in that tab; in
-  active mode you may run a **one-shot** `bstack-host wait pair-<topic> --until idle` solely
-  to deliver `"Read <pair brief path> and follow it."` once approved, then stop watching
-  `pair-<topic>`.
+  active mode you may run a **one-shot, bounded** `bstack-host wait <returned-pane-id>
+  --until idle --timeout 300000` (using the returned `pane_id`, not an untruncated guessed
+  name), verify the dialog cleared and the brief was not already submitted via
+  `bstack-host read <returned-pane-id> --lines 25`, deliver `"Read <pair brief path> and
+  follow it."` once, and then stop watching the pair pane.
 
 ## Companion board pane (`bstack-board`)
 
@@ -164,8 +173,9 @@ bstack-host board status
   - `bstack-host close work-<topic>` closes the whole tab/window when its only companions
     are `pair-*`, `bstack-board`, or unnamed shells (pass `--pane` to close only that pane,
     or `--tab` / the tab label `work:<topic>` to force closing the entire tab).
-  - If the pair fell back to a sibling tab `pair:<topic>` on a narrow screen, also run
-    `bstack-host pair close work-<topic>` (or `bstack-host close pair-<topic>`).
+  - If the pair fell back to a sibling tab `pair:<topic>` on a narrow screen, close the
+    pair **first** (while the main pane is still live: `bstack-host pair close <main-pane>`
+    or directly `bstack-host close <pair-name-or-pane-id>`) before closing `work-<topic>`.
   - Leave review tabs or worktrees opened by a work session itself untouched unless asked.
 - **Remove a worktree (owner permission only):** confirm the worktree and any initialized
   submodule are clean and submodule commits are on their remote; a worktree with an

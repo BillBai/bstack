@@ -36,7 +36,8 @@ KNOWN_MODEL_TOKENS = (
 )
 
 AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-HERDR_TAB_ID_RE = re.compile(r"^w[A-Za-z0-9]+:t[A-Za-z0-9]+$")
+HERDR_TAB_ID_RE = re.compile(r"^w\d+:t\d+$")
+HERDR_PANE_ID_RE = re.compile(r"^w\d+:p\d+$")
 TRUST_DIALOG_RE = re.compile(
     r"(trust this (workspace|directory|folder)"
     r"|do you trust the files"
@@ -124,9 +125,18 @@ def validate_agent_name(name: str) -> str:
     return name
 
 
-def is_pair_name(name: str) -> bool:
+def is_pair_agent_name(name: str) -> bool:
     low = name.strip().lower()
-    return low.startswith(PAIR_NAME_PREFIX) or low.startswith(PAIR_TAB_PREFIX)
+    return low.startswith(PAIR_NAME_PREFIX) and len(low) > len(PAIR_NAME_PREFIX)
+
+
+def is_pair_tab_label(label: str) -> bool:
+    low = label.strip().lower()
+    return low.startswith(PAIR_TAB_PREFIX) and len(low) > len(PAIR_TAB_PREFIX)
+
+
+def is_pair_name(name: str) -> bool:
+    return is_pair_agent_name(name) or is_pair_tab_label(name)
 
 
 def extract_topic(tab_label: str = "", agent_name: str = "") -> str:
@@ -144,13 +154,28 @@ def extract_topic(tab_label: str = "", agent_name: str = "") -> str:
     return tl or an
 
 
-def derive_pair_name(tab_label: str = "", agent_name: str = "", explicit_name: str = "") -> str:
+def derive_pair_name(
+    tab_label: str = "",
+    agent_name: str = "",
+    explicit_name: str = "",
+    fallback_suffix: str = "agent",
+) -> str:
     if explicit_name:
-        return validate_agent_name(explicit_name)
+        validate_agent_name(explicit_name)
+        if not is_pair_agent_name(explicit_name):
+            raise BstackError(
+                f"Invalid pair pane name '{explicit_name}': must start with '{PAIR_NAME_PREFIX}' "
+                f"(for example '{PAIR_NAME_PREFIX}{explicit_name}')."
+            )
+        return explicit_name
     topic = extract_topic(tab_label, agent_name)
-    if topic:
-        return sanitize_agent_name(f"{PAIR_NAME_PREFIX}{topic}", "pair-agent")
-    return "pair-agent"
+    clean_topic = re.sub(r"[^a-z0-9_-]+", "-", topic.lower()).strip("-")
+    if clean_topic:
+        cand = sanitize_agent_name(f"{PAIR_NAME_PREFIX}{clean_topic}", "")
+        if is_pair_agent_name(cand):
+            return cand
+    fb = re.sub(r"[^a-z0-9_-]+", "-", fallback_suffix.lower()).strip("-") or "agent"
+    return sanitize_agent_name(f"{PAIR_NAME_PREFIX}{fb}", "pair-agent")
 
 
 def runner_binary(runner: str) -> str:
@@ -236,6 +261,7 @@ def build_runner_args(
     extra_args: list[str] | tuple[str, ...] = (),
     require_model: bool = False,
     env: dict[str, str] | None = None,
+    read_only_pair: bool = False,
 ) -> list[str]:
     """Build canonical CLI arguments for a runner."""
     if runner not in SUPPORTED_RUNNERS:
@@ -249,10 +275,12 @@ def build_runner_args(
 
     claude_roots = _claude_additional_dirs(env) if runner == "claude" else ()
     add_dir_flags: list[str] = []
-    for d in add_dirs:
-        if runner == "claude" and _path_covered_by(d, claude_roots):
-            continue
-        add_dir_flags.extend(["--add-dir", d])
+    # In Codex, --add-dir marks directories writable; omit it for read-only pair companions
+    if not (read_only_pair and runner == "codex"):
+        for d in add_dirs:
+            if runner == "claude" and _path_covered_by(d, claude_roots):
+                continue
+            add_dir_flags.extend(["--add-dir", d])
 
     args: list[str] = []
     if runner == "claude":
@@ -763,6 +791,99 @@ class HerdrBackend:
             "role": role,
         }
 
+    def _herdr_tabs(self, workspace_id: str = "", timeout_s: float | None = 5.0) -> list[dict[str, Any]] | None:
+        cmd = [self.bin, "tab", "list", *(["--workspace", workspace_id] if workspace_id else [])]
+        res = _run(cmd, check=False, timeout_s=timeout_s)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return None
+        tabs = (data.get("result") or {}).get("tabs") if isinstance(data, dict) else None
+        if tabs is None and isinstance(data, dict):
+            tabs = data.get("tabs")
+        if not isinstance(tabs, list):
+            return None
+        return [t for t in tabs if isinstance(t, dict)]
+
+    def _herdr_tab_label_map(self, workspace_id: str = "", timeout_s: float | None = 5.0) -> dict[str, str] | None:
+        tabs = self._herdr_tabs(workspace_id=workspace_id, timeout_s=timeout_s)
+        if tabs is None:
+            return None
+        out: dict[str, str] = {}
+        for t in tabs:
+            tid = str(t.get("tab_id") or "")
+            lbl = str(t.get("label") or "")
+            if tid and lbl:
+                out[tid] = lbl
+        return out
+
+    def _herdr_panes_in_tab_checked(
+        self,
+        tab_id: str,
+        workspace_id: str = "",
+        timeout_s: float | None = 5.0,
+    ) -> list[dict[str, Any]] | None:
+        if not tab_id:
+            return None
+        cmd = [self.bin, "pane", "list", *(["--workspace", workspace_id] if workspace_id else [])]
+        res = _run(cmd, check=False, timeout_s=timeout_s)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return None
+        panes = (data.get("result") or {}).get("panes") if isinstance(data, dict) else None
+        if panes is None and isinstance(data, dict):
+            panes = data.get("panes")
+        if not isinstance(panes, list):
+            return None
+        return [p for p in panes if isinstance(p, dict) and str(p.get("tab_id") or "") == tab_id]
+
+    @staticmethod
+    def _is_herdr_board_pane(pane: dict[str, Any]) -> bool:
+        candidates = (
+            pane.get("label"),
+            pane.get("pane_label"),
+            pane.get("title"),
+            pane.get("name"),
+            pane.get("terminal_title_stripped"),
+            pane.get("terminal_title"),
+        )
+        return any(str(c or "").strip().lower() == BOARD_PANE_LABEL for c in candidates)
+
+    def _normalize_herdr_agents(
+        self,
+        raw: Any,
+        ws_filter: str,
+        tab_labels: dict[str, str] | None,
+    ) -> list[dict[str, str]]:
+        tmap = tab_labels or {}
+        items: list[dict[str, str]] = []
+        for a in raw or []:
+            if not isinstance(a, dict):
+                continue
+            ws = str(a.get("workspace_id") or "")
+            if ws_filter and ws and ws != ws_filter:
+                continue
+            name = str(a.get("name") or a.get("agent_name") or a.get("pane_id") or "")
+            tid = str(a.get("tab_id") or "")
+            real_tab_label = str(tmap.get(tid) or a.get("tab_label") or "")
+            items.append({
+                "host": "herdr",
+                "name": name,
+                "label": real_tab_label or name,
+                "tab_label": real_tab_label,
+                "runner": str(a.get("agent") or a.get("kind") or a.get("agent_kind") or ""),
+                "state": str(a.get("agent_status") or a.get("status") or "unknown"),
+                "pane_id": str(a.get("pane_id") or ""),
+                "tab_id": tid,
+                "workspace_id": ws,
+            })
+        return items
+
     def list_sessions(
         self,
         workspace_id: str = "",
@@ -777,24 +898,8 @@ class HerdrBackend:
         if raw is None:
             raw = data.get("agents") if isinstance(data, dict) else []
         ws_filter = "" if all_workspaces else (workspace_id or self.env.get("HERDR_WORKSPACE_ID", ""))
-        items: list[dict[str, str]] = []
-        for a in raw or []:
-            if not isinstance(a, dict):
-                continue
-            ws = str(a.get("workspace_id") or "")
-            if ws_filter and ws and ws != ws_filter:
-                continue
-            items.append({
-                "host": "herdr",
-                "name": str(a.get("name") or a.get("agent_name") or a.get("pane_id") or ""),
-                "label": str(a.get("tab_label") or a.get("name") or ""),
-                "runner": str(a.get("agent") or a.get("kind") or a.get("agent_kind") or ""),
-                "state": str(a.get("agent_status") or a.get("status") or "unknown"),
-                "pane_id": str(a.get("pane_id") or ""),
-                "tab_id": str(a.get("tab_id") or ""),
-                "workspace_id": ws,
-            })
-        return items
+        tmap = self._herdr_tab_label_map(workspace_id=ws_filter, timeout_s=timeout_s or 5.0)
+        return self._normalize_herdr_agents(raw, ws_filter, tmap)
 
     def _parse_status(self, raw: str) -> str:
         try:
@@ -922,7 +1027,13 @@ class HerdrBackend:
             return res.stdout
         return _run([self.bin, "agent", "read", target, "--source", "visible"]).stdout
 
-    def _try_list_sessions(self, workspace_id: str = "", all_workspaces: bool = False) -> list[dict[str, str]] | None:
+    def _try_list_sessions(
+        self,
+        workspace_id: str = "",
+        all_workspaces: bool = False,
+        *,
+        include_tab_labels: bool = True,
+    ) -> list[dict[str, str]] | None:
         res = _run([self.bin, "agent", "list"], check=False, timeout_s=5.0)
         if res.returncode != 0 or not res.stdout.strip():
             return None
@@ -932,26 +1043,50 @@ class HerdrBackend:
             return None
         raw = (data.get("result") or {}).get("agents")
         if raw is None:
-            raw = data.get("agents") if isinstance(data, dict) else []
+            raw = data.get("agents") if isinstance(data, dict) else None
+        if not isinstance(raw, list):
+            return None
         ws_filter = "" if all_workspaces else (workspace_id or self.env.get("HERDR_WORKSPACE_ID", ""))
-        items: list[dict[str, str]] = []
-        for a in raw or []:
-            if not isinstance(a, dict):
-                continue
-            ws = str(a.get("workspace_id") or "")
-            if ws_filter and ws and ws != ws_filter:
-                continue
-            items.append({
-                "host": "herdr",
-                "name": str(a.get("name") or a.get("agent_name") or a.get("pane_id") or ""),
-                "label": str(a.get("tab_label") or a.get("name") or ""),
-                "runner": str(a.get("agent") or a.get("kind") or a.get("agent_kind") or ""),
-                "state": str(a.get("agent_status") or a.get("status") or "unknown"),
-                "pane_id": str(a.get("pane_id") or ""),
-                "tab_id": str(a.get("tab_id") or ""),
-                "workspace_id": ws,
-            })
-        return items
+        tmap = self._herdr_tab_label_map(workspace_id=ws_filter) if include_tab_labels else None
+        return self._normalize_herdr_agents(raw, ws_filter, tmap)
+
+    def _find_herdr_tabs_by_label(self, target_label: str, workspace_id: str = "") -> list[dict[str, str]]:
+        """Locate Herdr tabs by REAL tab label only (never synthesized from agent names)."""
+        want = target_label.strip().lower()
+        ws_filter = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
+        tabs = self._herdr_tabs(workspace_id=ws_filter)
+        if tabs is not None:
+            matches: list[dict[str, str]] = []
+            for t in tabs:
+                tws = str(t.get("workspace_id") or "")
+                if workspace_id and tws and tws != workspace_id:
+                    continue
+                if str(t.get("label") or "").strip().lower() == want:
+                    matches.append({
+                        "tab_id": str(t.get("tab_id") or ""),
+                        "workspace_id": tws,
+                        "label": str(t.get("label") or ""),
+                    })
+            return [m for m in matches if m["tab_id"]]
+        # Legacy/mock fallback only when `tab list` is unavailable: use explicit `tab_label` field only
+        listed = self._try_list_sessions(
+            workspace_id=workspace_id,
+            all_workspaces=not bool(workspace_id),
+            include_tab_labels=False,
+        )
+        if listed is None:
+            return []
+        seen: dict[str, dict[str, str]] = {}
+        for a in listed:
+            real_lbl = a.get("tab_label", "").strip()
+            tid = a.get("tab_id", "")
+            if tid and real_lbl and real_lbl.lower() == want and tid not in seen:
+                seen[tid] = {
+                    "tab_id": tid,
+                    "workspace_id": a.get("workspace_id", ""),
+                    "label": real_lbl,
+                }
+        return list(seen.values())
 
     def close(self, *, target: str, workspace_id: str = "", scope: str = "auto") -> dict[str, str]:
         if scope not in ("auto", "pane", "tab"):
@@ -971,19 +1106,21 @@ class HerdrBackend:
             data = _parse_json(get_res.stdout, "herdr agent get")
             agent = (data.get("result") or {}).get("agent") or data.get("result") or {}
         else:
-            # Allow closing a tab by tab label (e.g., work:foo)
-            listed = self._try_list_sessions(workspace_id=workspace_id, all_workspaces=not bool(workspace_id)) or []
-            tab_matches = [a for a in listed if a.get("label", "").lower() == target.lower()]
-            tab_ids = sorted({a["tab_id"] for a in tab_matches if a.get("tab_id")})
-            if len(tab_ids) == 1:
+            # Allow closing a tab strictly by a verified REAL tab label (never synthetic agent name)
+            tab_matches = self._find_herdr_tabs_by_label(target, workspace_id=workspace_id)
+            if len(tab_matches) == 1:
                 if scope == "pane":
                     raise BstackError(f"--pane requires a specific agent name or pane ID, not tab label '{target}'.")
-                _run([self.bin, "tab", "close", tab_ids[0]])
-                return {"host": "herdr", "closed": tab_ids[0], "scope": "tab"}
-            if len(tab_ids) > 1:
-                raise BstackError(f"Ambiguous Herdr tab label '{target}' matches multiple tabs ({', '.join(tab_ids)}).")
+                tid = tab_matches[0]["tab_id"]
+                _run([self.bin, "tab", "close", tid])
+                return {"host": "herdr", "closed": tid, "scope": "tab"}
+            if len(tab_matches) > 1:
+                ids = ", ".join(m["tab_id"] for m in tab_matches)
+                raise BstackError(f"Ambiguous Herdr tab label '{target}' matches multiple tabs ({ids}).")
             detail = (get_res.stderr or get_res.stdout).strip()
-            raise BstackError(f"Command failed ({get_res.returncode}): {shlex.join([self.bin, 'agent', 'get', target])}\n{detail}")
+            raise BstackError(
+                f"Command failed ({get_res.returncode}): {shlex.join([self.bin, 'agent', 'get', target])}\n{detail}"
+            )
 
         agent_ws = str(agent.get("workspace_id") or "")
         if workspace_id and agent_ws and agent_ws != workspace_id:
@@ -1006,8 +1143,8 @@ class HerdrBackend:
             _run([self.bin, "tab", "close", tab_id])
             return {"host": "herdr", "closed": tab_id, "scope": "tab"}
 
-        # Role-aware safe auto scope
-        target_is_pair = is_pair_name(agent_name) or is_pair_name(target)
+        # Role-aware safe auto scope: never widen to tab close unless topology is confirmed safe
+        target_is_pair = is_pair_agent_name(agent_name) or is_pair_agent_name(target)
         if target_is_pair:
             if not pane_id:
                 raise BstackError(f"Could not resolve Herdr pane_id for pair target '{target}'")
@@ -1015,26 +1152,48 @@ class HerdrBackend:
             return {"host": "herdr", "closed": pane_id, "scope": "pane"}
 
         if tab_id and pane_id:
-            siblings = self._try_list_sessions(workspace_id=agent_ws or workspace_id, all_workspaces=not bool(agent_ws or workspace_id))
-            if siblings is not None:
-                unrelated_siblings = [
-                    s for s in siblings
-                    if s.get("tab_id") == tab_id
-                    and s.get("pane_id") != pane_id
-                    and not is_pair_name(s.get("name", ""))
-                    and s.get("name", "").strip().lower() != BOARD_PANE_LABEL
-                ]
-                if unrelated_siblings:
-                    _run([self.bin, "pane", "close", pane_id])
-                    return {"host": "herdr", "closed": pane_id, "scope": "pane"}
-
-        if not tab_id:
-            if pane_id:
+            ws_scope = agent_ws or workspace_id
+            siblings = self._try_list_sessions(
+                workspace_id=ws_scope,
+                all_workspaces=not bool(ws_scope),
+                include_tab_labels=False,
+            )
+            panes = self._herdr_panes_in_tab_checked(tab_id, workspace_id=ws_scope)
+            if siblings is None or panes is None:
+                # Incomplete topology discovery: fail safe by closing only the resolved pane
                 _run([self.bin, "pane", "close", pane_id])
                 return {"host": "herdr", "closed": pane_id, "scope": "pane"}
-            raise BstackError(f"Could not resolve Herdr tab_id for '{target}'")
-        _run([self.bin, "tab", "close", tab_id])
-        return {"host": "herdr", "closed": tab_id, "scope": "tab"}
+
+            same_tab_agents = [s for s in siblings if s.get("tab_id") == tab_id]
+            pair_pane_ids = {
+                s.get("pane_id", "") for s in same_tab_agents if is_pair_agent_name(s.get("name", ""))
+            }
+            unrelated_agents = [
+                s for s in same_tab_agents
+                if s.get("pane_id") != pane_id
+                and not is_pair_agent_name(s.get("name", ""))
+                and s.get("name", "").strip().lower() != BOARD_PANE_LABEL
+            ]
+            unrelated_panes = [
+                p for p in panes
+                if str(p.get("pane_id") or "") not in (pane_id, "")
+                and str(p.get("pane_id") or "") not in pair_pane_ids
+                and not self._is_herdr_board_pane(p)
+            ]
+            if unrelated_agents or unrelated_panes:
+                _run([self.bin, "pane", "close", pane_id])
+                return {"host": "herdr", "closed": pane_id, "scope": "pane"}
+
+            _run([self.bin, "tab", "close", tab_id])
+            return {"host": "herdr", "closed": tab_id, "scope": "tab"}
+
+        if pane_id:
+            _run([self.bin, "pane", "close", pane_id])
+            return {"host": "herdr", "closed": pane_id, "scope": "pane"}
+        if tab_id:
+            _run([self.bin, "tab", "close", tab_id])
+            return {"host": "herdr", "closed": tab_id, "scope": "tab"}
+        raise BstackError(f"Could not resolve Herdr pane_id or tab_id for '{target}'")
 
     def focus(self, *, target: str, workspace_id: str = "") -> dict[str, str]:
         del workspace_id
@@ -1220,28 +1379,47 @@ class HerdrBackend:
         return self.board_open(**kwargs)
 
     def _resolve_herdr_anchor(self, target: str = "", workspace_id: str = "") -> dict[str, str]:
-        ws_default = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
+        ws_env = self.env.get("HERDR_WORKSPACE_ID", "")
+        ws_default = workspace_id or ws_env
         if not target:
             pane_id = self.env.get("HERDR_PANE_ID", "")
             tab_id = self.env.get("HERDR_TAB_ID", "")
             if not pane_id:
                 raise BstackError("HERDR_PANE_ID is not set; pass a target agent/pane or run inside Herdr.")
-            listed = self._try_list_sessions(workspace_id=ws_default, all_workspaces=not bool(ws_default)) or []
-            for a in listed:
-                if a.get("pane_id") == pane_id:
-                    return a
-            if not tab_id:
-                layout = self._herdr_layout(pane_id)
-                tab_id = str(layout.get("tab_id") or "")
+            pane_ws = pane_id.split(":", 1)[0] if HERDR_PANE_ID_RE.match(pane_id) else ws_env
+            if workspace_id and pane_ws and pane_ws != workspace_id:
+                raise BstackError(
+                    f"Current Herdr pane '{pane_id}' belongs to workspace '{pane_ws}', not '{workspace_id}'."
+                )
+            layout = self._herdr_layout(pane_id)
+            if layout:
+                lay_tid = str(layout.get("tab_id") or "")
+                if lay_tid:
+                    tab_id = lay_tid
+                lay_ws = str(layout.get("workspace_id") or (lay_tid.split(":", 1)[0] if HERDR_TAB_ID_RE.match(lay_tid) else ""))
+                if workspace_id and lay_ws and lay_ws != workspace_id:
+                    raise BstackError(
+                        f"Current Herdr pane '{pane_id}' belongs to workspace '{lay_ws}', not '{workspace_id}'."
+                    )
+                if lay_ws:
+                    pane_ws = lay_ws
+            listed = self._try_list_sessions(workspace_id=pane_ws or ws_default, all_workspaces=not bool(pane_ws or ws_default))
+            if listed:
+                for a in listed:
+                    if a.get("pane_id") == pane_id:
+                        return a
+            tmap = self._herdr_tab_label_map(workspace_id=pane_ws or ws_default) or {}
+            real_lbl = tmap.get(tab_id, "")
             return {
                 "host": "herdr",
                 "name": pane_id,
-                "label": "",
+                "label": real_lbl or pane_id,
+                "tab_label": real_lbl,
                 "runner": "",
                 "state": "unknown",
                 "pane_id": pane_id,
                 "tab_id": tab_id,
-                "workspace_id": ws_default,
+                "workspace_id": pane_ws or ws_default,
             }
 
         get_res = _run([self.bin, "agent", "get", target], check=False)
@@ -1251,18 +1429,25 @@ class HerdrBackend:
             a_ws = str(a.get("workspace_id") or "")
             if workspace_id and a_ws and a_ws != workspace_id:
                 raise BstackError(f"Herdr target '{target}' belongs to workspace '{a_ws}', not '{workspace_id}'.")
+            a_tid = str(a.get("tab_id") or "")
+            tmap = self._herdr_tab_label_map(workspace_id=a_ws or ws_default) or {}
+            real_lbl = str(tmap.get(a_tid) or a.get("tab_label") or "")
+            a_name = str(a.get("name") or a.get("agent_name") or target)
             return {
                 "host": "herdr",
-                "name": str(a.get("name") or a.get("agent_name") or target),
-                "label": str(a.get("tab_label") or a.get("name") or ""),
+                "name": a_name,
+                "label": real_lbl or a_name,
+                "tab_label": real_lbl,
                 "runner": str(a.get("agent") or a.get("kind") or a.get("agent_kind") or ""),
                 "state": str(a.get("agent_status") or a.get("status") or "unknown"),
                 "pane_id": str(a.get("pane_id") or ""),
-                "tab_id": str(a.get("tab_id") or ""),
+                "tab_id": a_tid,
                 "workspace_id": a_ws or ws_default,
             }
 
-        listed = self._try_list_sessions(workspace_id=workspace_id, all_workspaces=not bool(workspace_id)) or []
+        listed = self._try_list_sessions(workspace_id=workspace_id, all_workspaces=not bool(workspace_id))
+        if listed is None:
+            raise BstackError(f"Herdr target '{target}' lookup failed (agent list unavailable).")
         exact = [a for a in listed if a.get("pane_id") == target or a.get("name", "").lower() == target.lower()]
         if len(exact) == 1:
             return exact[0]
@@ -1270,90 +1455,184 @@ class HerdrBackend:
             ids = ", ".join(a.get("pane_id", "") for a in exact)
             raise BstackError(f"Ambiguous Herdr target '{target}' matches multiple panes ({ids}).")
 
-        by_tab = [
-            a for a in listed
-            if a.get("tab_id") == target or a.get("label", "").lower() == target.lower()
-        ]
-        if by_tab:
-            non_pair = [a for a in by_tab if not is_pair_name(a.get("name", ""))]
+        # Tab ID or REAL tab label lookup (never synthetic agent name)
+        tab_ids: list[str] = []
+        if HERDR_TAB_ID_RE.match(target):
+            if workspace_id and not target.startswith(f"{workspace_id}:"):
+                raise BstackError(f"Herdr tab '{target}' does not belong to workspace '{workspace_id}'.")
+            tab_ids = [target]
+        else:
+            tab_matches = self._find_herdr_tabs_by_label(target, workspace_id=workspace_id)
+            if len(tab_matches) > 1:
+                ids = ", ".join(m["tab_id"] for m in tab_matches)
+                raise BstackError(f"Ambiguous Herdr tab label '{target}' matches multiple tabs ({ids}).")
+            if len(tab_matches) == 1:
+                tab_ids = [tab_matches[0]["tab_id"]]
+
+        if tab_ids:
+            tid = tab_ids[0]
+            by_tab = [a for a in listed if a.get("tab_id") == tid]
+            if is_pair_tab_label(target):
+                pair_occupants = [a for a in by_tab if is_pair_agent_name(a.get("name", ""))]
+                if len(pair_occupants) == 1:
+                    return pair_occupants[0]
+                if len(pair_occupants) > 1:
+                    desc = ", ".join(f"{a.get('name', '')} ({a.get('pane_id', '')})" for a in pair_occupants)
+                    raise BstackError(f"Herdr pair tab '{target}' has multiple companions ({desc}); pass an explicit pair name or pane ID.")
+                raise BstackError(f"Herdr tab '{target}' contains no live pair-* companion.")
+            non_pair = [
+                a for a in by_tab
+                if not is_pair_agent_name(a.get("name", ""))
+                and a.get("name", "").strip().lower() != BOARD_PANE_LABEL
+            ]
             if len(non_pair) == 1:
                 return non_pair[0]
+            if len(non_pair) > 1:
+                desc = ", ".join(f"{a.get('name', '')} ({a.get('pane_id', '')})" for a in non_pair)
+                raise BstackError(f"Herdr tab '{target}' has multiple worker panes ({desc}); specify an agent name or pane ID.")
             if len(by_tab) == 1:
                 return by_tab[0]
-            desc = ", ".join(f"{a.get('name', '')} ({a.get('pane_id', '')})" for a in by_tab)
-            raise BstackError(f"Herdr tab '{target}' has multiple panes ({desc}); specify an agent name or pane ID.")
+            raise BstackError(f"Herdr tab '{target}' has no targetable agent pane.")
 
-        if ":p" in target:
+        if HERDR_PANE_ID_RE.match(target):
+            pane_ws = target.split(":", 1)[0]
+            if workspace_id and pane_ws != workspace_id:
+                raise BstackError(f"Herdr pane '{target}' belongs to workspace '{pane_ws}', not '{workspace_id}'.")
             layout = self._herdr_layout(target)
             if layout:
+                lay_tid = str(layout.get("tab_id") or "")
+                lay_ws = str(layout.get("workspace_id") or (lay_tid.split(":", 1)[0] if HERDR_TAB_ID_RE.match(lay_tid) else pane_ws))
+                if workspace_id and lay_ws and lay_ws != workspace_id:
+                    raise BstackError(f"Herdr pane '{target}' belongs to workspace '{lay_ws}', not '{workspace_id}'.")
+                tmap = self._herdr_tab_label_map(workspace_id=lay_ws) or {}
+                real_lbl = tmap.get(lay_tid, "")
                 return {
                     "host": "herdr",
                     "name": target,
-                    "label": "",
+                    "label": real_lbl or target,
+                    "tab_label": real_lbl,
                     "runner": "",
                     "state": "unknown",
                     "pane_id": target,
-                    "tab_id": str(layout.get("tab_id") or ""),
-                    "workspace_id": target.split(":", 1)[0] or ws_default,
+                    "tab_id": lay_tid,
+                    "workspace_id": lay_ws,
                 }
         raise BstackError(f"Herdr target not found: '{target}'")
+
+    def _herdr_pane_is_confirmed_sole(self, tab_id: str, pane_id: str, workspace_id: str) -> bool:
+        panes = self._herdr_panes_in_tab_checked(tab_id, workspace_id=workspace_id)
+        if panes is None:
+            return False
+        non_board = [p for p in panes if not self._is_herdr_board_pane(p)]
+        return len(non_board) == 1 and str(non_board[0].get("pane_id") or "") == pane_id
 
     def _find_herdr_pair(
         self,
         *,
         tab_id: str = "",
+        anchor_pane_id: str = "",
         workspace_id: str = "",
         topic: str = "",
         pair_name: str = "",
-    ) -> dict[str, str] | None:
-        agents = self._try_list_sessions(workspace_id=workspace_id, all_workspaces=not bool(workspace_id)) or []
+    ) -> dict[str, Any] | None:
+        agents = self._try_list_sessions(workspace_id=workspace_id, all_workspaces=not bool(workspace_id))
+        if agents is None:
+            raise BstackError("Failed to list Herdr agents while inspecting pair state.")
+        # Pass 1: same-tab companion (ownership-aware when multiple workers share a tab)
         if tab_id:
-            for a in agents:
-                if a.get("tab_id") == tab_id and (
-                    is_pair_name(a.get("name", ""))
-                    or (pair_name and a.get("name", "").lower() == pair_name.lower())
-                ):
-                    return {**a, "placement": "split"}
-        cand_names = {c.lower() for c in (pair_name, f"{PAIR_NAME_PREFIX}{topic}" if topic else "") if c}
+            same_tab = [a for a in agents if a.get("tab_id") == tab_id]
+            workers_in_tab = [
+                a for a in same_tab
+                if not is_pair_agent_name(a.get("name", ""))
+                and a.get("name", "").strip().lower() != BOARD_PANE_LABEL
+            ]
+            pair_in_tab = [
+                a for a in same_tab
+                if a.get("pane_id") != anchor_pane_id and is_pair_agent_name(a.get("name", ""))
+            ]
+            if pair_in_tab:
+                exact_name = [a for a in pair_in_tab if pair_name and a.get("name", "").lower() == pair_name.lower()]
+                if len(exact_name) == 1:
+                    return {**exact_name[0], "placement": "split", "confirmed_sole_pane": False}
+                if len(workers_in_tab) <= 1:
+                    if len(pair_in_tab) == 1:
+                        return {**pair_in_tab[0], "placement": "split", "confirmed_sole_pane": False}
+                    desc = ", ".join(f"{a.get('name', '')} ({a.get('pane_id', '')})" for a in pair_in_tab)
+                    raise BstackError(f"Herdr tab '{tab_id}' has multiple pair panes ({desc}); target an explicit pair name.")
+
+        # Pass 2: cross-tab fallback — ONLY verified pair:<full_topic> fallback tabs with a positive pair-* occupant
         cand_label = f"{PAIR_TAB_PREFIX}{topic}".lower() if topic else ""
+        if not cand_label:
+            return None
+        fallback_matches: list[dict[str, Any]] = []
         for a in agents:
+            if a.get("pane_id") == anchor_pane_id:
+                continue
             if workspace_id and a.get("workspace_id") and a.get("workspace_id") != workspace_id:
                 continue
-            an = a.get("name", "").lower()
-            al = a.get("label", "").lower()
-            if (cand_names and an in cand_names) or (cand_label and al == cand_label):
-                same_tab_others = [
-                    o for o in agents
-                    if o.get("tab_id") and o.get("tab_id") == a.get("tab_id") and o.get("pane_id") != a.get("pane_id")
-                ]
-                return {**a, "placement": "split" if same_tab_others else "tab"}
-        return None
+            real_tl = a.get("tab_label", "").strip().lower()
+            if real_tl != cand_label:
+                continue
+            if not is_pair_agent_name(a.get("name", "")):
+                continue
+            fallback_matches.append(a)
+        if not fallback_matches:
+            return None
+        if len(fallback_matches) > 1:
+            exact_fb = [a for a in fallback_matches if pair_name and a.get("name", "").lower() == pair_name.lower()]
+            if len(exact_fb) == 1:
+                chosen = exact_fb[0]
+            else:
+                desc = ", ".join(f"{a.get('name', '')} ({a.get('pane_id', '')})" for a in fallback_matches)
+                raise BstackError(f"Multiple companion panes match fallback tab '{cand_label}' ({desc}); target an explicit pair name.")
+        else:
+            chosen = fallback_matches[0]
+        c_tid = chosen.get("tab_id", "")
+        c_pid = chosen.get("pane_id", "")
+        c_ws = chosen.get("workspace_id") or workspace_id
+        sole = self._herdr_pane_is_confirmed_sole(c_tid, c_pid, c_ws)
+        return {
+            **chosen,
+            "placement": "tab" if sole else "split",
+            "confirmed_sole_pane": sole,
+        }
 
     def pair_status(self, *, target: str = "", workspace_id: str = "") -> dict[str, Any]:
         self.ensure_available()
         anchor = self._resolve_herdr_anchor(target, workspace_id=workspace_id)
         ws = anchor.get("workspace_id") or workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
-        if is_pair_name(anchor.get("name", "")) or is_pair_name(target):
-            agents = self._try_list_sessions(workspace_id=ws, all_workspaces=not bool(ws)) or []
-            same_tab_others = [
-                o for o in agents
-                if o.get("tab_id") and o.get("tab_id") == anchor.get("tab_id") and o.get("pane_id") != anchor.get("pane_id")
-            ]
+        if is_pair_agent_name(anchor.get("name", "")):
+            a_tid = anchor.get("tab_id", "")
+            a_pid = anchor.get("pane_id", "")
+            real_tl = anchor.get("tab_label", "")
+            sole = is_pair_tab_label(real_tl) and self._herdr_pane_is_confirmed_sole(a_tid, a_pid, ws)
             return {
                 "host": "herdr",
                 "open": True,
                 "name": anchor.get("name", ""),
-                "pane_id": anchor.get("pane_id", ""),
-                "tab_id": anchor.get("tab_id", ""),
+                "pane_id": a_pid,
+                "tab_id": a_tid,
                 "workspace_id": ws,
                 "label": anchor.get("label", ""),
+                "tab_label": real_tl,
                 "runner": anchor.get("runner", ""),
                 "state": anchor.get("state", "unknown"),
-                "placement": "split" if same_tab_others else "tab",
+                "placement": "tab" if sole else "split",
+                "confirmed_sole_pane": sole,
             }
-        topic = extract_topic(anchor.get("label", ""), anchor.get("name", ""))
-        pair_name = derive_pair_name(anchor.get("label", ""), anchor.get("name", ""))
-        found = self._find_herdr_pair(tab_id=anchor.get("tab_id", ""), workspace_id=ws, topic=topic, pair_name=pair_name)
+        topic = extract_topic(anchor.get("tab_label", ""), anchor.get("name", ""))
+        pair_name = derive_pair_name(
+            anchor.get("tab_label", ""),
+            anchor.get("name", ""),
+            fallback_suffix=anchor.get("pane_id", "agent"),
+        )
+        found = self._find_herdr_pair(
+            tab_id=anchor.get("tab_id", ""),
+            anchor_pane_id=anchor.get("pane_id", ""),
+            workspace_id=ws,
+            topic=topic,
+            pair_name=pair_name,
+        )
         if not found:
             return {
                 "host": "herdr",
@@ -1371,9 +1650,11 @@ class HerdrBackend:
             "tab_id": found.get("tab_id", ""),
             "workspace_id": found.get("workspace_id", ws),
             "label": found.get("label", ""),
+            "tab_label": found.get("tab_label", ""),
             "runner": found.get("runner", ""),
             "state": found.get("state", "unknown"),
             "placement": found.get("placement", "split"),
+            "confirmed_sole_pane": bool(found.get("confirmed_sole_pane", False)),
             "anchor_name": anchor.get("name", ""),
             "anchor_pane_id": anchor.get("pane_id", ""),
         }
@@ -1410,9 +1691,48 @@ class HerdrBackend:
                 agent_name=target if ":" not in target else "",
                 explicit_name=name,
             )
+            ws_hint = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
+            if cols is not None and not force and min_cols > 0 and cols > 0 and cols < min_cols:
+                if on_narrow == "skip":
+                    return {
+                        "host": "herdr",
+                        "status": "dry-run",
+                        "would_skip": True,
+                        "reason": f"terminal width {cols} < min_cols {min_cols}",
+                        "name": pair_name,
+                        "runner": runner,
+                        "cols": cols,
+                        "min_cols": min_cols,
+                        "on_narrow": on_narrow,
+                        "planned_commands": [],
+                    }
+                fb_topic = extract_topic(target if ":" in target else "", target if ":" not in target else "") or pair_name.removeprefix(PAIR_NAME_PREFIX)
+                fb_label = format_tab_label(fb_topic, "pair")
+                fb_plan = self.spawn(
+                    cwd=cwd,
+                    label=fb_label,
+                    name=pair_name,
+                    runner=runner,
+                    runner_args=runner_args,
+                    workspace_id=ws_hint,
+                    first_prompt=first_prompt,
+                    prompt=prompt,
+                    wait=wait,
+                    timeout_ms=timeout_ms,
+                    report_file=report_file,
+                    dry_run=True,
+                )
+                fb_plan.update({
+                    "placement": "tab",
+                    "cols": cols,
+                    "min_cols": min_cols,
+                    "on_narrow": on_narrow,
+                    "fallback_reason": f"terminal width {cols} < min_cols {min_cols}; would open sibling tab {fb_label}",
+                })
+                return fb_plan
             anchor_ref = (
                 target
-                if (target and ":p" in target)
+                if (target and HERDR_PANE_ID_RE.match(target))
                 else (self.env.get("HERDR_PANE_ID", "<current-pane>") if not target else f"<pane-of:{target}>")
             )
             split_cmd = [
@@ -1449,19 +1769,50 @@ class HerdrBackend:
         ws = anchor.get("workspace_id") or workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
         anchor_pane = anchor.get("pane_id", "")
         anchor_tab = anchor.get("tab_id", "")
+        anchor_tab_label = anchor.get("tab_label", "")
         anchor_label = anchor.get("label", "")
         anchor_name = anchor.get("name", "")
         if not anchor_pane:
             raise BstackError(f"Could not resolve anchor pane_id for '{target or 'current'}'")
 
-        topic = extract_topic(anchor_label, anchor_name)
-        pair_name = derive_pair_name(anchor_label, anchor_name, explicit_name=name)
+        topic = extract_topic(anchor_tab_label, anchor_name)
+        pair_name = derive_pair_name(
+            anchor_tab_label,
+            anchor_name,
+            explicit_name=name,
+            fallback_suffix=anchor_pane,
+        )
 
-        existing = self._find_herdr_pair(tab_id=anchor_tab, workspace_id=ws, topic=topic, pair_name=pair_name)
+        existing = self._find_herdr_pair(
+            tab_id=anchor_tab,
+            anchor_pane_id=anchor_pane,
+            workspace_id=ws,
+            topic=topic,
+            pair_name=pair_name,
+        )
         if existing:
+            ex_state = str(existing.get("state") or "unknown")
+            if ex_state == "blocked":
+                return {
+                    "host": "herdr",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "already_open": True,
+                    "submitted": False,
+                    "placement": existing.get("placement", "split"),
+                    "workspace_id": existing.get("workspace_id", ws),
+                    "tab_id": existing.get("tab_id", anchor_tab),
+                    "pane_id": existing.get("pane_id", ""),
+                    "anchor_pane_id": anchor_pane,
+                    "anchor_name": anchor_name,
+                    "label": existing.get("label", anchor_label),
+                    "name": existing.get("name", pair_name),
+                    "runner": existing.get("runner", ""),
+                }
             return {
                 "host": "herdr",
                 "status": "already-open",
+                "state": ex_state,
                 "placement": existing.get("placement", "split"),
                 "workspace_id": existing.get("workspace_id", ws),
                 "tab_id": existing.get("tab_id", anchor_tab),
@@ -1473,9 +1824,14 @@ class HerdrBackend:
                 "runner": existing.get("runner", ""),
             }
 
-        all_agents = self._try_list_sessions(all_workspaces=True) or []
+        all_agents = self._try_list_sessions(all_workspaces=True, include_tab_labels=False)
+        if all_agents is None:
+            raise BstackError("Failed to list Herdr agents before launching pair pane.")
         if any(a.get("name", "").lower() == pair_name.lower() for a in all_agents):
-            raise BstackError(f"Herdr agent '{pair_name}' is already running.")
+            raise BstackError(
+                f"Herdr agent '{pair_name}' already exists in another tab/workspace; "
+                "pass an explicit --name pair-<unique> to disambiguate."
+            )
 
         detected_cols = cols if cols is not None else self._pane_columns(anchor_pane)
         if not force and min_cols > 0 and detected_cols > 0 and detected_cols < min_cols:
@@ -1537,7 +1893,7 @@ class HerdrBackend:
             ws=ws,
             tab_id=anchor_tab,
             pane_id=new_pane,
-            label=anchor_label or pair_name,
+            label=anchor_tab_label or anchor_label or pair_name,
             name=pair_name,
             runner=runner,
             runner_args=runner_args,
@@ -1561,7 +1917,9 @@ class HerdrBackend:
         placement = str(st.get("placement") or "split")
         pane_id = str(st.get("pane_id") or "")
         tab_id = str(st.get("tab_id") or "")
-        if placement == "tab" and tab_id:
+        confirmed_sole = bool(st.get("confirmed_sole_pane", False))
+        real_tl = str(st.get("tab_label") or "")
+        if placement == "tab" and tab_id and confirmed_sole and is_pair_tab_label(real_tl):
             close_cmd = [self.bin, "tab", "close", tab_id]
         else:
             close_cmd = [self.bin, "pane", "close", pane_id]
@@ -1711,11 +2069,39 @@ class RexBackend:
             pass
         return False
 
-    def _capture_text(self, block_id: str, session_id: str = "") -> str:
-        return _run([self.bin, "capture", *self._session_arg(session_id), "-b", block_id, "--trim", "--unwrap"], check=False).stdout
+    def _capture_text(
+        self,
+        block_id: str,
+        session_id: str = "",
+        *,
+        autostart: bool = True,
+        timeout_s: float | None = None,
+    ) -> str:
+        return _run(
+            [
+                self.bin,
+                *([] if autostart else ["--autostart=false"]),
+                "capture",
+                *self._session_arg(session_id),
+                "-b",
+                block_id,
+                "--trim",
+                "--unwrap",
+            ],
+            check=False,
+            timeout_s=timeout_s,
+        ).stdout
 
-    def _capture_dialog_tail(self, block_id: str, session_id: str = "", lines: int = 25) -> str:
-        raw = self._capture_text(block_id, session_id)
+    def _capture_dialog_tail(
+        self,
+        block_id: str,
+        session_id: str = "",
+        lines: int = 25,
+        *,
+        autostart: bool = True,
+        timeout_s: float | None = None,
+    ) -> str:
+        raw = self._capture_text(block_id, session_id, autostart=autostart, timeout_s=timeout_s)
         return "\n".join(raw.splitlines()[-lines:])
 
     def _iter_window_blocks(self, win: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2038,12 +2424,16 @@ class RexBackend:
                 if blabel and blabel.lower() == name.lower():
                     raise BstackError(f"Rex pane/agent '{name}' already exists in this session.")
 
-    def _send_line(self, block_id: str, text: str, session_id: str = "") -> None:
+    def _send_line(self, block_id: str, text: str, session_id: str = "") -> bool:
+        """Send text and Enter unless a trust/approval dialog appears before Enter."""
         s_args = self._session_arg(session_id)
         _run([self.bin, "send", *s_args, "-b", block_id, "--", text])
         if self.send_delay_s > 0:
             time.sleep(self.send_delay_s)
+        if self._is_blocked(block_id, session_id):
+            return False
         _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
+        return True
 
     def _parse_block_event(self, ev: dict[str, Any], block_id: str) -> tuple[str, dict[str, Any]] | None:
         inner = (ev.get("payload") or {}).get("event") or {}
@@ -2163,6 +2553,7 @@ class RexBackend:
                 f"Runner '{runner}' failed to reach ready state in Rex tab '{label}': {ready_state}{suffix}"
             )
 
+        first_prompt_submitted = False
         if first_prompt:
             fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id, session_id) is not None
             fp_res = self._send_to_block(
@@ -2172,8 +2563,9 @@ class RexBackend:
                 wait=fp_wait,
                 timeout_ms=timeout_ms if timeout_ms is not None else 15000,
             )
+            first_prompt_submitted = bool(fp_res.get("submitted", False))
             if fp_res.get("status") == "blocked" or fp_res.get("state") == "blocked":
-                return {
+                out_blk: dict[str, Any] = {
                     "host": "rex",
                     "status": "blocked",
                     "state": "blocked",
@@ -2186,6 +2578,9 @@ class RexBackend:
                     "runner": runner,
                     **extra,
                 }
+                if first_prompt_submitted:
+                    out_blk["first_prompt_submitted"] = True
+                return out_blk
             if not fp_wait and self.send_delay_s > 0:
                 time.sleep(min(1.0, self.send_delay_s * 5))
 
@@ -2201,7 +2596,7 @@ class RexBackend:
                 timeout_ms=timeout_ms,
                 report_file=report_file,
             )
-            submitted = bool(res.get("submitted", res.get("status") != "blocked"))
+            submitted = bool(res.get("submitted", False))
             if res.get("status") == "blocked" or res.get("state") == "blocked":
                 final_status = "blocked"
                 end_state = "blocked"
@@ -2226,6 +2621,8 @@ class RexBackend:
             "runner": runner,
             **extra,
         }
+        if first_prompt_submitted:
+            out["first_prompt_submitted"] = True
         if end_state:
             out["state"] = end_state
         return out
@@ -2508,7 +2905,12 @@ class RexBackend:
                         state = "exited"
                         app = fg or "exited"
                     else:
-                        state = "running" if fg else "unknown"
+                        if fg and TRUST_DIALOG_RE.search(
+                            self._capture_dialog_tail(block_id, real_sid, autostart=autostart, timeout_s=timeout_s)
+                        ):
+                            state = "blocked"
+                        else:
+                            state = "running" if fg else "unknown"
                         app = fg or "unknown"
 
                     items.append({
@@ -2525,12 +2927,8 @@ class RexBackend:
 
     def _is_blocked(self, block_id: str, session_id: str = "") -> bool:
         ps = self._block_program_status(block_id, session_id)
-        if ps:
-            st = str(ps.get("state") or "")
-            if st == "blocked":
-                return True
-            if st in ("idle", "done", "working"):
-                return False
+        if ps and str(ps.get("state") or "") == "blocked":
+            return True
         return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)))
 
     def _send_to_block(
@@ -2554,15 +2952,42 @@ class RexBackend:
             }
 
         if not wait:
-            self._send_line(block_id, text, session_id)
+            if not self._send_line(block_id, text, session_id):
+                return {
+                    "host": "rex",
+                    "target": block_id,
+                    "status": "blocked",
+                    "state": "blocked",
+                    "submitted": False,
+                    "note": "Target pane became blocked before Enter; approve the dialog directly in Rex.",
+                }
             return {"host": "rex", "target": block_id, "status": "sent", "submitted": True}
 
-        # Subscribe FIRST, then snapshot, then send — prevents missing fast turns
+        # Subscribe FIRST, then re-verify not blocked on snapshot + dialog before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
             before_ps = self._block_program_status(block_id, session_id)
+            if (before_ps and str(before_ps.get("state") or "") == "blocked") or TRUST_DIALOG_RE.search(
+                self._capture_dialog_tail(block_id, session_id)
+            ):
+                return {
+                    "host": "rex",
+                    "target": block_id,
+                    "status": "blocked",
+                    "state": "blocked",
+                    "submitted": False,
+                    "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
+                }
             before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
-            self._send_line(block_id, text, session_id)
+            if not self._send_line(block_id, text, session_id):
+                return {
+                    "host": "rex",
+                    "target": block_id,
+                    "status": "blocked",
+                    "state": "blocked",
+                    "submitted": False,
+                    "note": "Target pane became blocked before Enter; approve the dialog directly in Rex.",
+                }
             res = self._wait_on_stream(
                 stream=stream,
                 block_id=block_id,
@@ -2845,7 +3270,7 @@ class RexBackend:
             b for b in siblings
             if not self._is_board_block_label(str(b.get("label") or ""))
         ]
-        target_is_pair = is_pair_name(resolved.get("block_label", "")) or is_pair_name(target)
+        target_is_pair = is_pair_agent_name(resolved.get("block_label", "")) or is_pair_agent_name(target)
         if target_is_pair and non_board_siblings:
             _run([self.bin, "block", "close", *s_args, blk_id])
             return {"host": "rex", "closed": blk_id, "scope": "pane"}
@@ -2853,7 +3278,7 @@ class RexBackend:
         unrelated_named_siblings = [
             b for b in non_board_siblings
             if self._is_named_block_label(str(b.get("label") or ""))
-            and not is_pair_name(str(b.get("label") or ""))
+            and not is_pair_agent_name(str(b.get("label") or ""))
         ]
         if unrelated_named_siblings and blk_id:
             _run([self.bin, "block", "close", *s_args, blk_id])
@@ -3087,47 +3512,93 @@ class RexBackend:
         view_data: dict[str, Any],
         *,
         window_id: str = "",
+        anchor_block_id: str = "",
         topic: str = "",
         pair_name: str = "",
     ) -> dict[str, str] | None:
         windows = [w for w in (view_data.get("windows") or []) if isinstance(w, dict)]
+        # Pass 1: same-window companion (ownership-aware when multiple workers share a window)
         if window_id:
             for win in windows:
                 if str(win.get("window_id") or "") != window_id:
                     continue
-                for blk in self._iter_window_blocks(win):
-                    bid = str(blk.get("block_id") or "")
-                    blbl = str(blk.get("label") or "")
-                    if bid and (
-                        is_pair_name(blbl)
-                        or (pair_name and blbl.lower() == pair_name.lower())
-                    ):
+                blocks = [b for b in self._iter_window_blocks(win) if str(b.get("block_id") or "")]
+                non_board = [b for b in blocks if not self._is_board_block_label(str(b.get("label") or ""))]
+                workers_in_win = [
+                    b for b in non_board if not is_pair_agent_name(str(b.get("label") or ""))
+                ]
+                pair_in_win = [
+                    b for b in non_board
+                    if str(b.get("block_id") or "") != anchor_block_id
+                    and is_pair_agent_name(str(b.get("label") or ""))
+                ]
+                if pair_in_win:
+                    exact = [
+                        b for b in pair_in_win
+                        if pair_name and str(b.get("label") or "").lower() == pair_name.lower()
+                    ]
+                    if len(exact) == 1:
+                        b = exact[0]
                         return {
                             "window_id": window_id,
                             "label": str(win.get("label") or ""),
-                            "block_id": bid,
-                            "name": blbl or pair_name,
+                            "block_id": str(b.get("block_id") or ""),
+                            "name": str(b.get("label") or pair_name),
                             "placement": "split",
                         }
-        cand_names = {c.lower() for c in (pair_name, f"{PAIR_NAME_PREFIX}{topic}" if topic else "") if c}
+                    if len(workers_in_win) <= 1:
+                        if len(pair_in_win) == 1:
+                            b = pair_in_win[0]
+                            return {
+                                "window_id": window_id,
+                                "label": str(win.get("label") or ""),
+                                "block_id": str(b.get("block_id") or ""),
+                                "name": str(b.get("label") or pair_name),
+                                "placement": "split",
+                            }
+                        desc = ", ".join(
+                            f"{b.get('label')} ({b.get('block_id')})" for b in pair_in_win
+                        )
+                        raise BstackError(
+                            f"Rex window '{win.get('label') or window_id}' has multiple pair panes ({desc}); "
+                            "target an explicit pair name."
+                        )
+
+        # Pass 2: cross-window fallback — ONLY genuine pair:<full_topic> fallback windows with a pair-* occupant
         cand_wlabel = f"{PAIR_TAB_PREFIX}{topic}".lower() if topic else ""
+        if not cand_wlabel:
+            return None
+        fallback_matches: list[dict[str, str]] = []
         for win in windows:
             wid = str(win.get("window_id") or "")
             wlbl = str(win.get("label") or "")
+            if wlbl.strip().lower() != cand_wlabel:
+                continue
             blocks = [b for b in self._iter_window_blocks(win) if str(b.get("block_id") or "")]
             non_board = [b for b in blocks if not self._is_board_block_label(str(b.get("label") or ""))]
             for blk in non_board:
                 bid = str(blk.get("block_id") or "")
                 blbl = str(blk.get("label") or "")
-                if (cand_names and blbl.lower() in cand_names) or (cand_wlabel and wlbl.lower() == cand_wlabel):
-                    return {
-                        "window_id": wid,
-                        "label": wlbl,
-                        "block_id": bid,
-                        "name": blbl or wlbl,
-                        "placement": "split" if len(non_board) > 1 else "tab",
-                    }
-        return None
+                if bid == anchor_block_id or not is_pair_agent_name(blbl):
+                    continue
+                fallback_matches.append({
+                    "window_id": wid,
+                    "label": wlbl,
+                    "block_id": bid,
+                    "name": blbl,
+                    "placement": "tab" if len(non_board) == 1 else "split",
+                })
+        if not fallback_matches:
+            return None
+        if len(fallback_matches) == 1:
+            return fallback_matches[0]
+        exact_fb = [m for m in fallback_matches if pair_name and m["name"].lower() == pair_name.lower()]
+        if len(exact_fb) == 1:
+            return exact_fb[0]
+        desc = ", ".join(f"{m['name']} ({m['block_id']})" for m in fallback_matches)
+        raise BstackError(
+            f"Multiple companion panes match fallback tab '{cand_wlabel}' ({desc}); target an explicit pair name."
+        )
 
     def _resolve_rex_pair_anchor(
         self,
@@ -3136,6 +3607,51 @@ class RexBackend:
     ) -> tuple[dict[str, str], dict[str, Any]]:
         if target:
             resolved, view_data = self._resolve_target_with_view(target, workspace_id, allow_window_match=True)
+            if resolved.get("match_kind") == "window":
+                wid = resolved["window_id"]
+                win = next(
+                    (w for w in (view_data.get("windows") or []) if isinstance(w, dict) and str(w.get("window_id") or "") == wid),
+                    None,
+                )
+                blocks = [b for b in (self._iter_window_blocks(win) if win else []) if str(b.get("block_id") or "")]
+                non_board = [b for b in blocks if not self._is_board_block_label(str(b.get("label") or ""))]
+                if is_pair_tab_label(target):
+                    pair_blocks = [b for b in non_board if is_pair_agent_name(str(b.get("label") or ""))]
+                    if len(pair_blocks) == 1:
+                        pb = pair_blocks[0]
+                        resolved = {
+                            **resolved,
+                            "block_id": str(pb.get("block_id") or ""),
+                            "block_label": str(pb.get("label") or ""),
+                            "match_kind": "block",
+                        }
+                        return resolved, view_data
+                    if len(pair_blocks) > 1:
+                        desc = ", ".join(f"{b.get('label')} ({b.get('block_id')})" for b in pair_blocks)
+                        raise BstackError(
+                            f"Rex pair window '{resolved['label'] or wid}' has multiple companions ({desc}); "
+                            "target an explicit pair name or block ID."
+                        )
+                    raise BstackError(f"Rex window '{resolved['label'] or wid}' contains no live pair-* companion.")
+                workers = [b for b in non_board if not is_pair_agent_name(str(b.get("label") or ""))]
+                if len(workers) == 1:
+                    wb = workers[0]
+                    resolved = {
+                        **resolved,
+                        "block_id": str(wb.get("block_id") or ""),
+                        "block_label": str(wb.get("label") or ""),
+                    }
+                elif len(workers) > 1:
+                    desc = ", ".join(
+                        f"{b.get('label')} ({b.get('block_id')})"
+                        if self._is_named_block_label(str(b.get("label") or ""))
+                        else str(b.get("block_id") or "")
+                        for b in workers
+                    )
+                    raise BstackError(
+                        f"Rex window '{resolved['label'] or wid}' has multiple worker panes ({desc}); "
+                        "target a specific agent name or block ID."
+                    )
             return resolved, view_data
         ctx = self.detect()
         anchor_bid = ctx.pane_id or self.env.get("REX_BLOCK", "")
@@ -3150,10 +3666,57 @@ class RexBackend:
         proc = self._block_process(block_id, session_id)
         fg = str((proc.get("foreground") or {}).get("name") or "")
         if ps:
-            return str(ps.get("effective_app") or ps.get("app") or fg or "unknown"), str(ps.get("state") or "unknown")
+            st = str(ps.get("state") or "unknown")
+            if st != "blocked" and TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)):
+                st = "blocked"
+            return str(ps.get("effective_app") or ps.get("app") or fg or "unknown"), st
         if proc.get("last_exit") is not None:
             return fg or "exited", "exited"
+        if fg and TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)):
+            return fg, "blocked"
         return fg or "unknown", ("running" if fg else "unknown")
+
+    def _rex_anchor_layout_fraction(self, view_data: dict[str, Any], window_id: str, block_id: str) -> float:
+        win = next(
+            (w for w in (view_data.get("windows") or []) if isinstance(w, dict) and str(w.get("window_id") or "") == window_id),
+            None,
+        )
+        if not win:
+            return 1.0
+        layers = [ly for ly in (win.get("layers") or []) if isinstance(ly, dict)]
+        tiled = next((ly for ly in layers if ly.get("kind") == "tiled"), layers[0] if layers else None)
+        widths = self._extract_layout_widths(tiled.get("layout") if isinstance(tiled, dict) else None)
+        frac = widths.get(block_id, 1.0)
+        return frac if 0.05 <= frac <= 1.0 else 1.0
+
+    def _unique_rex_anchor_name(
+        self,
+        wlabel: str,
+        anchor_bid: str,
+        existing_labels: set[str],
+        pair_name: str,
+    ) -> str:
+        base = sanitize_agent_name(wlabel, "work-main") if wlabel else "work-main"
+        if (
+            not base
+            or base == "shell"
+            or base == BOARD_PANE_LABEL
+            or is_pair_name(base)
+        ):
+            base = sanitize_agent_name(f"work-{base}", "work-main")
+        if is_pair_name(base) or base in ("shell", BOARD_PANE_LABEL):
+            short_id = re.sub(r"[^a-z0-9]+", "", anchor_bid.lower())[-8:] or "main"
+            base = sanitize_agent_name(f"work-{short_id}", "work-main")
+        reserved = {l.lower() for l in existing_labels} | {pair_name.lower(), "shell", BOARD_PANE_LABEL}
+        if base.lower() not in reserved:
+            return base
+        for n in range(2, 100):
+            suf = f"-{n}"
+            cand = (base[: 32 - len(suf)].rstrip("-") or "work") + suf
+            if cand.lower() not in reserved and AGENT_NAME_RE.match(cand) and not is_pair_name(cand):
+                return cand
+        short_id = re.sub(r"[^a-z0-9]+", "", anchor_bid.lower())[-8:] or "main"
+        return sanitize_agent_name(f"work-{short_id}", "work-main")
 
     def pair_status(self, *, target: str = "", workspace_id: str = "") -> dict[str, Any]:
         self.ensure_available()
@@ -3164,7 +3727,7 @@ class RexBackend:
         wlabel = resolved["label"]
         blabel = resolved.get("block_label", "")
 
-        if is_pair_name(blabel) or (target and is_pair_name(target)):
+        if is_pair_agent_name(blabel):
             target_win = next(
                 (w for w in (view_data.get("windows") or []) if isinstance(w, dict) and str(w.get("window_id") or "") == wid),
                 None,
@@ -3173,23 +3736,31 @@ class RexBackend:
                 b for b in (self._iter_window_blocks(target_win) if target_win else [])
                 if str(b.get("block_id") or "") and not self._is_board_block_label(str(b.get("label") or ""))
             ]
+            sole_fallback = len(non_board) == 1 and is_pair_tab_label(wlabel)
             runner, state = self._describe_rex_block_state(bid, sid)
             return {
                 "host": "rex",
                 "open": True,
-                "name": blabel or target,
+                "name": blabel,
                 "pane_id": bid,
                 "tab_id": wid,
                 "workspace_id": sid,
                 "label": wlabel,
                 "runner": runner,
                 "state": state,
-                "placement": "split" if len(non_board) > 1 else "tab",
+                "placement": "tab" if sole_fallback else "split",
+                "confirmed_sole_pane": sole_fallback,
             }
 
         topic = extract_topic(wlabel, blabel)
-        pair_name = derive_pair_name(wlabel, blabel)
-        found = self._find_rex_pair_in_view(view_data, window_id=wid, topic=topic, pair_name=pair_name)
+        pair_name = derive_pair_name(wlabel, blabel, fallback_suffix=bid)
+        found = self._find_rex_pair_in_view(
+            view_data,
+            window_id=wid,
+            anchor_block_id=bid,
+            topic=topic,
+            pair_name=pair_name,
+        )
         if not found:
             return {
                 "host": "rex",
@@ -3200,6 +3771,7 @@ class RexBackend:
                 "workspace_id": sid,
             }
         runner, state = self._describe_rex_block_state(found["block_id"], sid)
+        sole_fallback = found["placement"] == "tab" and is_pair_tab_label(found["label"])
         return {
             "host": "rex",
             "open": True,
@@ -3211,6 +3783,7 @@ class RexBackend:
             "runner": runner,
             "state": state,
             "placement": found["placement"],
+            "confirmed_sole_pane": sole_fallback,
             "anchor_name": blabel or wlabel or bid,
             "anchor_pane_id": bid,
         }
@@ -3247,6 +3820,45 @@ class RexBackend:
                 agent_name=target if ":" not in target else "",
                 explicit_name=name,
             )
+            if cols is not None and not force and min_cols > 0 and cols > 0 and cols < min_cols:
+                if on_narrow == "skip":
+                    return {
+                        "host": "rex",
+                        "status": "dry-run",
+                        "would_skip": True,
+                        "reason": f"terminal width {cols} < min_cols {min_cols}",
+                        "workspace_id": sid_hint,
+                        "name": pair_name,
+                        "runner": runner,
+                        "cols": cols,
+                        "min_cols": min_cols,
+                        "on_narrow": on_narrow,
+                        "planned_commands": [],
+                    }
+                fb_topic = extract_topic(target if ":" in target else "", target if ":" not in target else "") or pair_name.removeprefix(PAIR_NAME_PREFIX)
+                fb_label = format_tab_label(fb_topic, "pair")
+                fb_plan = self.spawn(
+                    cwd=cwd,
+                    label=fb_label,
+                    name=pair_name,
+                    runner=runner,
+                    runner_args=runner_args,
+                    workspace_id=sid_hint,
+                    first_prompt=first_prompt,
+                    prompt=prompt,
+                    wait=wait,
+                    timeout_ms=timeout_ms,
+                    report_file=report_file,
+                    dry_run=True,
+                )
+                fb_plan.update({
+                    "placement": "tab",
+                    "cols": cols,
+                    "min_cols": min_cols,
+                    "on_narrow": on_narrow,
+                    "fallback_reason": f"terminal width {cols} < min_cols {min_cols}; would open sibling tab {fb_label}",
+                })
+                return fb_plan
             anchor_ref = (
                 target
                 if target.startswith("block:")
@@ -3295,13 +3907,49 @@ class RexBackend:
             raise BstackError(f"Could not resolve Rex anchor block for '{target or 'current'}'")
 
         topic = extract_topic(wlabel, anchor_blabel)
-        pair_name = derive_pair_name(wlabel, anchor_blabel, explicit_name=name)
+        pair_name = derive_pair_name(
+            wlabel,
+            anchor_blabel,
+            explicit_name=name,
+            fallback_suffix=anchor_bid,
+        )
 
-        existing = self._find_rex_pair_in_view(view_data, window_id=wid, topic=topic, pair_name=pair_name)
+        existing = self._find_rex_pair_in_view(
+            view_data,
+            window_id=wid,
+            anchor_block_id=anchor_bid,
+            topic=topic,
+            pair_name=pair_name,
+        )
         if existing:
+            ex_runner, ex_state = self._describe_rex_block_state(existing["block_id"], sid)
+            if ex_state == "exited":
+                raise BstackError(
+                    f"Existing Rex pair pane '{existing['name']}' ({existing['block_id']}) has exited; "
+                    f"close it with 'bstack-host pair close {existing['name']}' before reopening."
+                )
+            if ex_state == "blocked":
+                return {
+                    "host": "rex",
+                    "status": "blocked",
+                    "state": "blocked",
+                    "already_open": True,
+                    "submitted": False,
+                    "placement": existing["placement"],
+                    "workspace_id": sid,
+                    "tab_id": existing["window_id"],
+                    "pane_id": existing["block_id"],
+                    "anchor_pane_id": anchor_bid,
+                    "anchor_name": anchor_blabel or wlabel or anchor_bid,
+                    "label": existing["label"] or wlabel,
+                    "name": existing["name"],
+                    "runner": ex_runner,
+                    "note": "Existing pair pane is blocked on a trust/approval prompt; approve it directly in Rex.",
+                }
             return {
                 "host": "rex",
                 "status": "already-open",
+                "state": ex_state,
                 "placement": existing["placement"],
                 "workspace_id": sid,
                 "tab_id": existing["window_id"],
@@ -3310,6 +3958,7 @@ class RexBackend:
                 "anchor_name": anchor_blabel or wlabel or anchor_bid,
                 "label": existing["label"] or wlabel,
                 "name": existing["name"],
+                "runner": ex_runner,
             }
 
         # Check duplicate block name across session without rejecting the existing window label
@@ -3321,18 +3970,22 @@ class RexBackend:
             if str(b.get("label") or "")
         }
         if pair_name.lower() in existing_block_labels:
-            raise BstackError(f"Rex pane/agent '{pair_name}' already exists in this session.")
+            raise BstackError(
+                f"Rex pane/agent '{pair_name}' already exists in another tab; "
+                "pass an explicit --name pair-<unique> to disambiguate."
+            )
 
-        # Auto-name an unnamed anchor block so splitting doesn't hide or rename it to "shell"
+        # Auto-name an unnamed anchor block (never as pair-*, shell, or board; fail closed on rename failure)
         anchor_name = anchor_blabel
         if not self._is_named_block_label(anchor_blabel):
-            if wlabel:
-                cand_anchor = sanitize_agent_name(wlabel, "work-main")
-                if cand_anchor.lower() != pair_name.lower() and cand_anchor.lower() not in existing_block_labels:
-                    _run([self.bin, "block", "rename", *self._session_arg(sid), anchor_bid, cand_anchor], check=False)
-                    anchor_name = cand_anchor
-            if not anchor_name:
-                anchor_name = anchor_bid
+            cand_anchor = self._unique_rex_anchor_name(wlabel, anchor_bid, existing_block_labels, pair_name)
+            ren = _run([self.bin, "block", "rename", *self._session_arg(sid), anchor_bid, cand_anchor], check=False)
+            if ren.returncode != 0:
+                detail = (ren.stderr or ren.stdout).strip()
+                raise BstackError(
+                    f"Failed to name unnamed Rex anchor block '{anchor_bid}' before splitting: {detail}"
+                )
+            anchor_name = cand_anchor
 
         if cols is not None:
             detected_cols, cols_source = cols, "override"
@@ -3340,6 +3993,11 @@ class RexBackend:
             detected_cols, cols_source = self._effective_window_columns(
                 anchor=anchor_bid, session_id=sid, window_id=wid, view_data=view_data
             )
+            if detected_cols > 0 and cols_source in ("sibling_window", "sibling_session"):
+                w_frac = self._rex_anchor_layout_fraction(view_data, wid, anchor_bid)
+                if w_frac < 0.99:
+                    detected_cols = int(round(detected_cols * w_frac))
+
         if not force and min_cols > 0 and detected_cols > 0 and detected_cols < min_cols:
             if on_narrow == "fallback-tab":
                 fb_topic = topic or pair_name.removeprefix(PAIR_NAME_PREFIX)
@@ -3434,7 +4092,8 @@ class RexBackend:
         placement = str(st.get("placement") or "split")
         blk_id = str(st.get("pane_id") or "")
         win_id = str(st.get("tab_id") or "")
-        if placement == "tab" and win_id:
+        confirmed_sole = bool(st.get("confirmed_sole_pane", False))
+        if placement == "tab" and win_id and confirmed_sole:
             close_cmd = [self.bin, "window", "close", *s_args, win_id]
         else:
             close_cmd = [self.bin, "block", "close", *s_args, blk_id]

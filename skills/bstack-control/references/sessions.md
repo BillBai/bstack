@@ -69,22 +69,29 @@ with pair `<model>`") or attached mid-session ("attach pair `<model>` to `<topic
      (chief-of-staff) — outside any Git worktree.
    - Symlink `<repo>/AGENTS.local.md` (or workspace/chief `AGENTS.local.md`) into that
      directory when present.
-   - Write `control/briefs/pair-<topic>.md` (control) or `briefs/pair-<topic>.md` (chief)
-     from [pair-brief.md](pair-brief.md), citing the main pane's exact `bstack-host read`
-     command, read-only worktree/records/plan paths, and (on mid-session attach) the current
-     stage and probe/artifact paths.
+   - Write the brief to the disjoint path `control/briefs/pairs/<topic>.md` (control) or
+     `briefs/pairs/<topic>.md` (chief) from [pair-brief.md](pair-brief.md), citing the main
+     pane's exact `bstack-host read` target (name and stable `pane_id`), read-only
+     worktree/records/plan paths, and (on mid-session attach) the current stage and
+     probe/artifact paths. Verify ownership before overwriting on retry or swap.
 3. **Open the pair pane.** Run `bstack-host pair open <main-name> ...`
    ([host.md](host.md), "Companion pair pane"). Even if the main pane hit a trust prompt on
    startup, you may split the pair pane right away so the owner approves any trust dialogs in
    one trip to `work:<topic>`.
-4. **Record without a persistent wait loop.** Append `+ pair-<topic>` to the main row's
-   `Session` cell in `status.md`. Do **not** start a recurring `bstack-host wait` loop on
-   `pair-<topic>` (only a one-shot `--until idle` if `pair open` returned `status=blocked` on
-   startup, solely to deliver the brief once approved).
-5. **Detach or swap mid-session.** On the owner's word ("close pair on `<topic>`" or "switch
-   pair to `<model>`"), run `bstack-host pair close <main-name>` (closes only the pair
-   pane), archive `pair-<topic>.md` to `archive/briefs/` (or rewrite it on swap), and update
-   the `Session` cell in `status.md`.
+4. **Record without a persistent wait loop.** Append `+ <returned-pair-name>` to the main
+   row's `Session` cell in `status.md`. Do **not** start a recurring `bstack-host wait` loop
+   on the pair pane (at most a bounded one-shot `bstack-host wait <returned-pane-id> --until
+   idle --timeout 300000` if `pair open` exited `2` on startup, checking the screen before
+   sending the brief once).
+5. **Detach or swap mid-session.**
+   - *Detach:* on the owner's word ("close pair on `<topic>`"), run `bstack-host pair close
+     <main-name>` (or `bstack-host close <pair-pane-id>`), verify closure, move
+     `briefs/pairs/<topic>.md` to `archive/briefs/pairs/<topic>.md`, and remove the pair
+     suffix from `status.md`.
+   - *Swap:* on the owner's word ("switch pair to `<model>`"), re-check `## Policies`,
+     `Quota:`, and `agent-environment.md` for the replacement model first, close the old pair
+     pane, update `briefs/pairs/<topic>.md`, launch the replacement via `bstack-host pair
+     open`, and then update `status.md`.
 
 ## Settle
 
