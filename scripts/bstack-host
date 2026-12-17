@@ -3,7 +3,7 @@
 
 Auto-detects the active terminal host (HERDR_ENV=1 -> Herdr, REX_BLOCK -> Rex)
 and exposes a single verb set for skills and scripts:
-  detect | spawn | open-coordinator | list | send | wait | read | focus | close | board | models
+  detect | spawn | open-coordinator | pair | list | send | wait | read | focus | close | board | models
 """
 
 from __future__ import annotations
@@ -148,11 +148,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--lines", type=int, default=40, help="Tail line count (default: 40)")
     p_read.add_argument("--workspace", "--session", dest="workspace", default="")
 
-    p_close = sub.add_parser("close", help="Close a tab/window you created")
+    p_close = sub.add_parser("close", help="Close a tab/window or split pane you created")
     _add_host_arg(p_close)
     p_close.add_argument("target", help="Agent name, tab/window label, or tab/window/pane ID")
+    close_scope = p_close.add_mutually_exclusive_group()
+    close_scope.add_argument("--pane", action="store_true", help="Close only the targeted split pane/block")
+    close_scope.add_argument("--tab", action="store_true", help="Close the entire tab/window")
     p_close.add_argument("--workspace", "--session", dest="workspace", default="")
     p_close.add_argument("--json", action="store_true")
+
+    p_pair = sub.add_parser("pair", help="Manage a right-side read-only pair-programming companion pane")
+    pair_sub = p_pair.add_subparsers(dest="pair_action", required=True)
+
+    p_pair_open = pair_sub.add_parser("open", help="Split a pair companion pane to the right of a work pane")
+    _add_host_arg(p_pair_open)
+    _add_runner_args(p_pair_open)
+    p_pair_open.add_argument(
+        "target",
+        nargs="?",
+        default="",
+        help="Anchor agent name, tab/window label, or pane/block ID (default: current pane)",
+    )
+    p_pair_open.add_argument("--current", action="store_true", help="Anchor on the current pane (default when target omitted)")
+    p_pair_open.add_argument("--cwd", default=os.getcwd(), help="Working directory for the pair pane (default: cwd)")
+    p_pair_open.add_argument("--name", default="", help="Pair pane/agent name (default: derived pair-<topic>)")
+    p_pair_open.add_argument("--ratio", type=int, default=50, help="Right-pane split percentage (default: 50)")
+    p_pair_open.add_argument("--min-cols", type=int, default=160, help="Minimum width for side-by-side split (default: 160)")
+    p_pair_open.add_argument("--cols", type=int, default=None, help="Explicit terminal width override (for testing)")
+    p_pair_open.add_argument(
+        "--on-narrow",
+        choices=("fallback-tab", "skip"),
+        default="fallback-tab",
+        help="Behavior when width < --min-cols: open sibling tab pair:<topic> or skip (default: fallback-tab)",
+    )
+    p_pair_open.add_argument("--force", action="store_true", help="Split even when terminal width < --min-cols")
+    p_pair_open.add_argument("--workspace", "--session", dest="workspace", default="", help="Target workspace/session ID")
+    p_pair_open.add_argument("--first-prompt", default="", help="Initial prompt (e.g. slash command) sent alone first")
+    p_pair_open.add_argument("--prompt", default="", help="Prompt to send after startup")
+    p_pair_open.add_argument("--wait", action="store_true", help="Wait for --prompt to settle")
+    p_pair_open.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
+    p_pair_open.add_argument("--report-file", default="", help="Fallback output file path for non-OSC-7501 Rex waits")
+    p_pair_open.add_argument("--dry-run", action="store_true")
+    p_pair_open.add_argument("--json", action="store_true")
+
+    p_pair_status = pair_sub.add_parser("status", help="Inspect whether a work pane has an attached pair companion")
+    _add_host_arg(p_pair_status)
+    p_pair_status.add_argument("target", nargs="?", default="", help="Anchor/pair name, tab label, or pane ID (default: current)")
+    p_pair_status.add_argument("--current", action="store_true")
+    p_pair_status.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_pair_status.add_argument("--json", action="store_true")
+
+    p_pair_close = pair_sub.add_parser("close", help="Close only the attached pair companion pane (or fallback pair tab)")
+    _add_host_arg(p_pair_close)
+    p_pair_close.add_argument("target", nargs="?", default="", help="Anchor/pair name, tab label, or pane ID (default: current)")
+    p_pair_close.add_argument("--current", action="store_true")
+    p_pair_close.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_pair_close.add_argument("--dry-run", action="store_true")
+    p_pair_close.add_argument("--json", action="store_true")
 
     p_focus = sub.add_parser("focus", help="Focus an agent/tab")
     _add_host_arg(p_focus)
@@ -326,7 +378,49 @@ def main(argv: list[str]) -> int:
             return 0
 
         if args.cmd == "close":
-            res = backend.close(target=args.target, workspace_id=args.workspace)
+            scope = "pane" if args.pane else ("tab" if args.tab else "auto")
+            res = backend.close(target=args.target, workspace_id=args.workspace, scope=scope)
+            _emit(res, args.json)
+            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
+
+        if args.cmd == "pair":
+            pair_target = "" if getattr(args, "current", False) else args.target
+            if args.pair_action == "status":
+                res = backend.pair_status(target=pair_target, workspace_id=args.workspace)
+                _emit(res, args.json)
+                return 0
+            if args.pair_action == "close":
+                res = backend.pair_close(target=pair_target, workspace_id=args.workspace, dry_run=args.dry_run)
+                _emit(res, args.json)
+                return 0
+            cwd = os.path.abspath(args.cwd)
+            runner_args = lib.build_runner_args(
+                args.runner,
+                model=args.model or None,
+                effort=args.effort or None,
+                cwd=cwd,
+                add_dirs=args.add_dir,
+                extra_args=args.extra_arg,
+            )
+            res = backend.pair_open(
+                target=pair_target,
+                cwd=cwd,
+                name=args.name,
+                runner=args.runner,
+                runner_args=runner_args,
+                ratio=args.ratio,
+                min_cols=args.min_cols,
+                cols=args.cols,
+                on_narrow=args.on_narrow,
+                force=args.force,
+                workspace_id=args.workspace,
+                first_prompt=args.first_prompt,
+                prompt=args.prompt,
+                wait=args.wait,
+                timeout_ms=args.timeout,
+                report_file=args.report_file,
+                dry_run=args.dry_run,
+            )
             _emit(res, args.json)
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
 

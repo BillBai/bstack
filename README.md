@@ -37,7 +37,7 @@ Because the skill directories are symlinked directly to `~/Workspace/bstack/skil
   codex plugin add bstack@bstack
   ```
 
-Pick either `install.sh` symlinks or plugin installation per agent, not both, to avoid duplicate skill entries. Note: `/bstack-control`, `/bstack-imp-crew`, and `/bstack-drive` invoke `bstack-host` on `PATH`; if you install via a plugin manager, add this repository's `scripts/` directory to your `PATH` (or symlink `scripts/*` into `~/.local/bin/`).
+Pick either `install.sh` symlinks or plugin installation per agent, not both, to avoid duplicate skill entries. Note: `/bstack-control`, `/bstack-imp-crew`, `/bstack-drive`, and `/bstack-pair` invoke `bstack-host` on `PATH`; if you install via a plugin manager, add this repository's `scripts/` directory to your `PATH` (or symlink `scripts/*` into `~/.local/bin/`).
 
 ## Skills
 
@@ -47,6 +47,7 @@ Pick either `install.sh` symlinks or plugin installation per agent, not both, to
 | [`/bstack-control`](./skills/bstack-control/SKILL.md) | User-invoked only | Run a project's control session or the cross-project chief-of-staff in Herdr or Rex: recap the state, dispatch work sessions into their own worktrees and tabs, track them, hand off cleanly, and keep a status file. |
 | [`/bstack-imp-crew`](./skills/bstack-imp-crew/SKILL.md) | User-invoked only | Implement a spec and its tickets wave-by-wave along the task-graph frontier across local work and external agents (`codex`, `agy`, `claude`) in isolated worktrees and live Herdr/Rex tabs. |
 | [`/bstack-drive`](./skills/bstack-drive/SKILL.md) | User-invoked only | Bridge the communication gap with a capable but hard-to-read live coding agent (such as Codex Astra) in a Herdr or Rex tab: unpack dense output into plain language while letting the worker do the heavy thinking and coding. |
+| [`/bstack-pair`](./skills/bstack-pair/SKILL.md) | User-invoked only | Open or join a read-only 50% side-by-side pair-programming companion pane (`pair-<topic>`) beside a live work pane in Herdr or Rex to translate dense output, cross-check plans/code, and draft replies without editing files or messaging the worker unasked. |
 
 ### Companion skills
 
@@ -58,7 +59,7 @@ Installed into `~/.local/bin/` by `install.sh` (backed by the shared [`scripts/_
 
 | Script | Description |
 | --- | --- |
-| [`bstack-host`](./scripts/bstack-host) | Unified Herdr / Rex host and runner CLI (`detect`, `spawn`, `open-coordinator`, `list`, `send`, `wait`, `read`, `focus`, `close`, `board`, `models`) used by all `bstack` skills and `bstack-review`. |
+| [`bstack-host`](./scripts/bstack-host) | Unified Herdr / Rex host and runner CLI (`detect`, `spawn`, `open-coordinator`, `pair`, `list`, `send`, `wait`, `read`, `focus`, `close`, `board`, `models`) used by all `bstack` skills and `bstack-review`. |
 | [`bstack-board`](./scripts/bstack-board) | Zero-dependency Python `curses` + `kqueue` companion Kanban/Dashboard pane for `control` and `chief` tabs (reads `status.md`, worktree tickets, git commits, optional repo `progress.md`, and `bstack-host list --all-hosts`). |
 | [`bstack-review`](./scripts/bstack-review) | Validate a pinned `base..candidate` range, export diff and commit list to `~/.cache/bstack/reviews/` (override with `BSTACK_REVIEW_ROOT` or `--out-dir`), launch a read-only cross-family review in a new Herdr or Rex tab, and verify `git status --porcelain`, `HEAD`, and the output report. |
 | [`bstack-check-acceptance`](./scripts/bstack-check-acceptance) | Check `work-docs/<change>/` for cross-line `pending owner confirmation` markers, residual `grill.md`, and unchecked checkboxes in completed tickets. |

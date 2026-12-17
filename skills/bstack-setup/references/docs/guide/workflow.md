@@ -79,7 +79,7 @@ Project skill configurations:
 Use installed original skills (`mattpocock-skills` and `pstack`); never copy them into the
 repository. Skills declaring `disable-model-invocation: true` (`grill-with-docs`,
 `to-spec`, `to-tickets`, `implement`, `implement-spec`, `bstack-imp-crew`, `bstack-drive`,
-`poteto-mode`, `interrogate`) stay out of automatic tool lists by design. Once the owner
+`bstack-pair`, `poteto-mode`, `interrogate`) stay out of automatic tool lists by design. Once the owner
 authorizes a stage or track, read its `SKILL.md` directly and follow it. Skill
 availability never authorizes advancing stages.
 

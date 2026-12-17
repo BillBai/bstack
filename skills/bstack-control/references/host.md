@@ -6,8 +6,8 @@ using the unified `bstack-host` CLI so workflows stay identical across both host
 | Concept | Herdr | Rex UI / CLI | Naming format |
 | --- | --- | --- | --- |
 | Project container | `workspace` | Session (`rex new`) | `<project>` or `chief` |
-| Task tab | `tab` | Tab / `window` (`rex window new`) | `<type>:<topic>` (`ctrl:`, `work:`, `rev:`, `crew:`, `drive:`) |
-| Terminal pane / agent | `pane` / agent | Pane / `block` (`$REX_BLOCK`) | sanitized `<type>-<topic>` (e.g. `work-fix-login`) |
+| Task tab | `tab` | Tab / `window` (`rex window new`) | `<type>:<topic>` (`ctrl:`, `work:`, `rev:`, `crew:`, `drive:`, `pair:`) |
+| Terminal pane / agent | `pane` / agent | Pane / `block` (`$REX_BLOCK`) | sanitized `<type>-<topic>` (e.g. `work-fix-login`, `pair-fix-login`) |
 
 All runner CLI flags (`claude`, `codex`, `agy`, `cursor`, `pi`), `DISABLE_AUTO_UPDATE=true`,
 and background launch (`--no-focus` / `--focus=false`) are handled by `bstack-host`.
@@ -82,6 +82,39 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
 4. Stop starting new wait loops in the old session and tell the owner the new tab label;
    leave closing the old tab to the owner (or close only on their explicit word).
 
+## Companion pair pane (`bstack-host pair`)
+
+Attach, inspect, or close a read-only 50% right-side pair companion (`pair-<topic>`) beside
+a work session (`work-<topic>`) in the same tab:
+
+```bash
+bstack-host pair open <main-pane> \
+  --cwd <abs path to control/work/<topic>/pair or work/<topic>/pair> \
+  --runner <kind> --model <id> --effort <level> \
+  --add-dir <abs path to <project>_workspace> \
+  --first-prompt "<optional AGENTS.local.md first prompt>" \
+  --prompt "Read <pair brief path> and follow it."
+
+bstack-host pair status <main-pane>
+bstack-host pair close <main-pane>
+```
+
+- **Width guard & narrow fallback:** defaults to `--ratio 50 --min-cols 160 --on-narrow
+  fallback-tab` (non-focusing `--focus=false` / `--no-focus`). On wide screens
+  (`>= 160` cols), splits to the right inside `work:<topic>` keeping the tab label unchanged
+  while naming the right pane `pair-<topic>`. On narrower screens, falls back to a sibling
+  tab `pair:<topic>` (`placement=tab`) with a warning (pass `--on-narrow skip` to skip
+  instead, or `--force` to split anyway).
+- **Idempotent & safe:** calling `pair open` when a pair pane is already attached returns
+  `status=already-open`. `pair close <main-pane>` (or `bstack-host close pair-<topic>`)
+  closes **only** the pair pane (or its fallback `pair:<topic>` tab), leaving the main work
+  session untouched.
+- **Directory trust dialogs (strict):** never send keys to bypass a trust prompt. If
+  `pair open` exits `2` (`status=blocked`), notify the owner to approve it in that tab; in
+  active mode you may run a **one-shot** `bstack-host wait pair-<topic> --until idle` solely
+  to deliver `"Read <pair brief path> and follow it."` once approved, then stop watching
+  `pair-<topic>`.
+
 ## Companion board pane (`bstack-board`)
 
 Open, toggle, or close the right-side live Kanban/Dashboard pane in the coordinator's tab:
@@ -124,9 +157,16 @@ bstack-host board status
 - **Resume after machine sleep (Claude Code):** if a session stopped with
   `"API Error: Your computer went to sleep mid-response"`, run
   `bstack-host send <name> "Continue the task."` and note the stop under Host in `status.md`.
-- **Close a work session (owner permission only):** `bstack-host close <name>` (in Rex,
-  closes the entire tab/window including any companion split pane). Leave review tabs or
-  worktrees opened by a work session itself untouched unless asked.
+- **Close a work session or pair pane (owner permission only):** `bstack-host close <name>`
+  uses role-aware safe defaults across both Rex and Herdr:
+  - `bstack-host close pair-<topic>` (or `bstack-host pair close <main>`) closes **only**
+    the pair pane, keeping `work-<topic>` alive.
+  - `bstack-host close work-<topic>` closes the whole tab/window when its only companions
+    are `pair-*`, `bstack-board`, or unnamed shells (pass `--pane` to close only that pane,
+    or `--tab` / the tab label `work:<topic>` to force closing the entire tab).
+  - If the pair fell back to a sibling tab `pair:<topic>` on a narrow screen, also run
+    `bstack-host pair close work-<topic>` (or `bstack-host close pair-<topic>`).
+  - Leave review tabs or worktrees opened by a work session itself untouched unless asked.
 - **Remove a worktree (owner permission only):** confirm the worktree and any initialized
   submodule are clean and submodule commits are on their remote; a worktree with an
   initialized submodule needs `git -C <repo> worktree remove --force <worktree>`.

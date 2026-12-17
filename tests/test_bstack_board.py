@@ -505,6 +505,165 @@ class TestBstackBoard(unittest.TestCase):
             pref = board.discover_managed_repos(ws, preferred=ws / "z-extra")
             self.assertEqual(pref[0].name, "z-extra")
 
+    def test_pair_session_matching_badges_inspector_needs_and_chief_grouping(self) -> None:
+        long_main = {
+            "host": "rex",
+            "name": "work-m1-side-7-ci-release-devche",
+            "label": "work:m1-side-7-ci-release-devchecks",
+            "runner": "claude",
+            "state": "working",
+            "pane_id": "block:b10",
+            "tab_id": "window:w10",
+            "workspace_id": "s1",
+        }
+        long_pair = {
+            "host": "rex",
+            "name": "pair-m1-side-7-ci-release-devche",
+            "label": "work:m1-side-7-ci-release-devchecks",
+            "runner": "antigravity",
+            "state": "idle",
+            "pane_id": "block:b11",
+            "tab_id": "window:w10",
+            "workspace_id": "s1",
+        }
+        fallback_main = {
+            "host": "herdr",
+            "name": "work-beta",
+            "label": "work:beta",
+            "runner": "codex",
+            "state": "idle",
+            "pane_id": "w1:p2",
+            "tab_id": "w1:t2",
+            "workspace_id": "w1",
+        }
+        fallback_pair = {
+            "host": "herdr",
+            "name": "pair-beta",
+            "label": "pair:beta",
+            "runner": "antigravity",
+            "state": "blocked",
+            "pane_id": "w1:p3",
+            "tab_id": "w1:t3",
+            "workspace_id": "w1",
+        }
+        sessions = [long_pair, long_main, fallback_pair, fallback_main]
+
+        # _match_live_session must never pick pair-* as primary work session (even if listed first or raw IDs in Session)
+        row_long = board.WorkRow(
+            work="m1-side-7-ci-release-devchecks",
+            branch="feat/m1-side-7-ci-release-devchecks",
+            session="`work-m1-side-7-ci-release-devche` + `pair-m1-side-7-ci-release-devche` (block:b11, block:b10)",
+            stage="Grill",
+            state="working",
+            progress="Answering design questions",
+        )
+        main_m = board._match_live_session(row_long, sessions, workspace_id="s1")
+        self.assertIsNotNone(main_m)
+        self.assertEqual(main_m["pane_id"], "block:b10")
+        pair_m = board._match_pair_session(row_long, main_m, sessions, workspace_id="s1")
+        self.assertIsNotNone(pair_m)
+        self.assertEqual(pair_m["pane_id"], "block:b11")
+
+        # Fallback sibling tab pair:beta matches cleanly even with different tab_id
+        row_beta = board.WorkRow(
+            work="beta",
+            branch="feat/beta",
+            session="`work-beta` + `pair-beta`",
+            stage="Spec",
+            state="idle",
+            progress="Drafting spec",
+        )
+        beta_main = board._match_live_session(row_beta, sessions, workspace_id="w1")
+        self.assertIsNotNone(beta_main)
+        self.assertEqual(beta_main["pane_id"], "w1:p2")
+        beta_pair = board._match_pair_session(row_beta, beta_main, sessions, workspace_id="w1")
+        self.assertIsNotNone(beta_pair)
+        self.assertEqual(beta_pair["pane_id"], "w1:p3")
+
+        # parse_needs_item prefers main over pair for normal work items, and pair when pair-* is named
+        _, _, main_tgt = board.parse_needs_item(
+            "work-m1-side-7-ci-release-devche (tab work:m1-side-7-ci-release-devchecks): approve spec",
+            sessions,
+            workspace_id="s1",
+        )
+        self.assertIsNotNone(main_tgt)
+        self.assertEqual(main_tgt["pane_id"], "block:b10")
+        _, _, pair_tgt = board.parse_needs_item(
+            "pair-beta (tab pair:beta): blocked on trust dialog",
+            sessions,
+            workspace_id="w1",
+        )
+        self.assertIsNotNone(pair_tgt)
+        self.assertEqual(pair_tgt["pane_id"], "w1:p3")
+
+        # Render Control board: single cards with +pair:agy and +pair!agy badges + inspector metadata + exact widths
+        ctrl_snap = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/demo_workspace"),
+            collected_at="12:34",
+            disk="200 GB Finder / 100Gi df",
+            status=board.StatusDoc(
+                title="Status: demo",
+                host="rex",
+                needs_you=["m1-side-7-ci-release-devchecks (tab work:m1-side-7-ci-release-devchecks): confirm Q3"],
+                active_work=[row_long, row_beta],
+            ),
+            archive=[],
+            live_sessions=sessions,
+            workspace_id="s1",
+        )
+        for w in (80, 108, 130):
+            frame = board.render_board_frame(ctrl_snap, w, view="board")
+            full_text = "\n".join(ln.text for ln in frame.lines)
+            for ln in frame.lines:
+                self.assertEqual(board.display_width(ln.text), w, f"control paired width={w}: {ln.text!r}")
+            self.assertIn("+pair:agy", full_text)
+            self.assertIn("+pair!agy", full_text)
+            # Blocked pair-beta auto-surfaces in NEEDS YOU
+            self.assertIn("pair-beta", full_text)
+        # Verify IN PROGRESS section has exactly 2 cards (zero duplicate pair cards) and inspector carries Pair metadata
+        prog_sec = board._build_control_progress_section(ctrl_snap, 60)
+        prog_cards = [c for g in prog_sec.groups for c in g.cards]
+        self.assertEqual(len(prog_cards), 2)
+        self.assertIn("Pair: pair-m1-side-7-ci-release-devche (agy, idle)", prog_cards[0].inspector_meta)
+        self.assertIn("Pair: pair-beta (agy, blocked)", prog_cards[1].inspector_meta)
+
+        # Render Chief board: OUTSIDE WORK shows +pair badge; View 2 groups same-tab pair-* right beneath parent
+        chief_snap = board.BoardSnapshot(
+            role="chief",
+            cwd=Path("/tmp/chief_workspace"),
+            collected_at="12:34",
+            disk="200 GB Finder / 100Gi df",
+            status=board.StatusDoc(
+                title="Status: chief",
+                active_work=[
+                    board.WorkRow(
+                        work="chief / m1-side-7-ci-release-devchecks",
+                        session="`work-m1-side-7-ci-release-devche` + `pair-m1-side-7-ci-release-devche`",
+                        stage="Design",
+                        state="working",
+                        progress="In review",
+                    )
+                ],
+            ),
+            archive=[],
+            live_sessions=[long_pair, long_main, fallback_pair, fallback_main],
+            workspace_id="s1",
+        )
+        for w in (80, 108, 130):
+            for view in ("board", "roadmap"):
+                lines = board.render_board_lines(chief_snap, w, view=view)
+                for ln in lines:
+                    self.assertEqual(board.display_width(ln.text), w, f"chief paired {view} width={w}: {ln.text!r}")
+        v1_text = "\n".join(ln.text for ln in board.render_board_lines(chief_snap, 120, view="board"))
+        self.assertIn("+pair:agy", v1_text)
+        v2_text = "\n".join(ln.text for ln in board.render_board_lines(chief_snap, 120, view="roadmap"))
+        self.assertIn("└ ○ pair-m1-side-7-ci-release-devche", v2_text)
+        self.assertLess(
+            v2_text.index("work-m1-side-7-ci-release-devche"),
+            v2_text.index("pair-m1-side-7-ci-release-devche"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,7 +75,8 @@ Then read only your role's file: [roles/control.md](roles/control.md) or
 │   ├── status.md                 slim live state: active work, queue, policies, <=5 recent landings
 │   ├── archive.md                append-only history of older closed work (not read on routine turns)
 │   ├── archive/                  archived handoffs and closed briefs (`archive/briefs/`)
-│   └── briefs/<name>.md          briefs of active work sessions
+│   ├── work/<name>/              optional workspace scratch (including `pair/` for pair companions)
+│   └── briefs/<name>.md          briefs of active work sessions (and optional `pair-<name>.md`)
 ├── worktrees/<repo>/<name>/      one per repository work session
 ├── <repo>/                       main checkout (often <project>/ for single-repo)
 ├── <repo-2>/                     additional main checkout (multi-repo workspaces)
@@ -87,8 +88,8 @@ chief-workspace/                  the chief-of-staff's cwd
 ├── status.md                     slim live cross-project state
 ├── archive.md                    append-only history of closed outside work
 ├── archive/                      archived closed briefs (`archive/briefs/`)
-├── briefs/<name>.md              briefs of active outside work sessions
-├── work/<name>/                  working directory of each outside work session
+├── briefs/<name>.md              briefs of active outside work sessions (and optional `pair-<name>.md`)
+├── work/<name>/                  working directory of each outside work session (with optional `pair/`)
 └── reports/                      drafts of documents such as monthly reports
 ```
 
@@ -129,8 +130,9 @@ own records (`AGENTS.md` Current Focus, plans, `spec.md` or `task.md` Status lin
 - **Work sessions** are dispatched, settled, and checked as
   [references/sessions.md](references/sessions.md) says.
 - **Briefs are files.** Every work session gets a brief written from
-  [references/work-brief.md](references/work-brief.md) and stored under `control/briefs/`
-  (control session) or `briefs/` (chief-of-staff).
+  [references/work-brief.md](references/work-brief.md) (and an optional read-only pair
+  companion gets `pair-<name>.md` from [references/pair-brief.md](references/pair-brief.md))
+  stored under `control/briefs/` (control session) or `briefs/` (chief-of-staff).
 - **Host disk reporting (macOS APFS):** when reporting Host disk space on macOS APFS,
   report **both** Finder available capacity (`volumeAvailableCapacityForImportantUsage`,
   which includes purgeable space) and `df -h /` (raw POSIX free blocks), because APFS

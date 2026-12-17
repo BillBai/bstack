@@ -20,6 +20,9 @@ Let each side play to its strengths:
   how it solves the problem**, and **do not edit repository code yourself** unless the
   owner explicitly asks you to take over.
 
+(For a **read-only side-by-side companion** in the same tab while you talk to the worker
+directly, use `/bstack-pair` instead.)
+
 1. **Check the host.** Run `bstack-host detect` (Herdr or Rex). If neither is active, tell
    the owner and stop.
 2. **Connect or attach.** If the owner names an existing tab (`bstack-host list`), attach to

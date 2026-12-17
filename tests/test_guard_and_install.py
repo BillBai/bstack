@@ -137,8 +137,11 @@ class TestInstallScript(unittest.TestCase):
             self.assertTrue((fake_home / ".claude" / "skills" / "bstack-setup").is_symlink())
             self.assertTrue((fake_home / ".agents" / "skills" / "bstack-control").is_symlink())
             self.assertTrue((fake_home / ".agents" / "skills" / "bstack-drive").is_symlink())
+            self.assertTrue((fake_home / ".agents" / "skills" / "bstack-pair").is_symlink())
             self.assertTrue((fake_home / ".agents" / "skills" / "bstack-imp-crew").is_symlink())
+            self.assertTrue((fake_home / ".claude" / "skills" / "bstack-pair").is_symlink())
             self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "bstack-setup").is_symlink())
+            self.assertTrue((fake_home / ".gemini" / "config" / "skills" / "bstack-pair").is_symlink())
 
             # Check passes
             chk = subprocess.run(

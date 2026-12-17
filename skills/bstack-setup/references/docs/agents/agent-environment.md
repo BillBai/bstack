@@ -65,7 +65,8 @@ model IDs accepted by installed CLIs with `agy models`, `agent models`, or `pi -
 - **Task routing:** the owner picks the main session's primary agent at start (never
   hardcode one in project docs). Use native **subagents** for same-family subtasks; use
   target-family native agents (or owner-selected Cursor CLI / `pi`) for cross-family
-  reviews, `/bstack-imp-crew` external waves, and `/bstack-drive` sessions.
+  reviews, `/bstack-imp-crew` external waves, `/bstack-drive` sessions, and `/bstack-pair`
+  read-only side-by-side companions.
 - **`/poteto-mode` delegation:** map subagent roles via `/setup-pstack`
   (`~/.claude/rules/pstack-models.md` or `~/.cursor/rules/pstack-models.mdc`) or the
   Large/Medium tiers above.
@@ -109,16 +110,16 @@ and `bstack-host`:
   `bstack-review` validates the pinned two-dot range, exports `commits.txt`,
   `diff-stat.txt`, and `diff.patch` outside the repo, launches the reviewer in a new
   background tab, and verifies `git status --porcelain`, `HEAD`, and `<out-dir>/report.md`.
-- **Interactive external sessions (`/bstack-imp-crew`, `/bstack-drive`, coordinators):**
-  use `bstack-host spawn`, `bstack-host send`, `bstack-host wait`, `bstack-host read`, and
-  `bstack-host close` (`bstack-host --help`). For Codex in a linked worktree, also pass
-  `--add-dir "$(git rev-parse --git-common-dir)"` so `git commit` works under
-  `workspace-write`.
+- **Interactive external sessions (`/bstack-imp-crew`, `/bstack-drive`, `/bstack-pair`, coordinators):**
+  use `bstack-host spawn`, `bstack-host pair`, `bstack-host send`, `bstack-host wait`,
+  `bstack-host read`, and `bstack-host close` (`bstack-host --help`). For Codex in a linked
+  worktree, also pass `--add-dir "$(git rev-parse --git-common-dir)"` so `git commit` works
+  under `workspace-write`.
 - **Outside Herdr and Rex:** invoke the external CLI non-interactively for reviews/lookups
   using the same file-based handoff (`<dir>/<report>.md` outside the repo) and manual
   `git status --porcelain` + `HEAD` verification. Live collaborative skills
-  (`/bstack-imp-crew`, `/bstack-drive`) require Herdr or Rex rather than degrading to
-  headless mode.
+  (`/bstack-imp-crew`, `/bstack-drive`, `/bstack-pair`) require Herdr or Rex rather than
+  degrading to headless mode.
 - **Boundaries (always enforced):**
   1. **File-based review handoff:** always write complete review reports to
      `<dir>/<report>.md` outside the repo (never rely on screen-scraping). Reviewers may

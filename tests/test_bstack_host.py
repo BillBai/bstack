@@ -1449,6 +1449,523 @@ class TestBstackHost(unittest.TestCase):
             d_blk = json.loads(r_blk.stdout)
             self.assertIn("Remote Control", d_blk.get("note", ""))
 
+    def test_rex_pair_open_split_idempotent_status_list_read_and_safe_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_file = tmp_path / "state.json"
+            state_file.write_text(json.dumps({"pair_open": False, "unrelated_win": True}), encoding="utf-8")
+            log_file = tmp_path / "rex.log"
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(state_file)!r})\n"
+                f"lf = Path({str(log_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def _flag(f): return args[args.index(f) + 1] if f in args and args.index(f) + 1 < len(args) else ''\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b0'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    blocks = [{'block_id': 'block:b2', 'label': 'work-foo', 'owner': 'client:app1'}]\n"
+                "    if st['pair_open']:\n"
+                "        blocks.append({'block_id': 'block:b3', 'label': 'pair-foo', 'owner': 'client:app1'})\n"
+                "    wins = [{'window_id': 'window:w2', 'label': 'work:foo', 'focused_block_id': 'block:b2',\n"
+                "             'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:b2'}, 'blocks': blocks}]}]\n"
+                "    if st.get('unrelated_win'):\n"
+                "        wins.append({'window_id': 'window:w9', 'label': 'work:shared', 'focused_block_id': 'block:b9a',\n"
+                "                     'layers': [{'blocks': [{'block_id': 'block:b9a', 'label': 'work-a'}, {'block_id': 'block:b9b', 'label': 'work-b'}]}]})\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'active_window_id': 'window:w2', 'windows': wins}))\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    method = args[-1]\n"
+                "    bid = _flag('-b')\n"
+                "    if method == 'size':\n"
+                "        print(json.dumps({'columns': 220, 'rows': 50, 'owner': 'client:app1', 'desired': [{'columns': 220, 'rows': 50}]}))\n"
+                "    elif method == 'program_status':\n"
+                "        app = 'antigravity' if bid == 'block:b3' else 'claude'\n"
+                "        print(json.dumps({'records': [{'state': 'idle', 'app': app, 'updated_at': 't0'}]}))\n"
+                "    elif method == 'process':\n"
+                "        fg = 'agy' if bid == 'block:b3' else 'claude'\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': fg, 'pid': 123}}))\n"
+                "    elif method == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "elif args[:1] == ['split']:\n"
+                "    st['pair_open'] = True\n"
+                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps({'block_id': 'block:b3'}))\n"
+                "elif args[:1] == ['events']:\n"
+                "    sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "        'type': 'block_event', 'payload': {'block_id': 'block:b3', 'name': 'program_status_changed',\n"
+                "        'payload': {'record': {'state': 'idle', 'updated_at': 't1'}}}}}}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "elif args[:1] == ['capture']:\n"
+                "    bid = _flag('-b')\n"
+                "    print('pair screen' if bid == 'block:b3' else 'main screen')\n"
+                "elif args[:2] == ['block', 'close']:\n"
+                "    if 'block:b3' in args:\n"
+                "        st['pair_open'] = False\n"
+                "        sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "elif args[:2] == ['window', 'close']:\n"
+                "    if 'window:w2' in args:\n"
+                "        st['pair_open'] = False\n"
+                "        sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "elif args[:1] in (['send'], ['send-key']):\n"
+                "    pass\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+            }
+
+            # 1. Open pair split beside work-foo
+            op = self.run_host(
+                [
+                    "pair", "open", "work-foo",
+                    "--cwd", str(tmp_path),
+                    "--runner", "agy",
+                    "--model", "gemini-4-neon",
+                    "--effort", "xhigh",
+                    "--prompt", "Read pair-foo.md",
+                    "--json",
+                ],
+                env,
+            )
+            self.assertEqual(op.returncode, 0, op.stdout + op.stderr)
+            op_data = json.loads(op.stdout)
+            self.assertEqual(op_data["status"], "launched")
+            self.assertEqual(op_data["placement"], "split")
+            self.assertEqual(op_data["name"], "pair-foo")
+            self.assertEqual(op_data["pane_id"], "block:b3")
+            self.assertEqual(op_data["anchor_pane_id"], "block:b2")
+            self.assertEqual(op_data["label"], "work:foo")
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            split_call = next(c for c in calls if c[:1] == ["split"])
+            self.assertIn("--split=right", split_call)
+            self.assertIn("--ratio", split_call)
+            self.assertEqual(split_call[split_call.index("--ratio") + 1], "50")
+            self.assertIn("--label", split_call)
+            self.assertEqual(split_call[split_call.index("--label") + 1], "pair-foo")
+            self.assertIn("--focus=false", split_call)
+            self.assertIn("DISABLE_AUTO_UPDATE=true", split_call)
+
+            # 2. Second pair open is idempotent (already-open)
+            op2 = self.run_host(
+                [
+                    "pair", "open", "work-foo",
+                    "--cwd", str(tmp_path),
+                    "--runner", "agy",
+                    "--model", "gemini-4-neon",
+                    "--effort", "xhigh",
+                    "--json",
+                ],
+                env,
+            )
+            self.assertEqual(op2.returncode, 0, op2.stderr)
+            self.assertEqual(json.loads(op2.stdout)["status"], "already-open")
+
+            # 3. pair status, list, and unambiguous read on both panes
+            pst = self.run_host(["pair", "status", "work-foo", "--json"], env)
+            self.assertEqual(pst.returncode, 0, pst.stderr)
+            pst_d = json.loads(pst.stdout)
+            self.assertTrue(pst_d["open"])
+            self.assertEqual(pst_d["name"], "pair-foo")
+            self.assertEqual(pst_d["placement"], "split")
+
+            ls = self.run_host(["list", "--json"], env)
+            self.assertEqual(ls.returncode, 0, ls.stderr)
+            names_in_w2 = {i["name"] for i in json.loads(ls.stdout) if i["tab_id"] == "window:w2"}
+            self.assertEqual(names_in_w2, {"work-foo", "pair-foo"})
+
+            self.assertIn("main screen", self.run_host(["read", "work-foo"], env).stdout)
+            self.assertIn("pair screen", self.run_host(["read", "pair-foo"], env).stdout)
+            amb = self.run_host(["read", "work:foo"], env)
+            self.assertEqual(amb.returncode, 1)
+            self.assertIn("work-foo (block:b2)", amb.stderr)
+            self.assertIn("pair-foo (block:b3)", amb.stderr)
+
+            # 4. Safe close: close pair-foo closes ONLY block:b3 (never window:w2!)
+            log_file.write_text("", encoding="utf-8")
+            cl_pair = self.run_host(["close", "pair-foo", "--json"], env)
+            self.assertEqual(cl_pair.returncode, 0, cl_pair.stderr)
+            cl_pd = json.loads(cl_pair.stdout)
+            self.assertEqual(cl_pd["closed"], "block:b3")
+            self.assertEqual(cl_pd["scope"], "pane")
+            cl_calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(c[:2] == ["block", "close"] and "block:b3" in c for c in cl_calls))
+            self.assertFalse(any(c[:2] == ["window", "close"] for c in cl_calls))
+
+            # 5. Re-open, then pair close work-foo closes ONLY block:b3
+            self.assertEqual(
+                json.loads(
+                    self.run_host(
+                        ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--json"], env
+                    ).stdout
+                )["status"],
+                "launched",
+            )
+            log_file.write_text("", encoding="utf-8")
+            pcl = self.run_host(["pair", "close", "work-foo", "--json"], env)
+            self.assertEqual(pcl.returncode, 0, pcl.stderr)
+            self.assertEqual(json.loads(pcl.stdout)["status"], "closed")
+            self.assertEqual(json.loads(pcl.stdout)["pane_id"], "block:b3")
+
+            # 6. Re-open, then close work-foo --pane closes only block:b2; close work-foo closes whole window:w2; close work:foo closes whole window:w2
+            self.run_host(["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--json"], env)
+            cl_main_pane = self.run_host(["close", "work-foo", "--pane", "--json"], env)
+            self.assertEqual(cl_main_pane.returncode, 0, cl_main_pane.stderr)
+            self.assertEqual(json.loads(cl_main_pane.stdout), {"host": "rex", "closed": "block:b2", "scope": "pane"})
+
+            cl_main_tab = self.run_host(["close", "work-foo", "--json"], env)
+            self.assertEqual(cl_main_tab.returncode, 0, cl_main_tab.stderr)
+            self.assertEqual(json.loads(cl_main_tab.stdout), {"host": "rex", "closed": "window:w2", "scope": "tab"})
+
+            self.run_host(["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--json"], env)
+            cl_by_tab_label = self.run_host(["close", "work:foo", "--json"], env)
+            self.assertEqual(cl_by_tab_label.returncode, 0, cl_by_tab_label.stderr)
+            self.assertEqual(json.loads(cl_by_tab_label.stdout), {"host": "rex", "closed": "window:w2", "scope": "tab"})
+
+            # 7. Unrelated named siblings (work-a + work-b): close work-a closes ONLY block:b9a
+            cl_unrel = self.run_host(["close", "work-a", "--json"], env)
+            self.assertEqual(cl_unrel.returncode, 0, cl_unrel.stderr)
+            self.assertEqual(json.loads(cl_unrel.stdout), {"host": "rex", "closed": "block:b9a", "scope": "pane"})
+
+    def test_rex_pair_narrow_fallback_tab_skip_force_and_unnamed_anchor_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_file = tmp_path / "state.json"
+            state_file.write_text(json.dumps({"fallback_open": False, "renamed_anchor": ""}), encoding="utf-8")
+            log_file = tmp_path / "rex.log"
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(state_file)!r})\n"
+                f"lf = Path({str(log_file)!r})\n"
+                "args = [a for a in sys.argv[1:] if not a.startswith('--autostart')]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def _flag(f): return args[args.index(f) + 1] if f in args and args.index(f) + 1 < len(args) else ''\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    wins = [\n"
+                "        {'window_id': 'window:w_bg', 'label': 'work:manual', 'focused_block_id': 'block:b_bg',\n"
+                "         'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:b_bg'},\n"
+                "                     'blocks': [{'block_id': 'block:b_bg', 'label': st['renamed_anchor']}]}]},\n"
+                "        {'window_id': 'window:w_act', 'label': 'ctrl:demo', 'focused_block_id': 'block:b_act',\n"
+                "         'layers': [{'kind': 'tiled', 'layout': {'rect': [0, 0, 1, 1], 'block_id': 'block:b_act'},\n"
+                "                     'blocks': [{'block_id': 'block:b_act', 'label': 'ctrl-demo', 'owner': 'client:app1'}]}]},\n"
+                "    ]\n"
+                "    if st['fallback_open']:\n"
+                "        wins.append({'window_id': 'window:w_fb', 'label': 'pair:manual', 'focused_block_id': 'block:b_fb',\n"
+                "                     'layers': [{'blocks': [{'block_id': 'block:b_fb', 'label': 'pair-manual'}]}]})\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'active_window_id': 'window:w_act', 'windows': wins}))\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    if 'block:b_bg' in args:\n"
+                "        st['renamed_anchor'] = args[-1]\n"
+                "        sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    method = args[-1]\n"
+                "    bid = _flag('-b')\n"
+                "    if method == 'size':\n"
+                "        if bid == 'block:b_bg':\n"
+                "            print(json.dumps({'columns': 80, 'rows': 24, 'owner': None, 'desired': []}))\n"
+                "        else:\n"
+                "            print(json.dumps({'columns': 140, 'rows': 44, 'owner': 'client:app1', 'desired': [{'columns': 140, 'rows': 44}]}))\n"
+                "    elif method == 'program_status':\n"
+                "        print(json.dumps({'records': [{'state': 'idle', 'app': 'antigravity', 'updated_at': 't0'}]}))\n"
+                "    elif method == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'agy', 'pid': 10}}))\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    st['fallback_open'] = True\n"
+                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps({'window_id': 'window:w_fb', 'block_ids': ['block:b_fb']}))\n"
+                "elif args[:1] == ['split']:\n"
+                "    print(json.dumps({'block_id': 'block:b_sp'}))\n"
+                "elif args[:1] == ['events']:\n"
+                "    pass\n"
+                "elif args[:1] == ['capture']:\n"
+                "    print('ready')\n"
+                "elif args[:2] == ['window', 'close']:\n"
+                "    if 'window:w_fb' in args:\n"
+                "        st['fallback_open'] = False\n"
+                "        sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {"REX_BLOCK": "block:b_act", "REX_BIN": str(mock_rex), "BSTACK_REX_SEND_DELAY": "0"}
+
+            # 1. Narrow screen (140 < 160) with --on-narrow skip -> skipped, unnamed anchor auto-renamed
+            sk = self.run_host(
+                ["pair", "open", "work:manual", "--cwd", str(tmp_path), "--runner", "agy", "--on-narrow", "skip", "--json"],
+                env,
+            )
+            self.assertEqual(sk.returncode, 0, sk.stderr)
+            sk_d = json.loads(sk.stdout)
+            self.assertEqual(sk_d["status"], "skipped")
+            self.assertEqual(sk_d["cols"], 140)
+            self.assertEqual(json.loads(state_file.read_text(encoding="utf-8"))["renamed_anchor"], "work-manual")
+
+            # 2. Default --on-narrow fallback-tab -> opens sibling tab pair:manual and pair close closes it
+            fb = self.run_host(
+                ["pair", "open", "work-manual", "--cwd", str(tmp_path), "--runner", "agy", "--json"],
+                env,
+            )
+            self.assertEqual(fb.returncode, 0, fb.stdout + fb.stderr)
+            fb_d = json.loads(fb.stdout)
+            self.assertEqual(fb_d["status"], "launched")
+            self.assertEqual(fb_d["placement"], "tab")
+            self.assertEqual(fb_d["label"], "pair:manual")
+            self.assertEqual(fb_d["name"], "pair-manual")
+            self.assertEqual(fb_d["anchor_name"], "work-manual")
+            self.assertIn("140 < min_cols 160", fb_d["fallback_reason"])
+
+            st_fb = json.loads(self.run_host(["pair", "status", "work-manual", "--json"], env).stdout)
+            self.assertTrue(st_fb["open"])
+            self.assertEqual(st_fb["placement"], "tab")
+
+            cl_fb = json.loads(self.run_host(["pair", "close", "work-manual", "--json"], env).stdout)
+            self.assertEqual(cl_fb["status"], "closed")
+            self.assertEqual(cl_fb["placement"], "tab")
+            self.assertEqual(cl_fb["tab_id"], "window:w_fb")
+
+            # 3. --force splits even at 140 cols
+            fc = self.run_host(
+                ["pair", "open", "work-manual", "--cwd", str(tmp_path), "--runner", "agy", "--force", "--json"],
+                env,
+            )
+            self.assertEqual(fc.returncode, 0, fc.stdout + fc.stderr)
+            self.assertEqual(json.loads(fc.stdout)["placement"], "split")
+
+    def test_rex_and_herdr_pair_open_blocked_on_trust_dialog_never_sends_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rex_log = tmp_path / "rex.log"
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"lf = Path({str(rex_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', 'label': 'work:foo',\n"
+                "        'focused_block_id': 'block:b2', 'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'work-foo'}]}]}]}))\n"
+                "elif args[:1] == ['split']:\n"
+                "    print(json.dumps({'block_id': 'block:b3'}))\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    if m == 'size': print(json.dumps({'columns': 220, 'rows': 50, 'owner': 'c1', 'desired': [{'columns': 220, 'rows': 50}]}))\n"
+                "    elif m == 'program_status': print(json.dumps({'records': []}))\n"
+                "    elif m == 'process': print(json.dumps({'last_exit': None, 'foreground': {'name': 'claude', 'pid': 1}}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    print('Do you trust the files in this folder?\\nYes, proceed')\n"
+                "elif args[:1] == ['events']:\n"
+                "    pass\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            r_rex = self.run_host(
+                [
+                    "pair", "open", "work-foo", "--cwd", str(tmp_path),
+                    "--runner", "claude", "--model", "sonnet", "--effort", "high",
+                    "--prompt", "Read pair.md", "--json",
+                ],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_REX_SEND_DELAY": "0"},
+            )
+            self.assertEqual(r_rex.returncode, 2, r_rex.stdout + r_rex.stderr)
+            d_rex = json.loads(r_rex.stdout)
+            self.assertEqual(d_rex["status"], "blocked")
+            self.assertFalse(d_rex["submitted"])
+            rex_calls = rex_log.read_text(encoding="utf-8")
+            self.assertNotIn('"send"', rex_calls)
+            self.assertNotIn('"send-key"', rex_calls)
+
+            herdr_log = tmp_path / "herdr.log"
+            mock_herdr = tmp_path / "mock-herdr"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"lf = Path({str(herdr_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print(json.dumps({'result': {'agent': {'name': 'work-foo', 'tab_label': 'work:foo',\n"
+                "        'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1', 'kind': 'claude', 'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['agent', 'list']:\n"
+                "    print(json.dumps({'result': {'agents': [{'name': 'work-foo', 'tab_label': 'work:foo',\n"
+                "        'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1', 'kind': 'claude', 'agent_status': 'idle'}]}}))\n"
+                "elif args[:2] == ['pane', 'layout']:\n"
+                "    print(json.dumps({'result': {'layout': {'tab_id': 'w1:t1', 'panes': [{'pane_id': 'w1:p1', 'rect': {'width': 220, 'height': 50}}]}}}))\n"
+                "elif args[:2] == ['pane', 'split']:\n"
+                "    print(json.dumps({'result': {'pane': {'pane_id': 'w1:p2'}}}))\n"
+                "elif args[:2] == ['agent', 'start']:\n"
+                "    print('{\"error\": \"agent_blocked\"}', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            r_h = self.run_host(
+                [
+                    "pair", "open", "work-foo", "--cwd", str(tmp_path),
+                    "--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                    "--prompt", "Read pair.md", "--json",
+                ],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr)},
+            )
+            self.assertEqual(r_h.returncode, 2, r_h.stdout + r_h.stderr)
+            d_h = json.loads(r_h.stdout)
+            self.assertEqual(d_h["status"], "blocked")
+            self.assertFalse(d_h["submitted"])
+            self.assertNotIn('"prompt"', herdr_log.read_text(encoding="utf-8"))
+
+    def test_herdr_pair_dry_run_split_fallback_status_and_safe_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_file = tmp_path / "herdr_state.json"
+            state_file.write_text(json.dumps({"width": 140, "pair_mode": ""}), encoding="utf-8")
+            log_file = tmp_path / "herdr.log"
+            mock_herdr = tmp_path / "mock-herdr"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(state_file)!r})\n"
+                f"lf = Path({str(log_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def _agents():\n"
+                "    arr = [\n"
+                "        {'name': 'work-foo', 'tab_label': 'work:foo', 'kind': 'claude', 'agent_status': 'idle', 'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'},\n"
+                "        {'name': 'work-a', 'tab_label': 'work:shared', 'kind': 'claude', 'agent_status': 'idle', 'pane_id': 'w1:p9a', 'tab_id': 'w1:t9', 'workspace_id': 'w1'},\n"
+                "        {'name': 'work-b', 'tab_label': 'work:shared', 'kind': 'codex', 'agent_status': 'idle', 'pane_id': 'w1:p9b', 'tab_id': 'w1:t9', 'workspace_id': 'w1'},\n"
+                "    ]\n"
+                "    if st['pair_mode'] == 'split':\n"
+                "        arr.append({'name': 'pair-foo', 'tab_label': 'work:foo', 'kind': 'agy', 'agent_status': 'idle', 'pane_id': 'w1:p2', 'tab_id': 'w1:t1', 'workspace_id': 'w1'})\n"
+                "    elif st['pair_mode'] == 'tab':\n"
+                "        arr.append({'name': 'pair-foo', 'tab_label': 'pair:foo', 'kind': 'agy', 'agent_status': 'idle', 'pane_id': 'w1:p3', 'tab_id': 'w1:t3', 'workspace_id': 'w1'})\n"
+                "    return arr\n"
+                "if args[:2] == ['agent', 'list']:\n"
+                "    print(json.dumps({'result': {'agents': _agents()}}))\n"
+                "elif args[:2] == ['agent', 'get']:\n"
+                "    tgt = args[2]\n"
+                "    found = next((a for a in _agents() if a['name'] == tgt or a['pane_id'] == tgt), None)\n"
+                "    if not found:\n"
+                "        print('not found', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'result': {'agent': found}}))\n"
+                "elif args[:2] == ['pane', 'layout']:\n"
+                "    print(json.dumps({'result': {'layout': {'tab_id': 'w1:t1', 'panes': [{'pane_id': 'w1:p1', 'rect': {'width': st['width'], 'height': 50}}]}}}))\n"
+                "elif args[:2] == ['pane', 'split']:\n"
+                "    st['pair_mode'] = 'split'\n"
+                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps({'result': {'pane': {'pane_id': 'w1:p2'}}}))\n"
+                "elif args[:2] == ['tab', 'create']:\n"
+                "    st['pair_mode'] = 'tab'\n"
+                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    print(json.dumps({'result': {'tab': {'tab_id': 'w1:t3'}, 'root_pane': {'pane_id': 'w1:p3'}}}))\n"
+                "elif args[:2] == ['agent', 'start']:\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['agent', 'prompt']:\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['pane', 'close']:\n"
+                "    if 'w1:p2' in args:\n"
+                "        st['pair_mode'] = ''\n"
+                "        sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "elif args[:2] == ['tab', 'close']:\n"
+                "    if 'w1:t3' in args or 'w1:t1' in args:\n"
+                "        st['pair_mode'] = ''\n"
+                "        sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t1",
+                "HERDR_PANE_ID": "w1:p1",
+                "HERDR_BIN": str(mock_herdr),
+            }
+
+            # 1. Dry run
+            dr = self.run_host(
+                ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--dry-run", "--json"],
+                env,
+            )
+            self.assertEqual(dr.returncode, 0, dr.stderr)
+            dr_d = json.loads(dr.stdout)
+            self.assertEqual(dr_d["status"], "dry-run")
+            joined = "\n".join(dr_d["planned_commands"])
+            self.assertIn("pane split --pane '<pane-of:work-foo>' --direction right --ratio 0.50", joined)
+            self.assertIn("--env DISABLE_AUTO_UPDATE=true --no-focus", joined)
+            self.assertIn("agent start pair-foo --kind agy", joined)
+
+            # 2. Narrow skip and narrow fallback-tab
+            sk = self.run_host(
+                ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--on-narrow", "skip", "--json"],
+                env,
+            )
+            self.assertEqual(json.loads(sk.stdout)["status"], "skipped")
+
+            fb = self.run_host(
+                ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--json"],
+                env,
+            )
+            self.assertEqual(fb.returncode, 0, fb.stdout + fb.stderr)
+            fb_d = json.loads(fb.stdout)
+            self.assertEqual(fb_d["placement"], "tab")
+            self.assertEqual(fb_d["label"], "pair:foo")
+            self.assertEqual(
+                json.loads(self.run_host(["pair", "close", "work-foo", "--json"], env).stdout)["tab_id"],
+                "w1:t3",
+            )
+
+            # 3. Wide split + already-open + safe close
+            state_file.write_text(json.dumps({"width": 220, "pair_mode": ""}), encoding="utf-8")
+            sp = self.run_host(
+                ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--prompt", "Read pair.md", "--json"],
+                env,
+            )
+            self.assertEqual(sp.returncode, 0, sp.stdout + sp.stderr)
+            sp_d = json.loads(sp.stdout)
+            self.assertEqual(sp_d["status"], "launched")
+            self.assertEqual(sp_d["placement"], "split")
+            self.assertEqual(sp_d["pane_id"], "w1:p2")
+
+            sp2 = self.run_host(
+                ["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--json"],
+                env,
+            )
+            self.assertEqual(json.loads(sp2.stdout)["status"], "already-open")
+
+            # close pair-foo -> pane close w1:p2 (work-foo safe!)
+            cl_p = self.run_host(["close", "pair-foo", "--json"], env)
+            self.assertEqual(cl_p.returncode, 0, cl_p.stderr)
+            self.assertEqual(json.loads(cl_p.stdout), {"host": "herdr", "closed": "w1:p2", "scope": "pane"})
+
+            # Re-open split, then close work-foo -> tab close w1:t1; close work-a (unrelated sibling) -> pane close w1:p9a
+            self.run_host(["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--json"], env)
+            cl_m = self.run_host(["close", "work-foo", "--json"], env)
+            self.assertEqual(cl_m.returncode, 0, cl_m.stderr)
+            self.assertEqual(json.loads(cl_m.stdout), {"host": "herdr", "closed": "w1:t1", "scope": "tab"})
+
+            cl_u = self.run_host(["close", "work-a", "--json"], env)
+            self.assertEqual(cl_u.returncode, 0, cl_u.stderr)
+            self.assertEqual(json.loads(cl_u.stdout), {"host": "herdr", "closed": "w1:p9a", "scope": "pane"})
+
 
 if __name__ == "__main__":
     unittest.main()

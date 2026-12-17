@@ -1,0 +1,6 @@
+interface:
+  display_name: "bstack Pair"
+  short_description: "Open or join a read-only side-by-side pair-programming companion pane in Herdr or Rex"
+  default_prompt: "Start bstack-pair: either split a read-only cross-family companion beside this pane or join as the read-only companion tracking a target pane."
+policy:
+  allow_implicit_invocation: false

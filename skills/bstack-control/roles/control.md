@@ -127,14 +127,17 @@ The owner lands a change in its work session.
      cannot fast-forward or if the worktree/submodule has uncommitted or unpushed changes.
      If the harness's permission check blocks the command, give the owner the command to
      run with `!`.
-  2. **Close and remove:** close the tab/session you created for it (`bstack-host close`)
-     and remove the clean worktree (`git -C <repo> worktree remove <worktree>`, or
-     `--force` when clean with an initialized submodule whose commit is pushed). **Keep the
-     branch.**
+  2. **Close and remove:** close the tab/session you created for it (`bstack-host close`;
+     if a narrow-screen fallback `pair:<name>` tab exists, also run
+     `bstack-host pair close <name>`) and remove the clean worktree
+     (`git -C <repo> worktree remove <worktree>`, or `--force` when clean with an
+     initialized submodule whose commit is pushed). **Keep the branch.**
   3. **Rotate records:** remove the closed row from `## Work`, add a 1-line entry at the
      top of `## Recently landed` (rotating entries beyond 5 into `control/archive.md`),
-     mark the item `[x]` in `## Queue`, and move `control/briefs/<name>.md` to
-     `control/archive/briefs/`.
+     mark the item `[x]` in `## Queue`, and move `control/briefs/<name>.md` (plus
+     `control/briefs/pair-<name>.md` when present) to `control/archive/briefs/`. If
+     `control/work/<name>/pair/` exists and is empty (or holds only an `AGENTS.local.md`
+     symlink), remove it; if it contains saved notes, keep it on disk and mention its path.
   4. **Remind about parallel work & propose next:** if another work session planned the
      next change beside it, remind the owner (as a pointer) that it should rebase onto the
      updated main branch before implementing; then propose the next item from `## Queue`
@@ -149,4 +152,6 @@ you to unpack a work session's dense output, Grill question, or review finding (
 what `<session>` is saying", "how should I reply?"), read the relevant screen or files and
 give a clear, plain-language explanation with concrete examples and a recommended reply —
 still letting the owner decide and answer in the work session's tab (or relaying only on
-the owner's explicit word).
+the owner's explicit word). For sustained back-and-forth walkthroughs on an active work
+session, offer to attach a read-only side-by-side pair companion
+([../references/sessions.md](../references/sessions.md), "Pair companions").

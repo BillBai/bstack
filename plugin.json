@@ -12,6 +12,7 @@
     "./skills/bstack-setup",
     "./skills/bstack-control",
     "./skills/bstack-imp-crew",
-    "./skills/bstack-drive"
+    "./skills/bstack-drive",
+    "./skills/bstack-pair"
   ]
 }

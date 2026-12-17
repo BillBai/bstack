@@ -25,7 +25,7 @@ Plan: <optional relative path to repo progress.md, e.g. <repo>/docs/plans/.../pr
 ## Work
 | Work | Branch | Session | Stage | State | Waiting on | Progress |
 | --- | --- | --- | --- | --- | --- | --- |
-| <active-name> | <branch> | <agent name> | <stage> | working / waiting / idle / blocked / paused | owner / CI / nobody | <one line> |
+| <active-name> | <branch> | `<agent name>` (or `<agent> + <pair-agent>`) | <stage> | working / waiting / idle / blocked / paused | owner / CI / nobody | <one line> |
 
 ## Queue
 - [x] <completed milestone/iteration item>
@@ -55,7 +55,10 @@ Plan: <optional relative path to repo progress.md, e.g. <repo>/docs/plans/.../pr
   queue, policy, or landing state changes (never on incremental back-and-forth chat turns
   such as individual Grill question numbers).
 - **Active-only `## Work` table.** Keep only live work sessions and paused worktrees still
-  on disk. In a multi-repository project workspace, add a `Repo` column right after `Work`
+  on disk, one row per work item (attach a pair companion inline in `Session` as
+  `` `work-<topic>` + `pair-<topic>` ``; `bstack-board` renders it as a `+pair:<runner>`
+  badge on the main card). In a multi-repository project workspace, add a `Repo` column
+  right after `Work`
   (`| Work | Repo | Branch | Session | Stage | State | Waiting on | Progress |`).
 - **Rotate completed work to `archive.md`.** When work lands or closes, add a 1-line bullet
   at the top of `## Recently landed` and keep at most **5** bullets there; move older rows
