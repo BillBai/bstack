@@ -399,6 +399,7 @@ class WorktreeInfo:
     tickets_done: int = 0
     tickets_total: int = 0
     matched_change_dir: Path | None = None
+    spec_exact_match: bool = True
 
 
 @dataclass
@@ -766,6 +767,9 @@ def parse_needs_item(
     live_sessions: list[dict[str, str]],
     workspace_id: str = "",
     project_prefix: str = "",
+    *,
+    strict_workspace: bool = False,
+    host: str = "",
 ) -> tuple[str, str, dict[str, str] | None]:
     """Normalize a NEEDS YOU bullet into (clean_title, clean_body, matched_live_session)."""
     text = raw.strip()
@@ -806,10 +810,14 @@ def parse_needs_item(
         body = ""
 
     target: dict[str, str] | None = None
-    role_sessions = sorted(
-        (s for s in live_sessions if _is_pair_session(s) == want_pair),
-        key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
-    )
+    if strict_workspace:
+        scoped, ambiguous = _scope_control_sessions(live_sessions, workspace_id, host)
+        role_sessions = [] if ambiguous else [s for s in scoped if _is_pair_session(s) == want_pair]
+    else:
+        role_sessions = sorted(
+            (s for s in live_sessions if _is_pair_session(s) == want_pair),
+            key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
+        )
 
     # Pass 1: exact name match on original head token first
     if head_first_tok:
@@ -1018,11 +1026,13 @@ def _parse_change_dir(chosen: Path) -> tuple[str, str, int, int, Path]:
     return spec_status, spec_stage, done, total, chosen
 
 
-def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str, int, int, Path | None]:
-    """Return (spec_status, spec_stage, tickets_done, tickets_total, matched_change_dir)."""
+def _scan_worktree_tickets_detail(
+    wt_path: Path, slug_hint: str = ""
+) -> tuple[str, str, int, int, Path | None, bool]:
+    """Return (spec_status, spec_stage, tickets_done, tickets_total, matched_change_dir, exact_match)."""
     wd = wt_path / "work-docs"
     if not wd.is_dir():
-        return "", "", 0, 0, None
+        return "", "", 0, 0, None, False
 
     hint = slug_hint.lower().replace("_", "-")
     exact_slugs = {wt_path.name.lower().replace("_", "-")}
@@ -1036,7 +1046,7 @@ def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str,
         if not child.is_dir():
             continue
         if child.name.lower().replace("_", "-") in exact_slugs:
-            return _parse_change_dir(child)
+            return (*_parse_change_dir(child), True)
 
     # Pass 2: scored match on directories with spec.md / task.md
     candidates: list[tuple[int, int, float, Path]] = []
@@ -1066,13 +1076,19 @@ def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str,
         candidates.append((score, 0 if closed else 1, mtime, child))
 
     if not candidates:
-        return "", "", 0, 0, None
+        return "", "", 0, 0, None, False
     candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     best_score, _, _, chosen = candidates[0]
     if best_score == 0 and len(candidates) > 1:
-        return "", "", 0, 0, None
+        return "", "", 0, 0, None, False
 
-    return _parse_change_dir(chosen)
+    return (*_parse_change_dir(chosen), False)
+
+
+def scan_worktree_tickets(wt_path: Path, slug_hint: str = "") -> tuple[str, str, int, int, Path | None]:
+    """Return (spec_status, spec_stage, tickets_done, tickets_total, matched_change_dir)."""
+    st, sg, dn, tot, ch_dir, _ = _scan_worktree_tickets_detail(wt_path, slug_hint=slug_hint)
+    return st, sg, dn, tot, ch_dir
 
 
 def _is_ticket_done(text: str) -> bool:
@@ -1090,10 +1106,10 @@ def _is_ticket_done(text: str) -> bool:
     return False
 
 
-def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
+def _inspect_worktrees_with_subagents(repo: Path, main_branch: str) -> tuple[list[WorktreeInfo], int]:
     raw = _run_quick(["git", "-C", str(repo), "worktree", "list", "--porcelain"])
     if not raw:
-        return []
+        return [], 0
     repo_real = repo.resolve()
     entries: list[dict[str, str]] = []
     cur: dict[str, str] = {}
@@ -1109,6 +1125,7 @@ def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
         entries.append(cur)
 
     out: list[WorktreeInfo] = []
+    subagent_count = 0
     for e in entries:
         wt_s = e.get("worktree", "")
         if not wt_s:
@@ -1123,6 +1140,7 @@ def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
             continue
         wt_parts = wt.parts
         if ".claude" in wt_parts and "worktrees" in wt_parts:
+            subagent_count += 1
             continue
         branch = e.get("branch", "").removeprefix("refs/heads/") or "(detached)"
         sha = e.get("HEAD", "")[:8]
@@ -1140,14 +1158,20 @@ def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
             except ValueError:
                 pass
             info.last_commit_subject = subj.strip()
-        st, sg, dn, tot, ch_dir = scan_worktree_tickets(wt, slug_hint=f"{wt.name}-{branch}")
+        st, sg, dn, tot, ch_dir, exact_match = _scan_worktree_tickets_detail(wt, slug_hint=f"{wt.name}-{branch}")
         info.spec_status = st
         info.spec_stage = sg
         info.tickets_done = dn
         info.tickets_total = tot
         info.matched_change_dir = ch_dir
+        info.spec_exact_match = exact_match
         out.append(info)
-    return out
+    return out, subagent_count
+
+
+def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
+    wts, _ = _inspect_worktrees_with_subagents(repo, main_branch)
+    return wts
 
 
 def query_disk_summary() -> str:
@@ -1208,11 +1232,21 @@ class BoardSnapshot:
     archive: list[str]
     live_sessions: list[dict[str, str]]
     workspace_id: str = ""
+    host: str = ""
     repos: list[RepoInfo] = field(default_factory=list)
     worktrees: list[WorktreeInfo] = field(default_factory=list)
+    subagent_worktree_count: int = 0
     plan_queue: list[QueueItem] = field(default_factory=list)
     plan_source: str = ""
     projects: list[tuple[ProjectEntry, StatusDoc, list[RepoInfo], list[WorktreeInfo]]] = field(default_factory=list)
+
+
+def _detect_current_host() -> str:
+    if os.environ.get("HERDR_WORKSPACE_ID") or os.environ.get("HERDR_ENV"):
+        return "herdr"
+    if os.environ.get("REX_BLOCK"):
+        return "rex"
+    return ""
 
 
 def _detect_current_workspace_id() -> str:
@@ -1237,19 +1271,23 @@ def collect_snapshot(
     disk = cached_disk or query_disk_summary()
     live = lib.list_all_hosts_sessions() if probe_hosts else []
     ws_id = _detect_current_workspace_id() if probe_hosts else ""
+    cur_host = _detect_current_host() if probe_hosts else ""
 
     if role == "chief":
         status = parse_status_md(cwd / "status.md")
         archive = parse_archive_md(cwd / "archive.md")
         proj_entries = parse_projects_md(cwd / "projects.md")
         projects_data: list[tuple[ProjectEntry, StatusDoc, list[RepoInfo], list[WorktreeInfo]]] = []
+        total_subagents = 0
         for pe in proj_entries:
             if pe.workspace and pe.workspace.is_dir():
                 p_status = parse_status_md(pe.workspace / "control" / "status.md")
                 p_repos = [inspect_repo(r) for r in discover_managed_repos(pe.workspace, preferred=pe.checkout)]
                 p_wts: list[WorktreeInfo] = []
                 for r in p_repos:
-                    p_wts.extend(inspect_worktrees(r.path, r.branch))
+                    r_wts, r_sub = _inspect_worktrees_with_subagents(r.path, r.branch)
+                    p_wts.extend(r_wts)
+                    total_subagents += r_sub
                 projects_data.append((pe, p_status, p_repos, p_wts))
             elif pe.checkout and pe.checkout.is_dir():
                 p_repos = [inspect_repo(pe.checkout)]
@@ -1265,6 +1303,8 @@ def collect_snapshot(
             archive=archive,
             live_sessions=live,
             workspace_id=ws_id,
+            host=cur_host,
+            subagent_worktree_count=total_subagents,
             projects=projects_data,
         )
 
@@ -1272,8 +1312,11 @@ def collect_snapshot(
     archive = parse_archive_md(cwd / "control" / "archive.md")
     repos = [inspect_repo(r) for r in discover_managed_repos(cwd)]
     wts: list[WorktreeInfo] = []
+    total_subagents = 0
     for r in repos:
-        wts.extend(inspect_worktrees(r.path, r.branch))
+        r_wts, r_sub = _inspect_worktrees_with_subagents(r.path, r.branch)
+        wts.extend(r_wts)
+        total_subagents += r_sub
 
     plan_file = find_plan_path(cwd, status)
     plan_queue: list[QueueItem] = []
@@ -1298,8 +1341,10 @@ def collect_snapshot(
         archive=archive,
         live_sessions=live,
         workspace_id=ws_id,
+        host=cur_host,
         repos=repos,
         worktrees=wts,
+        subagent_worktree_count=total_subagents,
         plan_queue=plan_queue,
         plan_source=plan_source,
     )
@@ -1320,10 +1365,81 @@ def _format_pair_badge(pair_live: dict[str, str] | None) -> tuple[str, str]:
     return f"+pair:{p_runner}", "accent"
 
 
+def _scope_control_sessions(
+    live_sessions: list[dict[str, str]],
+    workspace_id: str,
+    host: str = "",
+) -> tuple[list[dict[str, str]], bool]:
+    """Filter live sessions strictly to the current project workspace in control mode.
+
+    Returns (scoped_sessions, scope_ambiguous). When workspace_id is empty but live
+    sessions carry workspace IDs, scope is ambiguous so cross-project sessions and
+    auto-jump targets are withheld.
+    """
+    if workspace_id:
+        filtered = [
+            s for s in live_sessions
+            if s.get("workspace_id") == workspace_id
+            and (not host or not s.get("host") or s.get("host") == host)
+        ]
+        return filtered, False
+    scopes = {(s.get("host", ""), s.get("workspace_id", "")) for s in live_sessions if s.get("workspace_id")}
+    if scopes:
+        return [], True
+    return list(live_sessions), False
+
+
+def _valid_worktree_stage(wt: WorktreeInfo | None) -> str:
+    if wt and wt.spec_stage and wt.spec_exact_match and not _is_spec_closed(wt.spec_status, wt.spec_stage):
+        return wt.spec_stage
+    return ""
+
+
+_WT_WAITING_STAGE_RE = re.compile(r"\b(?:waiting|awaiting|needs\s+owner|pending\s+owner)\b", re.IGNORECASE)
+_WT_DECIDED_STAGE_RE = re.compile(
+    r"\b(?:approved|decided|confirmed|fixing|fixes?\s+approved|owner\s+approved|proceeding|resolved|ready\s+to\s+land)\b",
+    re.IGNORECASE,
+)
+_NEEDS_DECISION_RE = re.compile(
+    r"(?:\b(?:waiting|approve|approval|confirm|decisions?|decide|choose|review|question)\b|等待|确认|批准|决定)",
+    re.IGNORECASE,
+)
+_COMMIT_SHA_RE = re.compile(r"\b([0-9a-f]{7,12})\b")
+
+
+def _needs_recheck_reason(raw: str, row: WorkRow | None, wt: WorktreeInfo | None) -> str:
+    """Return a short recheck hint when worktree decisions conflict with a stale Needs you bullet."""
+    wt_stage = _valid_worktree_stage(wt)
+    if not wt_stage or wt is None:
+        return ""
+    if _WT_WAITING_STAGE_RE.search(wt_stage):
+        return ""
+
+    cited_shas = [m.group(1).lower() for m in _COMMIT_SHA_RE.finditer(raw)]
+    wt_sha = (wt.head_sha or "").lower()
+    sha_mismatch = bool(
+        wt_sha
+        and cited_shas
+        and all(not (sha.startswith(wt_sha) or wt_sha.startswith(sha)) for sha in cited_shas)
+    )
+
+    if _WT_DECIDED_STAGE_RE.search(wt_stage) and (_NEEDS_DECISION_RE.search(raw) or sha_mismatch):
+        return f"wt stage: {wt_stage}"
+
+    if sha_mismatch and row is not None and row.stage:
+        if row.stage.strip().lower() != wt_stage.strip().lower():
+            return f"wt {wt.head_sha}: {wt_stage}"
+
+    return ""
+
+
 def _match_live_session(
     row: WorkRow,
     live_sessions: list[dict[str, str]],
     workspace_id: str = "",
+    *,
+    strict_workspace: bool = True,
+    host: str = "",
 ) -> dict[str, str] | None:
     w_slug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
     s_tok = row.session.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
@@ -1345,10 +1461,16 @@ def _match_live_session(
         (not s_tok or s_tok in ("none", "closed")) and lib.is_pair_agent_name(w_slug)
     )
 
-    ordered = sorted(
-        live_sessions,
-        key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
-    )
+    if strict_workspace:
+        scoped, ambiguous = _scope_control_sessions(live_sessions, workspace_id, host)
+        if ambiguous:
+            return None
+        ordered = scoped
+    else:
+        ordered = sorted(
+            live_sessions,
+            key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
+        )
 
     if pane_ids_in_row:
         for s in ordered:
@@ -1402,16 +1524,23 @@ def _match_pair_session(
     main_live: dict[str, str] | None,
     live_sessions: list[dict[str, str]],
     workspace_id: str = "",
+    *,
+    strict_workspace: bool = False,
+    host: str = "",
 ) -> dict[str, str] | None:
     main_pane = (main_live.get("pane_id") or "") if main_live else ""
     main_host = (main_live.get("host") or "") if main_live else ""
     main_ws = (main_live.get("workspace_id") or "") if main_live else ""
     main_tab = (main_live.get("tab_id") or "") if main_live else ""
 
-    ordered = sorted(
-        live_sessions,
-        key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
-    )
+    if strict_workspace:
+        scoped, ambiguous = _scope_control_sessions(live_sessions, workspace_id, host)
+        ordered = [] if ambiguous else scoped
+    else:
+        ordered = sorted(
+            live_sessions,
+            key=lambda s: (0 if (workspace_id and s.get("workspace_id") == workspace_id) else 1),
+        )
     pair_cands: list[dict[str, str]] = []
     for s in ordered:
         if not _is_pair_session(s):
@@ -1579,10 +1708,20 @@ def _format_jump_hint(title: str, tgt: dict[str, str] | None, fallback: str) -> 
 
 
 def _render_header(snap: BoardSnapshot, width: int, view: str) -> list[StyledLine]:
-    hosts_seen = sorted({s.get("host", "") for s in snap.live_sessions if s.get("host")})
+    if snap.role != "chief":
+        hdr_sessions, _ = _scope_control_sessions(snap.live_sessions, snap.workspace_id, snap.host)
+    else:
+        hdr_sessions = snap.live_sessions
+    hosts_seen = sorted({s.get("host", "") for s in hdr_sessions if s.get("host")})
     host_lbl = "+".join(h.title() for h in hosts_seen) if hosts_seen else (snap.status.host or "local")
     disk_short = snap.disk.split(" Finder")[0] + " free" if " Finder" in snap.disk else snap.disk
     right_top = f"{host_lbl} · {disk_short} · {snap.collected_at}".strip(" ·")
+    right_top_spans: list[Span] = []
+    if snap.subagent_worktree_count > 0:
+        n_sub = snap.subagent_worktree_count
+        sub_lbl = f"{n_sub} subagent worktree{'s' if n_sub != 1 else ''}"
+        right_top_spans.append(Span(f"{sub_lbl} · ", "warn"))
+    right_top_spans.append(Span(right_top, "muted"))
 
     if snap.role == "chief":
         title_str = "CHIEF BOARD"
@@ -1601,7 +1740,7 @@ def _render_header(snap: BoardSnapshot, width: int, view: str) -> list[StyledLin
 
     row1_inner = lr_spans(
         [Span(title_str, "title"), Span(sub_str, "muted")],
-        [Span(right_top, "muted")],
+        right_top_spans,
         width - 2,
         min_gap=2,
     )
@@ -1710,18 +1849,26 @@ def _render_column_sections(
 
 def _build_control_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
     w = max(12, col_w - 2)
+    scoped_live, scope_ambiguous = _scope_control_sessions(snap.live_sessions, snap.workspace_id, snap.host)
     raw_items: list[tuple[str, dict[str, str] | None]] = [(n, None) for n in snap.status.needs_you]
     known_txt = " ".join(snap.status.needs_you).lower()
-    for s in snap.live_sessions:
-        if s.get("state") == "blocked":
-            sname = s.get("name", "")
-            if sname and sname.lower() not in known_txt:
-                raw_items.insert(0, (f"{sname} (tab {s.get('label', '')}): blocked on prompt/dialog", s))
+    if not scope_ambiguous:
+        for s in scoped_live:
+            if s.get("state") == "blocked":
+                sname = s.get("name", "")
+                if sname and sname.lower() not in known_txt:
+                    raw_items.insert(0, (f"{sname} (tab {s.get('label', '')}): blocked on prompt/dialog", s))
 
     cards: list[Card] = []
     for raw, explicit_tgt in raw_items:
-        title, body, matched = parse_needs_item(raw, snap.live_sessions, workspace_id=snap.workspace_id)
-        tgt = explicit_tgt or matched
+        title, body, matched = parse_needs_item(
+            raw,
+            snap.live_sessions,
+            workspace_id=snap.workspace_id,
+            strict_workspace=True,
+            host=snap.host,
+        )
+        tgt = None if scope_ambiguous else (explicit_tgt or matched)
         hdr_lines, _ = wrapped_card_header_spans(
             "● ", "alert", title, "title", "⏎" if tgt else "", "accent", w, min_gap=1,
         )
@@ -1732,6 +1879,7 @@ def _build_control_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSecti
 
         meta_parts: list[str] = []
         title_slug = title.lower().removeprefix("pair-")
+        recheck_hint = ""
         for row in snap.status.active_work:
             rslug = row.work.split(" (", 1)[0].strip()
             if rslug.lower() in (title.lower(), title_slug):
@@ -1746,9 +1894,17 @@ def _build_control_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSecti
                     meta_parts.append(f"Branch: {wt.branch} ({' · '.join(bits)})")
                 elif row.branch and row.branch not in ("—", "-"):
                     meta_parts.append(f"Branch: {row.branch}")
-                if row.stage:
-                    meta_parts.append(f"Stage: {row.stage}")
+                stage_meta = _valid_worktree_stage(wt) or row.stage
+                if stage_meta:
+                    meta_parts.append(f"Stage: {stage_meta}")
+                if explicit_tgt is None:
+                    recheck_hint = _needs_recheck_reason(raw, row, wt)
                 break
+
+        if recheck_hint:
+            for rl in wrap_display(f"⚠ recheck · {recheck_hint}", max(6, w - 2)):
+                body_lines.append([Span("  ", "normal"), Span(rl, "warn")])
+            meta_parts.append(f"Recheck: {recheck_hint}")
 
         cards.append(
             Card(
@@ -1795,8 +1951,12 @@ def _build_control_progress_section(snap: BoardSnapshot, col_w: int) -> ColumnSe
     cards: list[Card] = []
 
     for row in snap.status.active_work:
-        live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
-        pair_live = _match_pair_session(row, live, snap.live_sessions, workspace_id=snap.workspace_id)
+        live = _match_live_session(
+            row, snap.live_sessions, workspace_id=snap.workspace_id, strict_workspace=True, host=snap.host
+        )
+        pair_live = _match_pair_session(
+            row, live, snap.live_sessions, workspace_id=snap.workspace_id, strict_workspace=True, host=snap.host
+        )
         wt = _match_worktree(row, snap.worktrees)
         if wt:
             matched_wts.add(wt.path)
@@ -1836,8 +1996,8 @@ def _build_control_progress_section(snap: BoardSnapshot, col_w: int) -> ColumnSe
                 meta_bits.append(f"base {wt.head_sha}")
             if wt.tickets_total > 0:
                 meta_bits.append(f"tickets {progress_bar(wt.tickets_done, wt.tickets_total, width=6)}")
-        valid_wt_stage = wt.spec_stage if (wt and wt.spec_stage and not _is_spec_closed(wt.spec_status, wt.spec_stage)) else ""
-        stage_disp = row.stage or valid_wt_stage or ""
+        valid_wt_stage = _valid_worktree_stage(wt)
+        stage_disp = valid_wt_stage or row.stage or ""
         if stage_disp:
             meta_bits.append(stage_disp)
 
@@ -2187,8 +2347,8 @@ def _build_chief_outside_section(snap: BoardSnapshot, col_w: int) -> ColumnSecti
     ]
     cards: list[Card] = []
     for row in chief_active:
-        live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id)
-        pair_live = _match_pair_session(row, live, snap.live_sessions, workspace_id=snap.workspace_id)
+        live = _match_live_session(row, snap.live_sessions, workspace_id=snap.workspace_id, strict_workspace=False)
+        pair_live = _match_pair_session(row, live, snap.live_sessions, workspace_id=snap.workspace_id, strict_workspace=False)
         slug = re.sub(r"^chief\s*/\s*", "", row.work, flags=re.I).strip() or row.work
         st = (live.get("state") if live else row.state) or "idle"
         rs = short_runner(live.get("runner", "")) if live else ""

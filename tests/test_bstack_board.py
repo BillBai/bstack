@@ -597,6 +597,8 @@ class TestBstackBoard(unittest.TestCase):
         self.assertEqual(pair_tgt["pane_id"], "w1:p3")
 
         # Render Control board: single cards with +pair:agy and +pair!agy badges + inspector metadata + exact widths
+        s1_beta_main = {**fallback_main, "host": "rex", "workspace_id": "s1", "pane_id": "block:b20", "tab_id": "window:w20"}
+        s1_beta_pair = {**fallback_pair, "host": "rex", "workspace_id": "s1", "pane_id": "block:b21", "tab_id": "window:w21"}
         ctrl_snap = board.BoardSnapshot(
             role="control",
             cwd=Path("/tmp/demo_workspace"),
@@ -609,7 +611,7 @@ class TestBstackBoard(unittest.TestCase):
                 active_work=[row_long, row_beta],
             ),
             archive=[],
-            live_sessions=sessions,
+            live_sessions=[long_pair, long_main, s1_beta_pair, s1_beta_main],
             workspace_id="s1",
         )
         for w in (80, 108, 130):
@@ -736,6 +738,275 @@ class TestBstackBoard(unittest.TestCase):
         self.assertNotIn("…", v2_56_txt)
         v2_56_joined = "".join(ln.text.strip() for ln in v2_56.lines)
         self.assertIn("extended-long-topic", v2_56_joined)
+
+    def test_worktree_stage_overrides_stale_status_and_flags_stale_needs_recheck(self) -> None:
+        wt_exact = board.WorktreeInfo(
+            repo="tater",
+            path=Path("/tmp/wt/m1-i5-c1-baseline-slots"),
+            branch="feat/m1-i5-c1-baseline-slots",
+            head_sha="572b8d7a",
+            commits_ahead=5,
+            spec_status="in progress",
+            spec_stage="Owner approved 4 fixes; implementing R2 fixes",
+            tickets_done=5,
+            tickets_total=5,
+            spec_exact_match=True,
+        )
+        wt_prespec = board.WorktreeInfo(
+            repo="tater",
+            path=Path("/tmp/wt/new-topic"),
+            branch="feat/new-topic",
+            head_sha="11112222",
+            spec_status="",
+            spec_stage="",
+            spec_exact_match=True,
+        )
+        wt_fuzzy = board.WorktreeInfo(
+            repo="tater",
+            path=Path("/tmp/wt/fuzzy-topic"),
+            branch="feat/fuzzy-topic",
+            head_sha="33334444",
+            spec_status="draft",
+            spec_stage="Unrelated sibling stage",
+            spec_exact_match=False,
+        )
+        wt_new_commit_only = board.WorktreeInfo(
+            repo="tater",
+            path=Path("/tmp/wt/still-waiting"),
+            branch="feat/still-waiting",
+            head_sha="9999aaaa",
+            spec_status="draft",
+            spec_stage="Waiting on owner review",
+            spec_exact_match=True,
+        )
+        snap = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/tater_workspace"),
+            collected_at="22:51",
+            disk="200 GB Finder",
+            status=board.StatusDoc(
+                title="Status: tater",
+                needs_you=[
+                    "m1-i5-c1-baseline-slots (tab work:m1-i5-c1-baseline-slots): round 2 complete (78e2003d); waiting on 3 decisions",
+                    "still-waiting (tab work:still-waiting): waiting on review of 1111aaaa",
+                ],
+                active_work=[
+                    board.WorkRow(
+                        work="m1-i5-c1-baseline-slots",
+                        branch="feat/m1-i5-c1-baseline-slots",
+                        session="work-m1-i5-c1",
+                        stage="Discussion (stale)",
+                        state="waiting",
+                        progress="Old progress note",
+                    ),
+                    board.WorkRow(
+                        work="new-topic",
+                        branch="feat/new-topic",
+                        session="work-new-topic",
+                        stage="Discussion",
+                        state="working",
+                    ),
+                    board.WorkRow(
+                        work="fuzzy-topic",
+                        branch="feat/fuzzy-topic",
+                        session="work-fuzzy-topic",
+                        stage="Grill",
+                        state="working",
+                    ),
+                    board.WorkRow(
+                        work="still-waiting",
+                        branch="feat/still-waiting",
+                        session="work-still-waiting",
+                        stage="Waiting on owner review",
+                        state="waiting",
+                    ),
+                ],
+            ),
+            archive=[],
+            live_sessions=[],
+            workspace_id="s1",
+            worktrees=[wt_exact, wt_prespec, wt_fuzzy, wt_new_commit_only],
+        )
+
+        prog_sec = board._build_control_progress_section(snap, 70)
+        prog_cards = {c.title: c for g in prog_sec.groups for c in g.cards}
+        c1_text = "\n".join("".join(sp.text for sp in ln) for ln in prog_cards["m1-i5-c1-baseline-slots"].lines)
+        self.assertIn("Owner approved 4 fixes", c1_text)
+        self.assertNotIn("Discussion (stale)", c1_text)
+
+        # Pre-spec Discussion keeps row.stage
+        prespec_text = "\n".join("".join(sp.text for sp in ln) for ln in prog_cards["new-topic"].lines)
+        self.assertIn("Discussion", prespec_text)
+
+        # Fuzzy-matched spec does NOT override row.stage
+        fuzzy_text = "\n".join("".join(sp.text for sp in ln) for ln in prog_cards["fuzzy-topic"].lines)
+        self.assertIn("Grill", fuzzy_text)
+        self.assertNotIn("Unrelated sibling stage", fuzzy_text)
+
+        # Needs you keeps stale bullet visible AND flags recheck; does NOT false-flag still-waiting
+        needs_sec = board._build_control_needs_section(snap, 70)
+        needs_cards = {c.title: c for g in needs_sec.groups for c in g.cards}
+        c1_need_txt = "\n".join("".join(sp.text for sp in ln) for ln in needs_cards["m1-i5-c1-baseline-slots"].lines)
+        self.assertIn("recheck", c1_need_txt.lower())
+        self.assertIn("Recheck:", needs_cards["m1-i5-c1-baseline-slots"].inspector_meta)
+
+        sw_need_txt = "\n".join("".join(sp.text for sp in ln) for ln in needs_cards["still-waiting"].lines)
+        self.assertNotIn("recheck", sw_need_txt.lower())
+
+    def test_control_strict_workspace_filtering_and_ambiguous_scope_disables_jump(self) -> None:
+        other_blocked = {
+            "host": "rex",
+            "name": "work-other-proj",
+            "label": "work:other-proj",
+            "runner": "claude",
+            "state": "blocked",
+            "pane_id": "block:other1",
+            "tab_id": "window:wo1",
+            "workspace_id": "s2",
+        }
+        other_same_name = {
+            "host": "rex",
+            "name": "work-shared-slug",
+            "label": "work:shared-slug",
+            "runner": "codex",
+            "state": "working",
+            "pane_id": "block:other2",
+            "tab_id": "window:wo2",
+            "workspace_id": "s2",
+        }
+        local_blocked = {
+            "host": "rex",
+            "name": "work-local-blk",
+            "label": "work:local-blk",
+            "runner": "agy",
+            "state": "blocked",
+            "pane_id": "block:loc1",
+            "tab_id": "window:wl1",
+            "workspace_id": "s1",
+        }
+        sessions = [other_blocked, other_same_name, local_blocked]
+        row_shared = board.WorkRow(work="shared-slug", session="work-shared-slug", stage="Spec", state="idle")
+
+        # 1. Non-chief _match_live_session strictly filters by workspace_id
+        self.assertIsNone(board._match_live_session(row_shared, sessions, workspace_id="s1"))
+        matched_s2 = board._match_live_session(row_shared, sessions, workspace_id="s2")
+        self.assertIsNotNone(matched_s2)
+        self.assertEqual(matched_s2["pane_id"], "block:other2")
+
+        # 2. Control NEEDS YOU excludes s2 blocked pane, includes s1 blocked pane, never jumps to s2 same-name session
+        ctrl_snap = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/demo_workspace"),
+            collected_at="12:00",
+            disk="100 GB Finder",
+            status=board.StatusDoc(
+                title="Status: demo",
+                needs_you=["shared-slug (tab work:shared-slug): approve spec"],
+                active_work=[row_shared],
+            ),
+            archive=[],
+            live_sessions=sessions,
+            workspace_id="s1",
+        )
+        needs_sec = board._build_control_needs_section(ctrl_snap, 60)
+        needs_cards = [c for g in needs_sec.groups for c in g.cards]
+        titles = [c.title for c in needs_cards]
+        self.assertNotIn("other-proj", titles)
+        self.assertNotIn("work-other-proj", titles)
+        self.assertIn("local-blk", titles)
+        shared_card = next(c for c in needs_cards if c.title == "shared-slug")
+        self.assertIsNone(shared_card.focus_target)
+
+        # 3. Ambiguous scope (workspace_id="" while live sessions carry workspace IDs): no cross-workspace blocked or auto-jump
+        ambig_snap = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/demo_workspace"),
+            collected_at="12:00",
+            disk="100 GB Finder",
+            status=board.StatusDoc(
+                title="Status: demo",
+                needs_you=["shared-slug (tab work:shared-slug): approve spec"],
+                active_work=[row_shared],
+            ),
+            archive=[],
+            live_sessions=sessions,
+            workspace_id="",
+        )
+        self.assertIsNone(board._match_live_session(row_shared, sessions, workspace_id=""))
+        ambig_needs = board._build_control_needs_section(ambig_snap, 60)
+        ambig_cards = [c for g in ambig_needs.groups for c in g.cards]
+        self.assertEqual(len(ambig_cards), 1)
+        self.assertIsNone(ambig_cards[0].focus_target)
+
+        # 4. Chief mode still sees blocked sessions from all workspaces
+        chief_snap = board.BoardSnapshot(
+            role="chief",
+            cwd=Path("/tmp/chief_workspace"),
+            collected_at="12:00",
+            disk="100 GB Finder",
+            status=board.StatusDoc(title="Status: chief"),
+            archive=[],
+            live_sessions=sessions,
+            workspace_id="s1",
+        )
+        chief_needs = board._build_chief_needs_section(chief_snap, 60)
+        chief_titles = [c.title for g in chief_needs.groups for c in g.cards]
+        self.assertIn("other-proj", chief_titles)
+        self.assertIn("local-blk", chief_titles)
+
+    def test_subagent_worktrees_excluded_from_cards_and_counted_in_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "demo_workspace"
+            repo = ws / "demo"
+            (ws / "control").mkdir(parents=True)
+            (ws / "control" / "status.md").write_text("# Status: demo\n\n## Needs you\nnone\n", encoding="utf-8")
+            repo.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            # Create 1 regular worktree and 2 .claude/worktrees/agent-* worktrees
+            reg_wt = ws / "worktrees" / "demo" / "feat-a"
+            sub1 = repo / ".claude" / "worktrees" / "agent-1111"
+            sub2 = repo / ".claude" / "worktrees" / "agent-2222"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "feat/a", str(reg_wt)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "impl/a1", str(sub1)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "impl/a2", str(sub2)], check=True, capture_output=True)
+
+            wts, sub_cnt = board._inspect_worktrees_with_subagents(repo, "main")
+            self.assertEqual([w.path.name for w in wts], ["feat-a"])
+            self.assertEqual(sub_cnt, 2)
+
+            snap = board.collect_snapshot(cwd=ws, role="control", probe_hosts=False, cached_disk="120 GB Finder")
+            self.assertEqual(snap.subagent_worktree_count, 2)
+            self.assertEqual(len(snap.worktrees), 1)
+
+            for w in (80, 108, 130):
+                frame = board.render_board_frame(snap, w, view="board")
+                for ln in frame.lines:
+                    self.assertEqual(board.display_width(ln.text), w)
+                full_txt = "\n".join(ln.text for ln in frame.lines)
+                self.assertIn("2 subagent worktrees", full_txt)
+                self.assertIn("feat-a", full_txt)
+                self.assertNotIn("agent-1111", full_txt)
+                self.assertNotIn("agent-2222", full_txt)
+
+            # Zero subagent worktrees omits the counter cleanly
+            snap_zero = board.BoardSnapshot(
+                role="control",
+                cwd=ws,
+                collected_at="12:00",
+                disk="120 GB Finder",
+                status=snap.status,
+                archive=[],
+                live_sessions=[],
+                subagent_worktree_count=0,
+            )
+            txt_zero = "\n".join(ln.text for ln in board.render_board_frame(snap_zero, 100, view="board").lines)
+            self.assertNotIn("subagent worktree", txt_zero)
 
 
 if __name__ == "__main__":

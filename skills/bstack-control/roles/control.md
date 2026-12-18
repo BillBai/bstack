@@ -87,7 +87,11 @@ checked in both directions and every section of the file holds the current state
    error), low disk space (on macOS APFS, report both Finder available capacity via
    `volumeAvailableCapacityForImportantUsage` and `df -h /`, per `SKILL.md`), or a service
    the project needs that is down.
-5. **Write.** Rewrite `control/status.md` with the time of this refresh.
+5. **Write.** Update `control/status.md` in place using surgical edits (`edit_file`) on
+   changed fields only — and only when a session's stage, blocker, queue, policy, host
+   state, or landing state actually changes (matching
+   [../references/status.md](../references/status.md)). Avoid full-file rewrites on
+   routine refreshes.
 
 ## Overlap check
 
@@ -130,9 +134,14 @@ The owner lands a change in its work session.
   2. **Close and remove:** if a narrow-screen fallback `pair:<name>` tab exists, close it
      **first** while the main handle is live (`bstack-host pair close <main-pane>` or
      `bstack-host close <pair-name-or-pane-id>`) and verify closure; then close the main
-     tab/session (`bstack-host close <main-pane>`) and remove the clean worktree
+     tab/session (`bstack-host close <main-pane>`) and any leftover `done`/`idle` `rev:*`
+     review tabs owned by that landed change (confirmed from `<out-dir>/review-state.json`
+     `parent_work` or the change's recorded review rounds; leave `working`/`blocked` or
+     unowned `rev:*` tabs untouched). Remove the clean worktree
      (`git -C <repo> worktree remove <worktree>`, or `--force` when clean with an
-     initialized submodule whose commit is pushed). **Keep the branch.**
+     initialized submodule whose commit is pushed), and also remove any clean
+     `<repo>/.claude/worktrees/agent-*` subagent worktrees whose branch is already merged
+     into `<main>`. **Keep the branch.**
   3. **Rotate records:** remove the closed row from `## Work`, add a 1-line entry at the
      top of `## Recently landed` (rotating entries beyond 5 into `control/archive.md`),
      mark the item `[x]` in `## Queue`, move `control/briefs/<name>.md` to

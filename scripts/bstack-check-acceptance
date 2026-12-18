@@ -5,30 +5,61 @@ Checks:
 1. List all `pending owner confirmation` occurrences across Markdown files after
    normalizing cross-line whitespace (e.g. wrapped lines or blockquote markers).
 2. Fail if any temporary `grill.md` file remains in the change directory.
-3. Fail if any ticket marked `Status: completed` (or `complete`) under `tickets/`
-   still contains unchecked Markdown task checkboxes (`- [ ]`).
+3. Fail if any ticket marked `Status: completed` / `complete` / `implemented` / `done`
+   under `tickets/` still contains unchecked Markdown task checkboxes (`- [ ]`).
+4. In final-acceptance mode (default; disable with `--allow-wip`), fail if any ticket
+   under `tickets/` is not marked completed/implemented/done.
+5. Fail if any completed ticket's `Blocked by` points to an incomplete ticket.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 PENDING_RE = re.compile(
-    r"pending(?:\s*(?:\r?\n\s*>?\s*|\s+))owner(?:\s*(?:\r?\n\s*>?\s*|\s+))confirmation",
+    r"\bpending(?:[ \t]*(?:\r?\n[ \t]*(?:>[ \t]*)*)+|[ \t]+)owner(?:[ \t]*(?:\r?\n[ \t]*(?:>[ \t]*)*)+|[ \t]+)confirmation\b",
+    re.IGNORECASE,
+)
+
+STATUS_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?status(?::\*\*|\*\*\s*:|\s*:)\s*(.*)$",
     re.IGNORECASE,
 )
 
 STATUS_COMPLETED_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\*\*)?status(?::\*\*|\*\*\s*:|\s*:)\s*(?:\*\*)?`?completed?\b",
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?status(?::\*\*|\*\*\s*:|\s*:)\s*(?:\*\*)?`?(?:completed?|implemented|done)\b",
     re.IGNORECASE,
 )
 
+BLOCKED_BY_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?(?:\*\*)?blocked\s+by(?::\*\*|\*\*\s*:|\s*:)\s*(.*)$",
+    re.IGNORECASE,
+)
+
+FIELD_START_RE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?[A-Za-z][A-Za-z0-9 _-]{0,30}(?::\*\*|\*\*\s*:|\s*:)")
 UNCHECKED_RE = re.compile(r"^\s*[-*+]\s+\[\s\]\s*(.*)$")
 FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
+TICKET_STEM_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])(\d{1,3}-[a-z0-9][a-z0-9_-]*)(?:\.md)?\b", re.IGNORECASE)
+CLAUSE_LEADING_REF_RE = re.compile(
+    r"^\s*(?:(?:and|&|\+)\s+)?(?:tickets?\s+)?#?(\d{1,3})(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class TicketInfo:
+    path: Path
+    rel: str
+    stem: str
+    num: int | None
+    status_text: str = ""
+    is_completed: bool = False
+    unchecked: list[tuple[int, str]] = field(default_factory=list)
+    blocked_by_refs: list[str] = field(default_factory=list)
 
 
 def line_number_at(text: str, offset: int) -> int:
@@ -65,24 +96,95 @@ def check_residual_grill(change_dir: Path) -> list[str]:
     return found
 
 
-def check_completed_ticket_checkboxes(change_dir: Path) -> list[tuple[str, int, str]]:
-    findings: list[tuple[str, int, str]] = []
+def _split_top_level_clauses(text: str) -> list[str]:
+    """Split on ';' or ',' outside parentheses, and on ' and ' / '&' when joining refs."""
+    clauses: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and ch in (";", ","):
+            part = "".join(buf).strip()
+            if part:
+                clauses.append(part)
+            buf.clear()
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        clauses.append(tail)
+
+    expanded: list[str] = []
+    for cl in clauses:
+        # Split simple conjunctive chains like "01 and 02" or "01 & 02" outside parens
+        sub = re.split(r"\s+(?:and|&)\s+(?=(?:tickets?\s+)?#?\d{1,3}\b|\[|`)", cl, flags=re.IGNORECASE)
+        expanded.extend(p.strip() for p in sub if p.strip())
+    return expanded
+
+
+def _extract_blocked_by_refs(raw_text: str) -> list[str]:
+    cleaned = re.sub(r"\s+", " ", raw_text).strip()
+    if not cleaned:
+        return []
+    if re.match(r"^(?:none|n/a|—|-)(?:\b|\s*$|[.(])", cleaned, re.IGNORECASE):
+        if not TICKET_STEM_REF_RE.search(cleaned):
+            return []
+
+    refs: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        key = tok.lower()
+        if key not in seen:
+            seen.add(key)
+            refs.append(key)
+
+    # First collect explicit ticket stem / filename references (including inside Markdown links/backticks)
+    for m in TICKET_STEM_REF_RE.finditer(cleaned):
+        _add(m.group(1))
+
+    # Then inspect each top-level clause for leading ticket numbers (avoids matching prose numbers)
+    for clause in _split_top_level_clauses(cleaned):
+        if TICKET_STEM_REF_RE.search(clause):
+            continue
+        stripped = clause.strip("`* ")
+        m_lead = CLAUSE_LEADING_REF_RE.match(stripped)
+        if m_lead:
+            _add(m_lead.group(1))
+
+    return refs
+
+
+def parse_tickets(change_dir: Path) -> list[TicketInfo]:
     tickets_dir = change_dir / "tickets"
     if not tickets_dir.is_dir():
-        return findings
+        return []
 
+    tickets: list[TicketInfo] = []
     for path in sorted(tickets_dir.rglob("*.md")):
         if not path.is_file():
             continue
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        stem = path.stem.lower()
+        m_num = re.match(r"^(\d+)", stem)
+        num = int(m_num.group(1)) if m_num else None
+        rel = path.relative_to(change_dir).as_posix()
+        info = TicketInfo(path=path, rel=rel, stem=stem, num=num)
+
         in_fence = False
         fence_char = ""
-        is_completed = False
-        unchecked: list[tuple[int, str]] = []
+        blocked_parts: list[str] = []
+        collecting_blocked = False
 
         for idx, line in enumerate(lines, start=1):
             fence_match = FENCE_RE.match(line)
             if fence_match:
+                collecting_blocked = False
                 marker = fence_match.group(1)
                 if not in_fence:
                     in_fence = True
@@ -94,17 +196,88 @@ def check_completed_ticket_checkboxes(change_dir: Path) -> list[tuple[str, int, 
             if in_fence:
                 continue
 
+            if collecting_blocked:
+                stripped = line.strip()
+                if (
+                    not stripped
+                    or stripped.startswith(("#", "-", "*", "+", ">", "|"))
+                    or FIELD_START_RE.match(line)
+                ):
+                    collecting_blocked = False
+                else:
+                    blocked_parts.append(stripped)
+                    continue
+
+            m_st = STATUS_LINE_RE.match(line)
+            if m_st and not info.status_text:
+                info.status_text = m_st.group(1).strip()
             if STATUS_COMPLETED_RE.match(line):
-                is_completed = True
+                info.is_completed = True
+
+            m_blk = BLOCKED_BY_RE.match(line)
+            if m_blk:
+                blocked_parts.append(m_blk.group(1).strip())
+                collecting_blocked = True
+                continue
+
             cb_match = UNCHECKED_RE.match(line)
             if cb_match:
-                unchecked.append((idx, cb_match.group(1).strip()))
+                info.unchecked.append((idx, cb_match.group(1).strip()))
 
-        if is_completed and unchecked:
-            rel = path.relative_to(change_dir).as_posix()
-            for lineno, text in unchecked:
-                findings.append((rel, lineno, text))
+        if blocked_parts:
+            info.blocked_by_refs = _extract_blocked_by_refs(" ".join(blocked_parts))
+        tickets.append(info)
 
+    return tickets
+
+
+def check_completed_ticket_checkboxes(change_dir: Path) -> list[tuple[str, int, str]]:
+    findings: list[tuple[str, int, str]] = []
+    for ticket in parse_tickets(change_dir):
+        if ticket.is_completed and ticket.unchecked:
+            for lineno, text in ticket.unchecked:
+                findings.append((ticket.rel, lineno, text))
+    return findings
+
+
+def check_incomplete_tickets(change_dir: Path) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    for ticket in parse_tickets(change_dir):
+        if not ticket.is_completed:
+            findings.append((ticket.rel, ticket.status_text or "(no Status line)"))
+    return findings
+
+
+def check_blocked_by_dependencies(change_dir: Path) -> list[tuple[str, str]]:
+    tickets = parse_tickets(change_dir)
+    if not tickets:
+        return []
+    by_stem: dict[str, TicketInfo] = {t.stem: t for t in tickets}
+    by_num_counts: dict[int, int] = {}
+    by_num: dict[int, TicketInfo] = {}
+    for t in tickets:
+        if t.num is not None:
+            by_num_counts[t.num] = by_num_counts.get(t.num, 0) + 1
+            by_num[t.num] = t
+
+    findings: list[tuple[str, str]] = []
+    for ticket in tickets:
+        if not ticket.is_completed or not ticket.blocked_by_refs:
+            continue
+        seen_up: set[str] = set()
+        for ref in ticket.blocked_by_refs:
+            upstream: TicketInfo | None = by_stem.get(ref)
+            if upstream is None:
+                m_num = re.match(r"^(\d+)", ref)
+                if m_num:
+                    n = int(m_num.group(1))
+                    if by_num_counts.get(n) == 1:
+                        upstream = by_num[n]
+            if upstream is None or upstream.rel == ticket.rel:
+                continue
+            if not upstream.is_completed and upstream.rel not in seen_up:
+                seen_up.add(upstream.rel)
+                findings.append((ticket.rel, upstream.rel))
     return findings
 
 
@@ -113,12 +286,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         prog="bstack-check-acceptance",
         description=(
             "Check work-docs/<change>/ for pending owner confirmations, "
-            "residual grill.md, and unchecked boxes in completed tickets."
+            "residual grill.md, unchecked boxes in completed tickets, "
+            "incomplete tickets, and completed tickets blocked by incomplete dependencies."
         ),
     )
     parser.add_argument(
         "change_dir",
         help="Path to the change directory (for example, work-docs/m1-i1-feature)",
+    )
+    parser.add_argument(
+        "--allow-wip",
+        "--allow-incomplete-tickets",
+        dest="allow_wip",
+        action="store_true",
+        help="Allow incomplete tickets during non-final checks (still checks completed checkboxes and Blocked by)",
     )
     return parser.parse_args(argv)
 
@@ -133,6 +314,8 @@ def main(argv: list[str]) -> int:
     pending = check_pending_confirmations(change_dir)
     grills = check_residual_grill(change_dir)
     unchecked = check_completed_ticket_checkboxes(change_dir)
+    incomplete = [] if args.allow_wip else check_incomplete_tickets(change_dir)
+    blocked_deps = check_blocked_by_dependencies(change_dir)
 
     failed = False
 
@@ -161,6 +344,26 @@ def main(argv: list[str]) -> int:
             print(f"  - {rel}:{lineno}: - [ ] {text}")
     else:
         print("[PASS] completed tickets with unchecked checkboxes: 0 found")
+
+    if args.allow_wip:
+        print("[SKIP] incomplete tickets check (--allow-wip)")
+    elif incomplete:
+        failed = True
+        print(f"[FAIL] incomplete tickets: {len(incomplete)} found")
+        for rel, status_text in incomplete:
+            print(f"  - {rel}: Status: {status_text}")
+    else:
+        print("[PASS] incomplete tickets: 0 found")
+
+    if blocked_deps:
+        failed = True
+        print(
+            f"[FAIL] completed tickets blocked by incomplete dependencies: {len(blocked_deps)} found"
+        )
+        for rel, up_rel in blocked_deps:
+            print(f"  - {rel} is blocked by incomplete ticket {up_rel}")
+    else:
+        print("[PASS] completed tickets blocked by incomplete dependencies: 0 found")
 
     return 1 if failed else 0
 
