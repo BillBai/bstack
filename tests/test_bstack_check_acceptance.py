@@ -189,6 +189,49 @@ class TestBstackCheckAcceptance(unittest.TestCase):
                 self.assertIn("tickets/05-xcode.md is blocked by incomplete ticket tickets/04-layout-capture.md", res.stdout)
                 self.assertNotIn("02-unrelated-wip.md", res.stdout.split("blocked by incomplete dependencies")[1])
 
+    def test_b08_blocked_by_ignores_technical_prose_and_parses_bullet_link_continuations(self) -> None:
+        cases = [
+            # (blocked_by_block, expected_upstream_rels)
+            ("**Blocked by:** 01 (64-bit ABI)\n", ["tickets/01-core.md"]),
+            ("**Blocked by:** 01 (2-phase init)\n", ["tickets/01-core.md"]),
+            ("**Blocked by:** None (2-phase init)\n", []),
+            ("**Blocked by:**\n- [01-core.md](01-core.md)\n", ["tickets/01-core.md"]),
+            ("**Blocked by:** 01 (supports\n2 modes)\n", ["tickets/01-core.md"]),
+        ]
+        for idx, (blk_block, expected_ups) in enumerate(cases):
+            with self.subTest(case=idx, blk_block=blk_block):
+                with tempfile.TemporaryDirectory() as tmp:
+                    change = Path(tmp) / f"case-{idx}"
+                    (change / "tickets").mkdir(parents=True)
+                    (change / "spec.md").write_text("Status: approved\n", encoding="utf-8")
+                    (change / "tickets" / "01-core.md").write_text("# 01\nStatus: in progress\n", encoding="utf-8")
+                    (change / "tickets" / "02-extra.md").write_text("# 02\nStatus: in progress\n", encoding="utf-8")
+                    (change / "tickets" / "03-done.md").write_text(
+                        f"# 03\nStatus: done\n{blk_block}\n- [x] ok\n", encoding="utf-8"
+                    )
+
+                    for mode_args in ((), ("--allow-wip",)):
+                        res = self.run_checker(change, *mode_args)
+                        if expected_ups:
+                            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                            self.assertIn(
+                                f"[FAIL] completed tickets blocked by incomplete dependencies: {len(expected_ups)} found",
+                                res.stdout,
+                            )
+                            dep_section = res.stdout.split("blocked by incomplete dependencies")[1]
+                            for up in expected_ups:
+                                self.assertIn(f"tickets/03-done.md is blocked by incomplete ticket {up}", dep_section)
+                            self.assertNotIn("02-extra.md", dep_section)
+                        else:
+                            self.assertIn(
+                                "[PASS] completed tickets blocked by incomplete dependencies: 0 found",
+                                res.stdout,
+                            )
+                            if mode_args == ("--allow-wip",):
+                                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                            else:
+                                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
     def test_missing_directory_returns_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             res = self.run_checker(Path(tmp) / "does-not-exist")

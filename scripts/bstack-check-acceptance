@@ -42,8 +42,10 @@ BLOCKED_BY_RE = re.compile(
 
 FIELD_START_RE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?[A-Za-z][A-Za-z0-9 _-]{0,30}(?::\*\*|\*\*\s*:|\s*:)")
 UNCHECKED_RE = re.compile(r"^\s*[-*+]\s+\[\s\]\s*(.*)$")
+ANY_CHECKBOX_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]")
 FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
-TICKET_STEM_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])(\d{1,3}-[a-z0-9][a-z0-9_-]*)(?:\.md)?\b", re.IGNORECASE)
+MD_LINK_TARGET_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+BACKTICK_TOKEN_RE = re.compile(r"`([^`\s]+)`")
 CLAUSE_LEADING_REF_RE = re.compile(
     r"^\s*(?:(?:and|&|\+)\s+)?(?:tickets?\s+)?#?(\d{1,3})(?![A-Za-z0-9_-])",
     re.IGNORECASE,
@@ -59,7 +61,7 @@ class TicketInfo:
     status_text: str = ""
     is_completed: bool = False
     unchecked: list[tuple[int, str]] = field(default_factory=list)
-    blocked_by_refs: list[str] = field(default_factory=list)
+    blocked_by_raw: str = ""
 
 
 def line_number_at(text: str, offset: int) -> int:
@@ -96,8 +98,24 @@ def check_residual_grill(change_dir: Path) -> list[str]:
     return found
 
 
+def _strip_parentheticals(text: str) -> str:
+    """Remove parenthetical descriptive prose while preserving top-level structure."""
+    out: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            if depth == 1:
+                out.append(" ")
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
 def _split_top_level_clauses(text: str) -> list[str]:
-    """Split on ';' or ',' outside parentheses, and on ' and ' / '&' when joining refs."""
+    """Split on newlines, ';', or ',' outside parentheses, and on ' and ' / '&' joining refs."""
     clauses: list[str] = []
     buf: list[str] = []
     depth = 0
@@ -108,56 +126,73 @@ def _split_top_level_clauses(text: str) -> list[str]:
         elif ch == ")":
             depth = max(0, depth - 1)
             buf.append(ch)
-        elif depth == 0 and ch in (";", ","):
-            part = "".join(buf).strip()
+        elif depth == 0 and ch in (";", ",", "\n"):
+            part = re.sub(r"^\s*[-*+]\s+", "", "".join(buf)).strip()
             if part:
                 clauses.append(part)
             buf.clear()
         else:
-            buf.append(ch)
-    tail = "".join(buf).strip()
+            buf.append(" " if ch == "\n" else ch)
+    tail = re.sub(r"^\s*[-*+]\s+", "", "".join(buf)).strip()
     if tail:
         clauses.append(tail)
 
     expanded: list[str] = []
     for cl in clauses:
-        # Split simple conjunctive chains like "01 and 02" or "01 & 02" outside parens
         sub = re.split(r"\s+(?:and|&)\s+(?=(?:tickets?\s+)?#?\d{1,3}\b|\[|`)", cl, flags=re.IGNORECASE)
         expanded.extend(p.strip() for p in sub if p.strip())
     return expanded
 
 
-def _extract_blocked_by_refs(raw_text: str) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", raw_text).strip()
-    if not cleaned:
+def _resolve_blocked_by_targets(
+    raw_text: str,
+    by_stem: dict[str, TicketInfo],
+    by_num: dict[int, TicketInfo],
+    by_num_counts: dict[int, int],
+) -> list[TicketInfo]:
+    """Resolve `Blocked by` text to known TicketInfo objects without mistaking prose for IDs."""
+    if not raw_text.strip():
         return []
-    if re.match(r"^(?:none|n/a|—|-)(?:\b|\s*$|[.(])", cleaned, re.IGNORECASE):
-        if not TICKET_STEM_REF_RE.search(cleaned):
-            return []
 
-    refs: list[str] = []
+    found: list[TicketInfo] = []
     seen: set[str] = set()
 
-    def _add(tok: str) -> None:
-        key = tok.lower()
-        if key not in seen:
-            seen.add(key)
-            refs.append(key)
+    def _add(t: TicketInfo | None) -> None:
+        if t is not None and t.rel not in seen:
+            seen.add(t.rel)
+            found.append(t)
 
-    # First collect explicit ticket stem / filename references (including inside Markdown links/backticks)
-    for m in TICKET_STEM_REF_RE.finditer(cleaned):
-        _add(m.group(1))
+    def _stem_from_path_token(tok: str) -> str:
+        clean = tok.strip().strip("`'\"").split("#", 1)[0]
+        base = clean.rsplit("/", 1)[-1].lower()
+        return base[:-3] if base.endswith(".md") else base
 
-    # Then inspect each top-level clause for leading ticket numbers (avoids matching prose numbers)
-    for clause in _split_top_level_clauses(cleaned):
-        if TICKET_STEM_REF_RE.search(clause):
+    # 1. Explicit Markdown link targets and backticked filenames/stems matched strictly against known ticket stems
+    for m in MD_LINK_TARGET_RE.finditer(raw_text):
+        _add(by_stem.get(_stem_from_path_token(m.group(1))))
+    for m in BACKTICK_TOKEN_RE.finditer(raw_text):
+        _add(by_stem.get(_stem_from_path_token(m.group(1))))
+
+    # 2. Bare exact known ticket stems appearing anywhere in the text (e.g. 01-slot-rule.md or 01-slot-rule)
+    for stem, ticket in by_stem.items():
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(stem)}(?:\.md)?(?![A-Za-z0-9_-])", raw_text, re.IGNORECASE):
+            _add(ticket)
+
+    # 3. Leading numeric ticket references per top-level clause (after removing links and parenthetical prose)
+    for clause in _split_top_level_clauses(raw_text):
+        no_links = MD_LINK_TARGET_RE.sub(" ", clause)
+        no_parens = _strip_parentheticals(no_links).strip("`* ")
+        if not no_parens:
             continue
-        stripped = clause.strip("`* ")
-        m_lead = CLAUSE_LEADING_REF_RE.match(stripped)
+        if re.match(r"^(?:none|n/a|—|-)(?:\b|\s*$|[.(])", no_parens, re.IGNORECASE):
+            continue
+        m_lead = CLAUSE_LEADING_REF_RE.match(no_parens)
         if m_lead:
-            _add(m_lead.group(1))
+            n = int(m_lead.group(1))
+            if by_num_counts.get(n) == 1:
+                _add(by_num[n])
 
-    return refs
+    return found
 
 
 def parse_tickets(change_dir: Path) -> list[TicketInfo]:
@@ -200,7 +235,8 @@ def parse_tickets(change_dir: Path) -> list[TicketInfo]:
                 stripped = line.strip()
                 if (
                     not stripped
-                    or stripped.startswith(("#", "-", "*", "+", ">", "|"))
+                    or stripped.startswith(("#", ">", "|"))
+                    or ANY_CHECKBOX_RE.match(line)
                     or FIELD_START_RE.match(line)
                 ):
                     collecting_blocked = False
@@ -216,7 +252,9 @@ def parse_tickets(change_dir: Path) -> list[TicketInfo]:
 
             m_blk = BLOCKED_BY_RE.match(line)
             if m_blk:
-                blocked_parts.append(m_blk.group(1).strip())
+                first_part = m_blk.group(1).strip()
+                if first_part:
+                    blocked_parts.append(first_part)
                 collecting_blocked = True
                 continue
 
@@ -225,7 +263,7 @@ def parse_tickets(change_dir: Path) -> list[TicketInfo]:
                 info.unchecked.append((idx, cb_match.group(1).strip()))
 
         if blocked_parts:
-            info.blocked_by_refs = _extract_blocked_by_refs(" ".join(blocked_parts))
+            info.blocked_by_raw = "\n".join(blocked_parts)
         tickets.append(info)
 
     return tickets
@@ -262,18 +300,11 @@ def check_blocked_by_dependencies(change_dir: Path) -> list[tuple[str, str]]:
 
     findings: list[tuple[str, str]] = []
     for ticket in tickets:
-        if not ticket.is_completed or not ticket.blocked_by_refs:
+        if not ticket.is_completed or not ticket.blocked_by_raw:
             continue
         seen_up: set[str] = set()
-        for ref in ticket.blocked_by_refs:
-            upstream: TicketInfo | None = by_stem.get(ref)
-            if upstream is None:
-                m_num = re.match(r"^(\d+)", ref)
-                if m_num:
-                    n = int(m_num.group(1))
-                    if by_num_counts.get(n) == 1:
-                        upstream = by_num[n]
-            if upstream is None or upstream.rel == ticket.rel:
+        for upstream in _resolve_blocked_by_targets(ticket.blocked_by_raw, by_stem, by_num, by_num_counts):
+            if upstream.rel == ticket.rel:
                 continue
             if not upstream.is_completed and upstream.rel not in seen_up:
                 seen_up.add(upstream.rel)

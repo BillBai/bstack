@@ -822,6 +822,7 @@ class TestBstackReview(unittest.TestCase):
             draft_text = "## Blockers\n\n- draft\n"
             self.assertEqual(len(draft_text.encode("utf-8")), 21)
             log_r1 = tmp_path / "resume1.log"
+            sent_marker = tmp_path / "sent.flag"
             mr_timeout = tmp_path / "mr-timeout"
             mr_timeout.write_text(
                 "#!/usr/bin/env python3\n"
@@ -829,6 +830,7 @@ class TestBstackReview(unittest.TestCase):
                 "from pathlib import Path\n"
                 f"log_f = Path({str(log_r1)!r})\n"
                 f"out_d = Path({str(out_dir)!r})\n"
+                f"sent_f = Path({str(sent_marker)!r})\n"
                 "args = sys.argv[1:]\n"
                 "with log_f.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
                 "if args[:2] == ['window', 'ls']:\n"
@@ -837,12 +839,15 @@ class TestBstackReview(unittest.TestCase):
                 f"'layers': [{{'blocks': [{{'block_id': 'block:b2', 'label': {st1['agent_name']!r}}}]}}]}}]}}))\n"
                 "    sys.exit(0)\n"
                 "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
-                "    print(json.dumps({'records': [{'state': 'working', 'app': 'claude', 'updated_at': 't1'}]}))\n"
+                "    st_now = 'working' if sent_f.exists() else 'idle'\n"
+                "    upd_now = 't1' if sent_f.exists() else 't0'\n"
+                "    print(json.dumps({'records': [{'state': st_now, 'app': 'claude', 'updated_at': upd_now}]}))\n"
                 "    sys.exit(0)\n"
                 "if args[:1] == ['capture']:\n"
                 "    print('Working on module 2...\\n')\n"
                 "    sys.exit(0)\n"
                 "if args[:1] == ['send']:\n"
+                "    sent_f.write_text('1', encoding='utf-8')\n"
                 f"    (out_d / 'report.md').write_text({draft_text!r}, encoding='utf-8')\n"
                 "    (out_d / 'notes.md').write_text('- module 1 note\\n', encoding='utf-8')\n"
                 "    sys.exit(0)\n"
@@ -968,6 +973,360 @@ class TestBstackReview(unittest.TestCase):
             self.assertIn("diff-stat.txt", prompt_txt)
             self.assertIn("notes.md", prompt_txt)
             self.assertIn("review_run_id:", prompt_txt)
+
+    def test_b01_failed_launch_and_unrecognized_or_dirty_not_sent_never_send_move_or_close(self) -> None:
+        import json
+        from test_bstack_host import make_mock_rex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+            out_dir = tmp_path / "out-dup"
+            log_file = tmp_path / "rex.log"
+            existing = [{
+                "window_id": "window:w_existing",
+                "label": "rev:topic",
+                "focused_block_id": "block:existing",
+                "layers": [{"blocks": [{"block_id": "block:existing", "label": "rev-topic"}]}],
+            }]
+            mock_rex = make_mock_rex(
+                tmp_path / "mock-rex", log_file, emit_osc=True, stay_open=True, existing_windows=existing
+            )
+            env = {"REX_BIN": str(mock_rex), "REX_BLOCK": "block:b0", "BSTACK_REX_SEND_DELAY": "0"}
+
+            # 1. Explicit duplicate --name / --label fails BEFORE window creation (pane_id stays empty)
+            r_fail = self.run_review(
+                [
+                    "--host", "rex", "--session", "session:s1",
+                    "--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                    "--range", f"{base}..{cand}", "--repo", str(repo),
+                    "--label", "topic", "--name", "rev-topic", "--out-dir", str(out_dir),
+                ],
+                env=env,
+            )
+            self.assertEqual(r_fail.returncode, 1)
+            st = json.loads((out_dir / "review-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["pane_id"], "")
+            self.assertEqual(st["status"], "failed")
+
+            # 2. --resume MUST NOT fall back to agent_name or send/close pre-existing block:existing
+            log_resume = tmp_path / "rex-resume.log"
+            mr_res = make_mock_rex(
+                tmp_path / "mock-rex-res", log_resume, emit_osc=True, stay_open=True, existing_windows=existing
+            )
+            r_res = self.run_review(["--resume", str(out_dir)], env={**env, "REX_BIN": str(mr_res)})
+            self.assertEqual(r_res.returncode, 1)
+            self.assertIn("status=unknown", r_res.stdout)
+            r_calls = log_resume.read_text(encoding="utf-8") if log_resume.exists() else ""
+            self.assertNotIn('"send"', r_calls)
+            self.assertNotIn('"window", "close"', r_calls)
+
+            # 3. Unrecognized delivery_state with valid pane_id also refuses to send or close
+            st["pane_id"] = "block:existing"
+            st["tab_id"] = "window:w_existing"
+            st["status"] = "blocked"
+            st["delivery_state"] = "corrupted_state"
+            (out_dir / "review-state.json").write_text(json.dumps(st), encoding="utf-8")
+            log_bogus = tmp_path / "rex-bogus.log"
+            mr_bogus = make_mock_rex(
+                tmp_path / "mock-rex-bogus", log_bogus, emit_osc=True, existing_windows=existing
+            )
+            r_bogus = self.run_review(["--resume", str(out_dir)], env={**env, "REX_BIN": str(mr_bogus)})
+            self.assertEqual(r_bogus.returncode, 1)
+            self.assertNotIn('"send"', log_bogus.read_text(encoding="utf-8") if log_bogus.exists() else "")
+
+            # 4. not_sent + blocked when a draft/report already exists on disk MUST NOT rename/move or send
+            st["delivery_state"] = "not_sent"
+            (out_dir / "review-state.json").write_text(json.dumps(st), encoding="utf-8")
+            (out_dir / "report.md").write_text("manual draft\n", encoding="utf-8")
+            log_dirty = tmp_path / "rex-dirty.log"
+            mr_dirty = make_mock_rex(
+                tmp_path / "mock-rex-dirty", log_dirty, emit_osc=True, existing_windows=existing
+            )
+            r_dirty = self.run_review(["--resume", str(out_dir)], env={**env, "REX_BIN": str(mr_dirty)})
+            self.assertEqual(r_dirty.returncode, 1)
+            self.assertEqual((out_dir / "report.md").read_text(encoding="utf-8"), "manual draft\n")
+            self.assertEqual(list(out_dir.glob("report-attempt-*")), [])
+            self.assertNotIn('"send"', log_dirty.read_text(encoding="utf-8"))
+            self.assertNotIn('"window", "close"', log_dirty.read_text(encoding="utf-8"))
+
+    def test_b02_resume_propagates_error_exit_running_and_inspection_failure_without_closing(self) -> None:
+        import json
+        from test_bstack_host import make_mock_rex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+
+            def _make_state_with_complete_report(out_d: Path) -> str:
+                out_d.mkdir(parents=True, exist_ok=True)
+                rid = "rev-b02test00001"
+                (out_d / "report.md").write_text(
+                    "## Blockers\n\nNone.\n\n## Review Metadata\n"
+                    f"- review_run_id: {rid}\n- review_status: complete\n"
+                    "- covered_scope: app.txt\n- uncovered_scope: none\n",
+                    encoding="utf-8",
+                )
+                st = {
+                    "run_id": rid, "attempt": 1, "parent_work": "w", "host": "rex",
+                    "workspace_id": "session:s1", "repo_dir": str(repo),
+                    "base_sha": base, "candidate_sha": cand, "before_head": cand, "before_status": "",
+                    "runner": "codex", "model": "gpt-6.3-astra", "effort": "high",
+                    "out_dir": str(out_d), "report_path": str(out_d / "report.md"),
+                    "notes_path": str(out_d / "notes.md"), "label": "rev:b02",
+                    "agent_name": "rev-b02", "pane_id": "block:b2", "tab_id": "window:w2",
+                    "delivery": "prompt", "keep_tab": False, "delivery_state": "delivered",
+                    "submitted": True, "status": "running",
+                }
+                (out_d / "review-state.json").write_text(json.dumps(st), encoding="utf-8")
+                return rid
+
+            win_b2 = [{
+                "window_id": "window:w2", "label": "rev:b02", "focused_block_id": "block:b2",
+                "layers": [{"blocks": [{"block_id": "block:b2", "label": "rev-b02"}]}],
+            }]
+
+            # 1 & 2. Explicit error and exited states must fail verification, retain state, and NOT close tab
+            for fail_state in ("error", "exited"):
+                with self.subTest(pane_state=fail_state):
+                    od = tmp_path / f"out-{fail_state}"
+                    _make_state_with_complete_report(od)
+                    lf = tmp_path / f"{fail_state}.log"
+                    mr = make_mock_rex(
+                        tmp_path / f"mr-{fail_state}", lf, emit_osc=False, existing_windows=win_b2,
+                        block_program_status={"block:b2": [{"state": fail_state, "app": "codex", "updated_at": "t1"}]},
+                    )
+                    res = self.run_review(
+                        ["--resume", str(od)],
+                        env={"REX_BIN": str(mr), "REX_BLOCK": "block:b0"},
+                    )
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertIn(f"unexpected state '{fail_state}'", res.stderr)
+                    self.assertTrue((od / "review-state.json").is_file())
+                    self.assertNotIn('"window", "close"', lf.read_text(encoding="utf-8"))
+
+            # 3. Non-OSC 'running' state must NOT take shortcut; must run guarded wait (respecting report_settle_s)
+            od_run = tmp_path / "out-running"
+            _make_state_with_complete_report(od_run)
+            lf_run = tmp_path / "running.log"
+            mr_run = make_mock_rex(
+                tmp_path / "mr-running", lf_run, emit_osc=False, stay_open=True, existing_windows=win_b2,
+                block_program_status={"block:b2": []},
+                block_processes={"block:b2": {"last_exit": None, "foreground": {"name": "codex", "pid": 99}}},
+                capture_text="still printing output",
+            )
+            res_run = self.run_review(
+                ["--resume", str(od_run), "--timeout", "180"],
+                env={"REX_BIN": str(mr_run), "REX_BLOCK": "block:b0", "BSTACK_REPORT_SETTLE_SEC": "2.0"},
+            )
+            # Timed out in guarded wait because report_settle_s=2.0 > timeout=180ms (proving wait was NOT bypassed!)
+            self.assertEqual(res_run.returncode, 1)
+            self.assertIn('"events"', lf_run.read_text(encoding="utf-8"))
+            self.assertNotIn('"window", "close"', lf_run.read_text(encoding="utf-8"))
+
+    def test_b03_completion_check_rejects_fenced_contradictory_duplicate_and_placeholder_metadata(self) -> None:
+        import json
+        from test_bstack_host import make_mock_rex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+            rid = "rev-b03meta00001"
+            win_b2 = [{
+                "window_id": "window:w2", "label": "rev:b03", "focused_block_id": "block:b2",
+                "layers": [{"blocks": [{"block_id": "block:b2", "label": "rev-b03"}]}],
+            }]
+
+            bad_reports = [
+                (
+                    "contradictory_uncovered",
+                    f"## Blockers\n\nNone.\n\n## Review Metadata\n- review_run_id: {rid}\n"
+                    "- review_status: complete\n- covered_scope: a\n- uncovered_scope: b\n",
+                ),
+                (
+                    "fenced_metadata_then_truncated_heading",
+                    f"```markdown\n## Review Metadata\n- review_run_id: {rid}\n- review_status: complete\n"
+                    "- covered_scope: a\n- uncovered_scope: none\n```\n\n## Blockers\n",
+                ),
+                (
+                    "template_placeholder",
+                    f"## Blockers\n\nNone.\n\n## Review Metadata\n- review_run_id: {rid}\n"
+                    "- review_status: complete\n- covered_scope: <modules or files reviewed>\n- uncovered_scope: none\n",
+                ),
+                (
+                    "duplicate_field",
+                    f"## Blockers\n\nNone.\n\n## Review Metadata\n- review_run_id: {rid}\n"
+                    "- review_status: partial\n- review_status: complete\n"
+                    "- covered_scope: app.txt\n- uncovered_scope: none\n",
+                ),
+                (
+                    "trailing_content",
+                    f"## Blockers\n\nNone.\n\n## Review Metadata\n- review_run_id: {rid}\n"
+                    "- review_status: complete\n- covered_scope: app.txt\n- uncovered_scope: none\n\n## More\n",
+                ),
+            ]
+
+            for case_name, content in bad_reports:
+                with self.subTest(case=case_name):
+                    od = tmp_path / f"out-{case_name}"
+                    od.mkdir()
+                    (od / "report.md").write_text(content, encoding="utf-8")
+                    st = {
+                        "run_id": rid, "attempt": 1, "parent_work": "w", "host": "rex",
+                        "workspace_id": "session:s1", "repo_dir": str(repo),
+                        "base_sha": base, "candidate_sha": cand, "before_head": cand, "before_status": "",
+                        "runner": "agy", "model": "gemini-4-neon", "effort": "high",
+                        "out_dir": str(od), "report_path": str(od / "report.md"),
+                        "notes_path": str(od / "notes.md"), "label": "rev:b03",
+                        "agent_name": "rev-b03", "pane_id": "block:b2", "tab_id": "window:w2",
+                        "delivery": "prompt", "keep_tab": False, "delivery_state": "delivered",
+                        "submitted": True, "status": "running",
+                    }
+                    (od / "review-state.json").write_text(json.dumps(st), encoding="utf-8")
+                    lf = tmp_path / f"{case_name}.log"
+                    mr = make_mock_rex(
+                        tmp_path / f"mr-{case_name}", lf, emit_osc=True, stay_open=True, existing_windows=win_b2
+                    )
+                    res = self.run_review(["--resume", str(od)], env={"REX_BIN": str(mr), "REX_BLOCK": "block:b0"})
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertIn("status=partial", res.stdout)
+                    self.assertTrue((od / "review-state.json").is_file())
+                    self.assertNotIn('"window", "close"', lf.read_text(encoding="utf-8"))
+
+    def test_b04_herdr_records_delivered_before_wait_timeout_on_launch_and_resume(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+            out_dir = tmp_path / "out-herdr"
+            log_file = tmp_path / "herdr.log"
+            mode_file = tmp_path / "mode.txt"
+            mode_file.write_text("wait_timeout", encoding="utf-8")
+            mock_h = tmp_path / "mock-herdr-b04"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, re, sys\n"
+                "from pathlib import Path\n"
+                f"log_f = Path({str(log_file)!r})\n"
+                f"mode_f = Path({str(mode_file)!r})\n"
+                f"out_d = Path({str(out_dir)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with log_f.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "mode = mode_f.read_text(encoding='utf-8').strip()\n"
+                "if args[:2] == ['tab', 'create']:\n"
+                "    print(json.dumps({'result': {'tab': {'tab_id': 'w1:t1', 'workspace_id': 'w1'}, "
+                "'root_pane': {'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'}}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] in (['agent', 'start'], ['tab', 'close']):\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print(json.dumps({'result': {'agent': {'name': 'rev-neon-main', 'pane_id': 'w1:p1', "
+                "'tab_id': 'w1:t1', 'workspace_id': 'w1', 'agent_status': 'done'}}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['agent', 'list']:\n"
+                "    st_val = 'working' if mode == 'wait_timeout' else 'done'\n"
+                "    print(json.dumps({'result': {'agents': [{'name': 'rev-neon-main', 'pane_id': 'w1:p1', "
+                "'tab_id': 'w1:t1', 'workspace_id': 'w1', 'agent_status': st_val}]}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['agent', 'read']:\n"
+                "    print('Working...\\n')\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['agent', 'prompt']:\n"
+                "    if '--wait' in args:\n"
+                "        sys.stderr.write('unexpected combined --wait on review submit\\n')\n"
+                "        sys.exit(9)\n"
+                "    print(json.dumps({'result': {'status': 'sent'}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['agent', 'wait']:\n"
+                "    if mode == 'wait_timeout':\n"
+                "        sys.stderr.write('Timed out waiting\\n')\n"
+                "        sys.exit(1)\n"
+                "    rid = re.search(r'Review run ID:\\s*`([^`]+)`', (out_d / 'prompt.md').read_text(encoding='utf-8')).group(1)\n"
+                "    (out_d / 'report.md').write_text(\n"
+                "        '## Blockers\\n\\nNone.\\n\\n## Review Metadata\\n'\n"
+                "        f'- review_run_id: {rid}\\n- review_status: complete\\n'\n"
+                "        '- covered_scope: app.txt\\n- uncovered_scope: none\\n', encoding='utf-8'\n"
+                "    )\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'done'}}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(9)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+
+            # 1. Launch: prompt is acknowledged separately, then wait times out -> state on disk is ALREADY delivered!
+            r1 = self.run_review(
+                [
+                    "--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                    "--range", f"{base}..{cand}", "--repo", str(repo),
+                    "--out-dir", str(out_dir), "--workspace", "w1", "--timeout", "500",
+                ],
+                env={"HERDR_BIN": str(mock_h)},
+            )
+            self.assertEqual(r1.returncode, 1, r1.stdout + r1.stderr)
+            st1 = json.loads((out_dir / "review-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st1["delivery_state"], "delivered")
+            self.assertTrue(st1["submitted"])
+            prompt_calls_before = sum(
+                1 for ln in log_file.read_text(encoding="utf-8").splitlines() if '"agent", "prompt"' in ln
+            )
+            self.assertEqual(prompt_calls_before, 1)
+
+            # 2. Resume completes via wait-only path with ZERO repeat agent prompt calls
+            mode_file.write_text("wait_done", encoding="utf-8")
+            r2 = self.run_review(["--resume", str(out_dir)], env={"HERDR_BIN": str(mock_h)})
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("status=completed", r2.stdout)
+            prompt_calls_after = sum(
+                1 for ln in log_file.read_text(encoding="utf-8").splitlines() if '"agent", "prompt"' in ln
+            )
+            self.assertEqual(prompt_calls_after, 1)
+
+    def test_s02_protects_active_out_dir_and_reserved_report_names(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+            out_dir = tmp_path / "active-out"
+            out_dir.mkdir()
+            (out_dir / "review-state.json").write_text(
+                json.dumps({"run_id": "rev-live", "status": "running"}), encoding="utf-8"
+            )
+            (out_dir / "notes.md").write_text("active notes\n", encoding="utf-8")
+
+            # Reusing active --out-dir must fail without touching notes.md or review-state.json
+            mh = make_mock_herdr(tmp_path / "mh", tmp_path / "h.log", "write_report")
+            r_reuse = self.run_review(
+                [
+                    "--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                    "--range", f"{base}..{cand}", "--repo", str(repo),
+                    "--out-dir", str(out_dir), "--workspace", "w1",
+                ],
+                env={"HERDR_BIN": str(mh), "MOCK_REPO": str(repo)},
+            )
+            self.assertEqual(r_reuse.returncode, 1)
+            self.assertIn("unresolved review run", r_reuse.stderr)
+            self.assertEqual((out_dir / "notes.md").read_text(encoding="utf-8"), "active notes\n")
+            self.assertEqual(list(out_dir.glob("notes-attempt-*")), [])
+
+            # Reserved --report names rejected
+            for bad_name in ("notes.md", "prompt.md", "review-state.json"):
+                r_bad = self.run_review(
+                    [
+                        "--runner", "agy", "--model", "gemini-4-neon", "--effort", "high",
+                        "--range", f"{base}..{cand}", "--repo", str(repo),
+                        "--report", bad_name, "--dry-run",
+                    ]
+                )
+                self.assertEqual(r_bad.returncode, 1)
+                self.assertIn("reserved review artifact", r_bad.stderr)
 
 
 if __name__ == "__main__":

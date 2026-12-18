@@ -139,9 +139,10 @@ The owner lands a change in its work session.
      `parent_work` or the change's recorded review rounds; leave `working`/`blocked` or
      unowned `rev:*` tabs untouched). Remove the clean worktree
      (`git -C <repo> worktree remove <worktree>`, or `--force` when clean with an
-     initialized submodule whose commit is pushed), and also remove any clean
-     `<repo>/.claude/worktrees/agent-*` subagent worktrees whose branch is already merged
-     into `<main>`. **Keep the branch.**
+     initialized submodule whose commit is pushed), and also remove any clean, **inactive**
+     `<repo>/.claude/worktrees/agent-*` subagent worktrees (verify no live agent session or
+     process is still using the worktree, and its branch is already merged into `<main>`).
+     **Keep the branch.**
   3. **Rotate records:** remove the closed row from `## Work`, add a 1-line entry at the
      top of `## Recently landed` (rotating entries beyond 5 into `control/archive.md`),
      mark the item `[x]` in `## Queue`, move `control/briefs/<name>.md` to

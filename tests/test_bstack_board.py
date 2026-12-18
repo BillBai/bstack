@@ -442,8 +442,10 @@ class TestBstackBoard(unittest.TestCase):
                     "runner": "antigravity",
                     "state": "done",
                     "pane_id": "block:b1",
+                    "workspace_id": "s1",
                 }
             ],
+            workspace_id="s1",
             repos=[board.RepoInfo(name="demo", path=Path("/tmp/demo_workspace/demo"), branch="main", head_sha="5051d489")],
             worktrees=[
                 board.WorktreeInfo(
@@ -1007,6 +1009,176 @@ class TestBstackBoard(unittest.TestCase):
             )
             txt_zero = "\n".join(ln.text for ln in board.render_board_frame(snap_zero, 100, view="board").lines)
             self.assertNotIn("subagent worktree", txt_zero)
+
+    def test_b06_multi_repo_worktree_matching_and_ambiguous_fallback(self) -> None:
+        wt_a = board.WorktreeInfo(
+            repo="repo-a",
+            path=Path("/tmp/wt/repo-a/shared"),
+            branch="feat/shared",
+            head_sha="aaaaaaaa",
+            commits_ahead=2,
+            spec_status="approved",
+            spec_stage="Owner approved fixes",
+            spec_exact_match=True,
+        )
+        wt_b = board.WorktreeInfo(
+            repo="repo-b",
+            path=Path("/tmp/wt/repo-b/shared"),
+            branch="feat/shared",
+            head_sha="bbbbbbbb",
+            commits_ahead=1,
+            spec_status="draft",
+            spec_stage="Waiting on owner review",
+            spec_exact_match=True,
+        )
+        row_b = board.WorkRow(
+            work="shared",
+            repo="repo-b",
+            branch="feat/shared",
+            session="work-shared",
+            stage="Waiting on owner review",
+            state="waiting",
+        )
+        # 1. Both worktree orderings must bind row_b strictly to wt_b (never wt_a), and not show wt_b untracked
+        for order in ([wt_a, wt_b], [wt_b, wt_a]):
+            matched = board._match_worktree(row_b, order)
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched.repo, "repo-b")
+            snap = board.BoardSnapshot(
+                role="control",
+                cwd=Path("/tmp/multi_workspace"),
+                collected_at="12:00",
+                disk="100 GB Finder",
+                status=board.StatusDoc(
+                    title="Status: multi",
+                    needs_you=["shared (tab work:shared): waiting on owner approval"],
+                    active_work=[row_b],
+                ),
+                archive=[],
+                live_sessions=[],
+                workspace_id="s1",
+                worktrees=order,
+            )
+            prog_sec = board._build_control_progress_section(snap, 70)
+            prog_cards = [c for g in prog_sec.groups for c in g.cards]
+            in_prog = next(c for c in prog_cards if c.category == "IN PROGRESS")
+            in_prog_txt = "\n".join("".join(sp.text for sp in ln) for ln in in_prog.lines)
+            self.assertIn("Waiting on owner review", in_prog_txt)
+            self.assertNotIn("Owner approved fixes", in_prog_txt)
+            untracked = [c for c in prog_cards if c.category == "WORKTREE"]
+            self.assertEqual([c.inspector_right for c in untracked], [str(wt_a.path)])
+            needs_sec = board._build_control_needs_section(snap, 70)
+            needs_txt = "\n".join("".join(sp.text for sp in ln) for g in needs_sec.groups for c in g.cards for ln in c.lines)
+            self.assertNotIn("recheck", needs_txt.lower())
+
+        # 2. Row without repo when two repos tie on feat/shared -> ambiguous None, keeps row.stage, no recheck
+        row_no_repo = board.WorkRow(
+            work="shared",
+            repo="",
+            branch="feat/shared",
+            session="work-shared",
+            stage="Grill",
+            state="waiting",
+        )
+        self.assertIsNone(board._match_worktree(row_no_repo, [wt_a, wt_b]))
+        snap_ambig = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/multi_workspace"),
+            collected_at="12:00",
+            disk="100 GB Finder",
+            status=board.StatusDoc(
+                title="Status: multi",
+                needs_you=["shared (tab work:shared): waiting on owner approval"],
+                active_work=[row_no_repo],
+            ),
+            archive=[],
+            live_sessions=[],
+            workspace_id="s1",
+            worktrees=[wt_a, wt_b],
+        )
+        prog_ambig = board._build_control_progress_section(snap_ambig, 70)
+        card_ambig = next(c for g in prog_ambig.groups for c in g.cards if c.category == "IN PROGRESS")
+        card_ambig_txt = "\n".join("".join(sp.text for sp in ln) for ln in card_ambig.lines)
+        self.assertIn("Grill", card_ambig_txt)
+        self.assertNotIn("Owner approved fixes", card_ambig_txt)
+        needs_ambig = board._build_control_needs_section(snap_ambig, 70)
+        needs_ambig_txt = "\n".join("".join(sp.text for sp in ln) for g in needs_ambig.groups for c in g.cards for ln in c.lines)
+        self.assertNotIn("recheck", needs_ambig_txt.lower())
+
+    def test_b07_control_withholds_live_targets_and_blocked_when_all_ids_empty_across_hosts(self) -> None:
+        herdr_empty_ws = {
+            "host": "herdr",
+            "name": "work-item",
+            "label": "work:item",
+            "runner": "claude",
+            "state": "blocked",
+            "pane_id": "w2:p3",
+            "tab_id": "w2:t1",
+            "workspace_id": "",
+        }
+        row_item = board.WorkRow(work="item", session="work-item", stage="Spec", state="waiting")
+        self.assertIsNone(board._match_live_session(row_item, [herdr_empty_ws], workspace_id="", host="rex"))
+
+        ctrl_snap = board.BoardSnapshot(
+            role="control",
+            cwd=Path("/tmp/demo_workspace"),
+            collected_at="12:00",
+            disk="100 GB Finder",
+            status=board.StatusDoc(
+                title="Status: demo",
+                host="rex",
+                needs_you=["item (tab work:item): confirm design"],
+                active_work=[row_item],
+            ),
+            archive=[],
+            live_sessions=[herdr_empty_ws],
+            workspace_id="",
+            host="rex",
+        )
+        needs_sec = board._build_control_needs_section(ctrl_snap, 60)
+        cards = [c for g in needs_sec.groups for c in g.cards]
+        self.assertEqual(len(cards), 1)
+        self.assertIsNone(cards[0].focus_target)
+
+        # Chief still surfaces it
+        chief_snap = board.BoardSnapshot(
+            role="chief",
+            cwd=Path("/tmp/chief_workspace"),
+            collected_at="12:00",
+            disk="100 GB Finder",
+            status=board.StatusDoc(title="Status: chief"),
+            archive=[],
+            live_sessions=[herdr_empty_ws],
+            workspace_id="",
+        )
+        chief_needs = board._build_chief_needs_section(chief_snap, 60)
+        chief_cards = [c for g in chief_needs.groups for c in g.cards]
+        self.assertEqual(len(chief_cards), 1)
+        self.assertEqual(chief_cards[0].focus_target["pane_id"], "w2:p3")
+
+    def test_s03_chief_counts_subagent_worktrees_for_checkout_only_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chief_ws = Path(tmp) / "chief_workspace"
+            chief_ws.mkdir()
+            solo_repo = Path(tmp) / "solo"
+            solo_repo.mkdir()
+            subprocess.run(["git", "-C", str(solo_repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(solo_repo), "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(solo_repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+            (solo_repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(solo_repo), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(solo_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            sub_wt = solo_repo / ".claude" / "worktrees" / "agent-solo"
+            subprocess.run(["git", "-C", str(solo_repo), "worktree", "add", "-b", "impl/s1", str(sub_wt)], check=True, capture_output=True)
+
+            (chief_ws / "status.md").write_text("# Status: chief\n\n## Needs you\nnone\n", encoding="utf-8")
+            (chief_ws / "projects.md").write_text(f"# Projects\n\n- **solo**: standalone `{solo_repo}`\n", encoding="utf-8")
+
+            snap = board.collect_snapshot(cwd=chief_ws, role="chief", probe_hosts=False, cached_disk="100 GB Finder")
+            self.assertEqual(snap.subagent_worktree_count, 1)
+            self.assertEqual(snap.projects[0][3], [])
+            rendered = "\n".join(ln.text for ln in board.render_board_lines(snap, 100, view="board"))
+            self.assertIn("1 subagent worktree", rendered)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,8 @@ TRUST_DIALOG_RE = re.compile(
 )
 OSC_READY_RUNNERS = frozenset({"claude", "agy"})
 OSC_FG_NAMES = frozenset({"claude", "claude-code", "agy", "antigravity"})
+NON_OSC_READY_RUNNERS = frozenset({"codex", "cursor", "pi"})
+NON_OSC_FG_NAMES = frozenset({"codex", "cursor", "cursor-agent", "agent", "pi"})
 
 MODELS_TABLE = """\
 Canonical runners and model identifiers (docs/agents/agent-environment.md):
@@ -522,13 +524,19 @@ class HerdrBackend:
         prompt: str = "",
         wait: bool = False,
         timeout_ms: int | None = None,
+        report_file: str = "",
         extra_fields: dict[str, Any] | None = None,
         on_spawned: Callable[[dict[str, Any]], None] | None = None,
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         extra = dict(extra_fields) if extra_fields else {}
         first_cmd = self._prompt_cmd(name, first_prompt, True, None) if first_prompt else None
-        prompt_cmd = self._prompt_cmd(name, prompt, wait, timeout_ms) if prompt else None
+        split_submit_wait = bool(prompt and wait and on_submitted is not None)
+        prompt_cmd = (
+            self._prompt_cmd(name, prompt, False if split_submit_wait else wait, None if split_submit_wait else timeout_ms)
+            if prompt
+            else None
+        )
 
         if on_spawned is not None:
             on_spawned({"host": "herdr", "workspace_id": ws, "tab_id": tab_id, "pane_id": pane_id})
@@ -571,6 +579,7 @@ class HerdrBackend:
         end_state = ""
         submitted = False
         if prompt_cmd:
+            deadline = (time.monotonic() + timeout_ms / 1000.0) if (split_submit_wait and timeout_ms is not None) else None
             res = _run(prompt_cmd, check=False)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout).strip()
@@ -580,7 +589,14 @@ class HerdrBackend:
             submitted = True
             if on_submitted is not None:
                 on_submitted({"host": "herdr", "workspace_id": ws, "tab_id": tab_id, "pane_id": pane_id})
-            end_state = self._parse_status(res.stdout)
+            if split_submit_wait:
+                end_state = self._wait_after_submit(
+                    target=name,
+                    deadline=deadline,
+                    report_file=report_file,
+                )
+            else:
+                end_state = self._parse_status(res.stdout)
 
         status = "launched"
         if prompt and wait:
@@ -622,7 +638,6 @@ class HerdrBackend:
         on_spawned: Callable[[dict[str, Any]], None] | None = None,
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        del report_file
         ws = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
         tab_cmd = [
             self.bin, "tab", "create",
@@ -674,6 +689,7 @@ class HerdrBackend:
             prompt=prompt,
             wait=wait,
             timeout_ms=timeout_ms,
+            report_file=report_file,
             on_spawned=on_spawned,
             on_submitted=on_submitted,
         )
@@ -930,6 +946,43 @@ class HerdrBackend:
             pass
         return ""
 
+    def _wait_after_submit(
+        self,
+        *,
+        target: str,
+        deadline: float | None,
+        report_file: str = "",
+    ) -> str:
+        """Wait for a submitted Herdr prompt while guarding against pre-submit idle snapshots."""
+        def _rem_ms() -> int | None:
+            if deadline is None:
+                return None
+            rem = int((deadline - time.monotonic()) * 1000)
+            if rem <= 0:
+                raise BstackError(f"Timed out waiting for Herdr agent '{target}' (settled)")
+            return rem
+
+        rp = Path(report_file) if report_file else None
+        res = self.wait(target=target, until="settled", timeout_ms=_rem_ms())
+        st = str(res.get("state") or "")
+        if st == "idle" and rp is not None and (not rp.is_file() or rp.stat().st_size == 0):
+            # Guard against returning immediately on a pre-submit idle snapshot before the agent starts working
+            rem = _rem_ms()
+            t_args = ["--timeout", str(rem)] if rem is not None else []
+            w_res = _run(
+                [self.bin, "agent", "wait", target, "--until", "working", "--until", "blocked", "--until", "error", *t_args],
+                check=False,
+            )
+            if w_res.returncode != 0:
+                detail = (w_res.stderr or w_res.stdout).strip()
+                raise BstackError(f"Timed out waiting for Herdr agent '{target}' (working-then-settled): {detail}")
+            w_st = self._parse_status(w_res.stdout)
+            if w_st in IMMEDIATE_SETTLED_STATES:
+                return w_st
+            res2 = self.wait(target=target, until="settled", timeout_ms=_rem_ms())
+            return str(res2.get("state") or "done")
+        return st or "done"
+
     def send(
         self,
         *,
@@ -942,20 +995,25 @@ class HerdrBackend:
         runner: str = "",
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        del report_file, workspace_id, runner
+        del workspace_id, runner
         self.ensure_available()
-        cmd = self._prompt_cmd(target, text, wait, timeout_ms)
+        split_submit_wait = bool(wait and on_submitted is not None)
+        deadline = (time.monotonic() + timeout_ms / 1000.0) if (split_submit_wait and timeout_ms is not None) else None
+        cmd = self._prompt_cmd(target, text, False if split_submit_wait else wait, None if split_submit_wait else timeout_ms)
         res = _run(cmd, check=False)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout).strip()
-            if "agent_blocked" in detail:
+            if "agent_blocked" in detail or "agent_not_ready" in detail:
                 return {"host": "herdr", "target": target, "status": "blocked", "state": "blocked", "submitted": False}
             raise BstackError(f"Command failed ({res.returncode}): {shlex.join(cmd)}\n{detail}")
         if on_submitted is not None:
             on_submitted({"host": "herdr", "target": target})
-        st = self._parse_status(res.stdout) if wait else "sent"
-        if wait and not st:
-            st = "done"
+        if split_submit_wait:
+            st = self._wait_after_submit(target=target, deadline=deadline, report_file=report_file)
+        else:
+            st = self._parse_status(res.stdout) if wait else "sent"
+            if wait and not st:
+                st = "done"
         return {
             "host": "herdr",
             "target": target,
@@ -3034,6 +3092,7 @@ class RexBackend:
                 report_file=report_file,
                 ignore_updated_at=before_updated,
                 runner=runner,
+                ignore_initial_idle=bool(report_file and before_ps is None),
             )
             st = str(res["state"])
             return {
@@ -3113,6 +3172,7 @@ class RexBackend:
         ignore_updated_at: str = "",
         settle_debounce_s: float = 0.0,
         runner: str = "",
+        ignore_initial_idle: bool = False,
     ) -> dict[str, Any]:
         valid = ("settled", "working", "idle", "done", "blocked", "working-then-settled")
         if until not in valid:
@@ -3121,11 +3181,18 @@ class RexBackend:
         deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         phase = "working" if until == "working-then-settled" else until
         last_osc_state: str | None = None
+        saw_working = False
         pending_settled_state: str | None = None
         pending_settled_since: float | None = None
         use_debounce = settle_debounce_s > 0 and until in ("settled", "working-then-settled")
         dialog_blocked_pending = False
         paste_seen_at: float | None = None
+        report_path = Path(report_file) if report_file else None
+
+        def _should_ignore_startup_idle(st_val: str) -> bool:
+            if not (ignore_initial_idle and not saw_working and st_val == "idle"):
+                return False
+            return report_path is None or not report_path.is_file() or report_path.stat().st_size == 0
 
         cur_snap = self._block_program_status(block_id, session_id)
         if cur_snap:
@@ -3133,6 +3200,8 @@ class RexBackend:
             cur_upd = str(cur_snap.get("updated_at") or "")
             if cur_state:
                 last_osc_state = cur_state
+                if cur_state == "working":
+                    saw_working = True
             is_fresh = (not ignore_updated_at) or (cur_upd and cur_upd != ignore_updated_at)
             if is_fresh:
                 if phase == "working":
@@ -3145,17 +3214,22 @@ class RexBackend:
                 elif phase == "settled" and cur_state in SETTLED_STATES and until != "working-then-settled":
                     if cur_state in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                         return {"host": "rex", "target": block_id, "state": "blocked"}
-                    if not use_debounce or cur_state in IMMEDIATE_SETTLED_STATES:
-                        return {"host": "rex", "target": block_id, "state": cur_state}
-                    pending_settled_state = cur_state
-                    pending_settled_since = time.monotonic()
+                    if not _should_ignore_startup_idle(cur_state):
+                        if not use_debounce or cur_state in IMMEDIATE_SETTLED_STATES:
+                            return {"host": "rex", "target": block_id, "state": cur_state}
+                        pending_settled_state = cur_state
+                        pending_settled_since = time.monotonic()
                 elif phase == cur_state:
                     if cur_state in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                         dialog_blocked_pending = True
                     else:
                         return {"host": "rex", "target": block_id, "state": cur_state}
+        elif until in ("working-then-settled", "settled"):
+            # B05: catch kept-open non-OSC panes whose process already exited before events subscribed
+            init_proc = self._block_process(block_id, session_id)
+            if init_proc.get("last_exit") is not None:
+                return {"host": "rex", "target": block_id, "state": "exited"}
 
-        report_path = Path(report_file) if report_file else None
         last_report_sig: tuple[int, int] | None = None
         report_stable_since: float | None = None
         first_poll = True
@@ -3207,6 +3281,8 @@ class RexBackend:
                             continue
                         if st:
                             last_osc_state = st
+                            if st == "working":
+                                saw_working = True
                         if phase == "working":
                             if st == "working":
                                 if until == "working":
@@ -3221,6 +3297,8 @@ class RexBackend:
                             elif st in SETTLED_STATES:
                                 if st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                                     return {"host": "rex", "target": block_id, "state": "blocked"}
+                                if _should_ignore_startup_idle(st):
+                                    continue
                                 if not use_debounce or st in IMMEDIATE_SETTLED_STATES:
                                     return {"host": "rex", "target": block_id, "state": st}
                                 pending_settled_state = st
@@ -3295,27 +3373,32 @@ class RexBackend:
                         last_osc_state = cur_st
                     dialog_blocked_pending = False
 
-            # Non-OSC-7501 runner readiness fallback (e.g. codex, cursor, pi): trust-dialog-gone + bracketed_paste
-            if phase == "idle" and last_osc_state is None:
+            # Non-OSC-7501 runner readiness & exit fallback (S01: only identified non-OSC runners)
+            if last_osc_state is None and (phase == "idle" or (phase == "working" and until == "working-then-settled")):
                 proc = self._block_process(block_id, session_id)
                 if proc.get("last_exit") is not None:
                     return {"host": "rex", "target": block_id, "state": "exited"}
-                fg = str((proc.get("foreground") or {}).get("name") or "").strip().lower()
-                is_osc_runner = (runner in OSC_READY_RUNNERS) if runner else (fg in OSC_FG_NAMES)
-                if not is_osc_runner:
-                    cap = self._capture_dialog_tail(block_id, session_id)
-                    if TRUST_DIALOG_RE.search(cap):
-                        paste_seen_at = None
-                    elif self._block_bracketed_paste(block_id, session_id) and cap.strip():
-                        now_p = time.monotonic()
-                        if paste_seen_at is None:
-                            paste_seen_at = now_p
-                            if self.paste_settle_s <= 0:
+                if phase == "idle":
+                    fg = str((proc.get("foreground") or {}).get("name") or "").strip().lower()
+                    is_known_non_osc = (
+                        (runner in NON_OSC_READY_RUNNERS)
+                        if runner
+                        else (fg in NON_OSC_FG_NAMES)
+                    )
+                    if is_known_non_osc:
+                        cap = self._capture_dialog_tail(block_id, session_id)
+                        if TRUST_DIALOG_RE.search(cap):
+                            paste_seen_at = None
+                        elif self._block_bracketed_paste(block_id, session_id) and cap.strip():
+                            now_p = time.monotonic()
+                            if paste_seen_at is None:
+                                paste_seen_at = now_p
+                                if self.paste_settle_s <= 0:
+                                    return {"host": "rex", "target": block_id, "state": "idle"}
+                            elif (now_p - paste_seen_at) >= self.paste_settle_s:
                                 return {"host": "rex", "target": block_id, "state": "idle"}
-                        elif (now_p - paste_seen_at) >= self.paste_settle_s:
-                            return {"host": "rex", "target": block_id, "state": "idle"}
-                    else:
-                        paste_seen_at = None
+                        else:
+                            paste_seen_at = None
 
             # Report-file fallback ONLY when block has never emitted OSC 7501 or is not actively working
             if report_path and phase in ("settled", "done") and last_osc_state != "working":

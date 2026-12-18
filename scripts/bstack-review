@@ -25,10 +25,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _bstack_lib as lib  # noqa: E402
 
 LARGE_DIFF_THRESHOLD_BYTES = 250 * 1024
+RESERVED_REPORT_NAMES = frozenset(
+    {"notes.md", "prompt.md", "review-state.json", "commits.txt", "diff-stat.txt", "diff.patch"}
+)
+VALID_DELIVERY_STATES = frozenset({"not_sent", "delivery_pending", "delivered"})
+FENCE_RE = re.compile(r"^\s*(```+|~~~+)")
+METADATA_HEADING_RE = re.compile(r"^\s*##\s+Review\s+Metadata\s*$", re.IGNORECASE)
 METADATA_KEY_RE = re.compile(
     r"^\s*(?:[-*+]\s+)?(?:\*\*|`)?(review_run_id|review_status|covered_scope|uncovered_scope)(?:\*\*|`)?\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
 )
+PLACEHOLDER_VAL_RE = re.compile(r"^(?:<[^>]+>|tbd|todo|placeholder)$", re.IGNORECASE)
+NONE_VAL_RE = re.compile(r"^(?:none|n/a|—|-)\.?$", re.IGNORECASE)
 
 
 def _utc_now_iso() -> str:
@@ -152,22 +160,59 @@ def _save_state(state_file: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp_path, state_file)
 
 
-def _parse_report_metadata(report_text: str) -> dict[str, str]:
-    """Extract structured completion metadata from the report trailer."""
+def _parse_report_metadata(report_text: str) -> tuple[dict[str, str], str]:
+    """Extract metadata from a single terminal, unfenced `## Review Metadata` section.
+
+    Returns (meta_dict, error_reason). Any fenced metadata, trailing prose/headings
+    after the metadata block, or duplicate fields are rejected.
+    """
+    lines = report_text.splitlines()
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    heading_idx = -1
+
+    for idx, line in enumerate(lines):
+        fm = FENCE_RE.match(line)
+        if fm:
+            marker = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            continue
+        if in_fence:
+            continue
+        if METADATA_HEADING_RE.match(line):
+            heading_idx = idx
+
+    if heading_idx < 0:
+        return {}, "missing unfenced terminal '## Review Metadata' section"
+
     meta: dict[str, str] = {}
-    for line in report_text.splitlines():
+    for line in lines[heading_idx + 1 :]:
+        if not line.strip():
+            continue
+        if FENCE_RE.match(line) or line.lstrip().startswith("#"):
+            return {}, "unexpected heading or fenced block after '## Review Metadata'"
         m = METADATA_KEY_RE.match(line)
         if not m:
-            continue
+            return {}, f"unexpected trailing content after '## Review Metadata': {line.strip()[:80]}"
         key = m.group(1).strip().lower()
+        if key in meta:
+            return {}, f"duplicate metadata field '{key}' in '## Review Metadata'"
         val = m.group(2).strip()
-        # Strip surrounding markdown bold/backticks and inline comments
         val = re.sub(r"\s+#.*$", "", val).strip()
         val = val.strip("`").strip()
         if val.startswith("**") and val.endswith("**") and len(val) >= 4:
             val = val[2:-2].strip()
         meta[key] = val
-    return meta
+
+    return meta, ""
 
 
 def _validate_report_completion(
@@ -177,7 +222,14 @@ def _validate_report_completion(
     if not report_path.is_file() or report_path.stat().st_size == 0:
         return "missing", f"Expected non-empty review report at {report_path}", {}
     text = report_path.read_text(encoding="utf-8", errors="replace")
-    meta = _parse_report_metadata(text)
+    meta, parse_err = _parse_report_metadata(text)
+    if parse_err:
+        return (
+            "partial",
+            f"Review report at {report_path} ({report_path.stat().st_size} bytes) is incomplete ({parse_err}).",
+            meta,
+        )
+
     found_run_id = meta.get("review_run_id", "")
     found_status = meta.get("review_status", "").lower()
     covered = meta.get("covered_scope", "")
@@ -215,6 +267,17 @@ def _validate_report_completion(
             f"(missing metadata: {', '.join(missing_fields)}).",
             meta,
         )
+    for k, v in (
+        ("review_run_id", found_run_id),
+        ("covered_scope", covered),
+        ("uncovered_scope", uncovered),
+    ):
+        if PLACEHOLDER_VAL_RE.match(v) or ("<" in v and ">" in v):
+            return (
+                "partial",
+                f"Review report at {report_path} contains template placeholder in {k}: '{v}'.",
+                meta,
+            )
     if expected_run_id and found_run_id != expected_run_id:
         return (
             "partial",
@@ -227,6 +290,19 @@ def _validate_report_completion(
             "partial",
             f"Review report at {report_path} has unrecognized review_status '{found_status}' "
             "(expected 'complete' or 'partial').",
+            meta,
+        )
+    if NONE_VAL_RE.match(covered):
+        return (
+            "partial",
+            f"Review report at {report_path} is marked complete with empty/none covered_scope ('{covered}').",
+            meta,
+        )
+    if uncovered.lower().rstrip(".") != "none":
+        return (
+            "partial",
+            f"Review report at {report_path} is marked complete but still lists uncovered_scope='{uncovered}' "
+            "(must be 'none' for a complete review).",
             meta,
         )
     return "complete", "", meta
@@ -258,21 +334,18 @@ def _auto_close_tab(
     backend: Any,
     pane_id: str,
     tab_id: str,
-    agent_name: str,
     label: str,
     workspace_id: str,
 ) -> bool:
-    if backend is None:
+    """Auto-close strictly by stable pane_id / tab_id (never fall back to agent_name)."""
+    if backend is None or (not pane_id and not tab_id):
         return False
-    close_target = pane_id or agent_name
-    if not close_target and not tab_id:
-        return False
-    if close_target:
+    if pane_id:
         try:
-            backend.close(target=close_target, workspace_id=workspace_id, scope="tab")
+            backend.close(target=pane_id, workspace_id=workspace_id, scope="tab")
             return True
         except lib.BstackError as exc:
-            if tab_id and tab_id != close_target:
+            if tab_id and tab_id != pane_id:
                 try:
                     backend.close(target=tab_id, workspace_id=workspace_id, scope="tab")
                     return True
@@ -288,20 +361,34 @@ def _auto_close_tab(
         return False
 
 
-def _inspect_pane_session(
-    backend: Any, pane_id: str, agent_name: str, workspace_id: str
-) -> dict[str, str] | None:
+def _inspect_pane_by_id(
+    backend: Any,
+    pane_id: str,
+    workspace_id: str,
+    *,
+    host: str = "",
+    tab_id: str = "",
+) -> tuple[bool, dict[str, str] | None]:
+    """Return (lookup_ok, session) matched strictly by stable pane_id (and host/tab/workspace when known)."""
+    if not pane_id:
+        return True, None
     try:
         sessions = backend.list_sessions(workspace_id=workspace_id)
     except lib.BstackError:
-        return None
+        return False, None
     for s in sessions:
-        if pane_id and s.get("pane_id") == pane_id:
-            return s
-    for s in sessions:
-        if agent_name and s.get("name", "").lower() == agent_name.lower():
-            return s
-    return None
+        if s.get("pane_id") != pane_id:
+            continue
+        if host and s.get("host") and s.get("host") != host:
+            continue
+        if workspace_id and s.get("workspace_id") and s.get("workspace_id") != workspace_id:
+            # Rex workspace_id can be passed as block:* before resolution to session:*
+            if not (host == "rex" and workspace_id.startswith("block:") and s.get("workspace_id", "").startswith("session:")):
+                continue
+        if tab_id and s.get("tab_id") and s.get("tab_id") != tab_id:
+            continue
+        return True, s
+    return True, None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -430,7 +517,7 @@ def _verify_and_print_completed(
                 print(f"run_id={run_id}")
             _print_failure_diagnostics(
                 backend=backend,
-                target=pane_id or agent_name,
+                target=pane_id,
                 workspace_id=workspace_id,
                 notes_path=actual_notes,
             )
@@ -442,7 +529,6 @@ def _verify_and_print_completed(
             backend=backend,
             pane_id=pane_id,
             tab_id=tab_id,
-            agent_name=agent_name,
             label=label,
             workspace_id=workspace_id,
         )
@@ -477,7 +563,8 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
     if not _is_inside(notes_path, out_dir):
         notes_path = (out_dir / "notes.md").resolve()
 
-    backend = lib.get_backend(st["host"])
+    host_name = str(st["host"])
+    backend = lib.get_backend(host_name)
     workspace_id = str(st.get("workspace_id", ""))
     pane_id = str(st.get("pane_id", ""))
     tab_id = str(st.get("tab_id", ""))
@@ -485,10 +572,33 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
     label = str(st.get("label", ""))
     runner = str(st.get("runner", ""))
     run_id = str(st.get("run_id", ""))
-    target = pane_id or agent_name
+    run_status = str(st.get("status", ""))
     keep_tab = bool(st.get("keep_tab", False)) or keep_tab_override
 
-    delivery_state = str(st.get("delivery_state") or ("delivered" if st.get("submitted") else "not_sent"))
+    raw_delivery = st.get("delivery_state")
+    if raw_delivery is None:
+        delivery_state = "delivered" if st.get("submitted") else "not_sent"
+    else:
+        delivery_state = str(raw_delivery)
+
+    # B01: Never fall back to agent_name when pane_id is missing or launch failed before creation.
+    if not pane_id or run_status == "preparing" or delivery_state not in VALID_DELIVERY_STATES:
+        print("status=unknown")
+        print(f"delivery_state={delivery_state}")
+        print(f"out_dir={out_dir}")
+        print(f"report_path={report_path}")
+        if run_id:
+            print(f"run_id={run_id}")
+        print(
+            f"[FAIL] Cannot safely resume review '{agent_name}': "
+            f"pane_id={pane_id or '<missing>'}, status={run_status or '<missing>'}, "
+            f"delivery_state={delivery_state}. Refusing to send, move drafts, or close any pane; "
+            "inspect the terminal and launch a fresh review in a new --out-dir if needed.",
+            file=sys.stderr,
+        )
+        if notes_path.is_file() and notes_path.stat().st_size > 0:
+            print(f"partial_notes={notes_path}")
+        return 1
 
     def _mark_delivered(info: dict[str, Any]) -> None:
         if info.get("pane_id"):
@@ -500,12 +610,13 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
         st["status"] = "running"
         _save_state(state_file, st)
 
-    # Always inspect existing pane & files before deciding action; never delete drafts or blindly resend.
+    # Always inspect the exact pane_id & files before deciding action; never delete drafts or blindly resend.
+    lookup_ok, pane_info = _inspect_pane_by_id(backend, pane_id, workspace_id, host=host_name, tab_id=tab_id)
+    pane_state = str((pane_info or {}).get("state") or "")
+    has_report = report_path.is_file() and report_path.stat().st_size > 0
+    has_notes = notes_path.is_file() and notes_path.stat().st_size > 0
+
     if delivery_state == "delivery_pending":
-        pane_info = _inspect_pane_session(backend, pane_id, agent_name, workspace_id)
-        pane_state = str((pane_info or {}).get("state") or "")
-        has_report = report_path.is_file() and report_path.stat().st_size > 0
-        has_notes = notes_path.is_file() and notes_path.stat().st_size > 0
         if has_report or has_notes or pane_state in ("working", "done"):
             delivery_state = "delivered"
             st["delivery_state"] = "delivered"
@@ -522,33 +633,51 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
             if run_id:
                 print(f"run_id={run_id}")
             print(
-                f"[FAIL] Delivery state for reviewer '{agent_name}' is pending/unknown "
+                f"[FAIL] Delivery state for reviewer '{agent_name}' (pane {pane_id}) is pending/unknown "
                 f"(pane_state={pane_state or 'unavailable'}). Refusing to delete drafts or resend automatically; "
                 "inspect the pane and files before deciding next steps.",
                 file=sys.stderr,
             )
             _print_failure_diagnostics(
                 backend=backend,
-                target=target,
+                target=pane_id,
                 workspace_id=workspace_id,
                 notes_path=notes_path,
             )
             return 1
 
     res: dict[str, Any] = {}
+    allow_auto_close = True
     if delivery_state == "delivered":
         # Wait-only path: never delete drafts, never resend.
-        pane_info = _inspect_pane_session(backend, pane_id, agent_name, workspace_id)
-        pane_state = str((pane_info or {}).get("state") or "")
         verdict, _, _ = _validate_report_completion(report_path, run_id)
-        if verdict == "complete" and pane_state not in ("working", "blocked"):
-            res = {"status": "settled", "state": "done", "submitted": True}
+        if pane_state in ("error", "exited"):
+            # B02: Never convert explicit reviewer failure/exit into done or close the tab.
+            res = {"status": "failed", "state": pane_state, "submitted": True}
+            allow_auto_close = False
         elif pane_state == "blocked":
             res = {"status": "blocked", "state": "blocked", "submitted": True}
+        elif lookup_ok and pane_info is None:
+            # Pane no longer exists; cannot confirm clean settlement or close anything.
+            res = {"status": "failed", "state": "exited", "submitted": True}
+            allow_auto_close = False
+        elif verdict == "complete" and pane_state in ("idle", "done"):
+            # Confirmed settled state: verify no trust dialog is visible before accepting shortcut.
+            dialog_visible = False
+            try:
+                tail_chk = backend.read(target=pane_id, lines=25, workspace_id=workspace_id)
+                dialog_visible = bool(lib.TRUST_DIALOG_RE.search(tail_chk or ""))
+            except lib.BstackError:
+                dialog_visible = False
+            if dialog_visible:
+                res = {"status": "blocked", "state": "blocked", "submitted": True}
+            else:
+                res = {"status": "settled", "state": pane_state, "submitted": True}
         else:
+            # running (non-OSC), working, or inspection unavailable: always run guarded wait.
             try:
                 res = backend.wait(
-                    target=target,
+                    target=pane_id,
                     until="settled",
                     timeout_ms=timeout_ms,
                     report_file=str(report_path),
@@ -566,23 +695,56 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
                 print(f"[FAIL] {exc}", file=sys.stderr)
                 _print_failure_diagnostics(
                     backend=backend,
-                    target=target,
+                    target=pane_id,
                     workspace_id=workspace_id,
                     notes_path=notes_path,
                 )
                 return 1
-    else:
-        # delivery_state == "not_sent": preserve any existing draft as a separate attempt, record pending before sending.
-        archived_report = _preserve_existing_artifact(report_path)
-        if archived_report is not None:
-            st.setdefault("archived_drafts", []).append(str(archived_report))
+            if not lookup_ok:
+                # Re-verify pane ownership after wait before auto-closing
+                ok_after, info_after = _inspect_pane_by_id(backend, pane_id, workspace_id, host=host_name, tab_id=tab_id)
+                if not ok_after or info_after is None:
+                    allow_auto_close = False
+    elif delivery_state == "not_sent":
+        # B01: Restrict sending strictly to a previously created blocked pane with no artifacts or activity.
+        block_reasons: list[str] = []
+        if run_status != "blocked":
+            block_reasons.append(f"saved status is '{run_status}', not 'blocked'")
+        if has_report or has_notes:
+            block_reasons.append("existing report/notes already present on disk")
+        if not lookup_ok or pane_info is None:
+            block_reasons.append(f"created pane '{pane_id}' could not be verified in live session")
+        elif pane_state in ("working", "done", "error", "exited"):
+            block_reasons.append(f"pane '{pane_id}' already shows state '{pane_state}'")
+
+        if block_reasons:
+            print("status=unknown")
+            print(f"delivery_state={delivery_state}")
+            print(f"out_dir={out_dir}")
+            print(f"report_path={report_path}")
+            if run_id:
+                print(f"run_id={run_id}")
+            print(
+                f"[FAIL] Refusing to resend or move drafts for reviewer '{agent_name}' (pane {pane_id}): "
+                + "; ".join(block_reasons)
+                + ".",
+                file=sys.stderr,
+            )
+            _print_failure_diagnostics(
+                backend=backend,
+                target=pane_id,
+                workspace_id=workspace_id,
+                notes_path=notes_path,
+            )
+            return 1
+
         st["attempt"] = int(st.get("attempt", 1)) + 1
         st["delivery_state"] = "delivery_pending"
         st["status"] = "delivery_pending"
         _save_state(state_file, st)
         try:
             res = backend.send(
-                target=target,
+                target=pane_id,
                 text=st["delivery"],
                 wait=True,
                 timeout_ms=timeout_ms,
@@ -602,7 +764,7 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
             print(f"[FAIL] {exc}", file=sys.stderr)
             _print_failure_diagnostics(
                 backend=backend,
-                target=target,
+                target=pane_id,
                 workspace_id=workspace_id,
                 notes_path=notes_path,
             )
@@ -632,7 +794,7 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
         st["submitted"] = True
 
     rc = _verify_and_print_completed(
-        host=st["host"],
+        host=host_name,
         repo_dir=Path(st["repo_dir"]),
         base_sha=st["base_sha"],
         cand_sha=st["candidate_sha"],
@@ -650,7 +812,7 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
         label=label,
         notes_path=notes_path,
         keep_tab=keep_tab,
-        auto_close=True,
+        auto_close=allow_auto_close,
     )
     if rc == 0 and state_file.exists():
         state_file.unlink()
@@ -678,8 +840,13 @@ def main(argv: list[str]) -> int:
             raise lib.BstackError("Specify either --prompt or --prompt-file, not both")
         if args.prompt_file and not Path(args.prompt_file).is_file():
             raise lib.BstackError(f"Prompt file not found: {args.prompt_file}")
-        if "/" in args.report:
+        if "/" in args.report or "\\" in args.report:
             raise lib.BstackError(f"--report must be a filename, not a path: {args.report}")
+        if args.report.strip().lower() in RESERVED_REPORT_NAMES:
+            raise lib.BstackError(
+                f"--report '{args.report}' collides with a reserved review artifact filename "
+                f"({', '.join(sorted(RESERVED_REPORT_NAMES))})"
+            )
 
         base_ref = args.base_ref
         cand_ref = args.candidate_ref
@@ -806,7 +973,25 @@ def main(argv: list[str]) -> int:
         before_head = _git(repo_dir, "rev-parse", "HEAD").strip()
         before_status = _git(repo_dir, "status", "--porcelain")
 
-        # Preserve any pre-existing non-empty report/notes from an earlier run if --out-dir was reused
+        # S02: Refuse to overwrite or archive an active/unresolved review directory
+        if state_file.is_file():
+            prev_status = "unknown"
+            prev_run = ""
+            try:
+                prev_st = json.loads(state_file.read_text(encoding="utf-8"))
+                prev_status = str(prev_st.get("status") or "unknown")
+                prev_run = str(prev_st.get("run_id") or "")
+            except (OSError, json.JSONDecodeError):
+                pass
+            if prev_status != "completed":
+                run_suffix = f" ({prev_run})" if prev_run else ""
+                raise lib.BstackError(
+                    f"Output directory {out_dir} belongs to an existing unresolved review run{run_suffix} "
+                    f"(status={prev_status}); inspect/resume via 'bstack-review --resume {out_dir}' "
+                    "or use a fresh --out-dir."
+                )
+
+        # Preserve any pre-existing non-empty report/notes from an earlier completed run if --out-dir was reused
         archived_drafts: list[str] = []
         for existing_art in (report_path, notes_path):
             moved = _preserve_existing_artifact(existing_art)
@@ -996,7 +1181,7 @@ def main(argv: list[str]) -> int:
             print(f"[FAIL] {exc}", file=sys.stderr)
             _print_failure_diagnostics(
                 backend=backend,
-                target=str(state_payload.get("pane_id") or agent_name),
+                target=str(state_payload.get("pane_id") or ""),
                 workspace_id=str(state_payload.get("workspace_id") or target_ws),
                 notes_path=notes_path,
             )

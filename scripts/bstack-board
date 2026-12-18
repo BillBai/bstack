@@ -1291,6 +1291,8 @@ def collect_snapshot(
                 projects_data.append((pe, p_status, p_repos, p_wts))
             elif pe.checkout and pe.checkout.is_dir():
                 p_repos = [inspect_repo(pe.checkout)]
+                _, c_sub = _inspect_worktrees_with_subagents(p_repos[0].path, p_repos[0].branch)
+                total_subagents += c_sub
                 projects_data.append((pe, StatusDoc(title=pe.name), p_repos, []))
             else:
                 projects_data.append((pe, StatusDoc(title=pe.name), [], []))
@@ -1372,21 +1374,18 @@ def _scope_control_sessions(
 ) -> tuple[list[dict[str, str]], bool]:
     """Filter live sessions strictly to the current project workspace in control mode.
 
-    Returns (scoped_sessions, scope_ambiguous). When workspace_id is empty but live
-    sessions carry workspace IDs, scope is ambiguous so cross-project sessions and
-    auto-jump targets are withheld.
+    Returns (scoped_sessions, scope_ambiguous). Whenever workspace_id is empty in
+    control mode, scope is unverified so live targets and synthetic blocked items
+    are withheld regardless of whether live sessions carry workspace IDs.
     """
-    if workspace_id:
-        filtered = [
-            s for s in live_sessions
-            if s.get("workspace_id") == workspace_id
-            and (not host or not s.get("host") or s.get("host") == host)
-        ]
-        return filtered, False
-    scopes = {(s.get("host", ""), s.get("workspace_id", "")) for s in live_sessions if s.get("workspace_id")}
-    if scopes:
+    if not workspace_id:
         return [], True
-    return list(live_sessions), False
+    filtered = [
+        s for s in live_sessions
+        if s.get("workspace_id") == workspace_id
+        and (not host or not s.get("host") or s.get("host") == host)
+    ]
+    return filtered, False
 
 
 def _valid_worktree_stage(wt: WorktreeInfo | None) -> str:
@@ -1628,19 +1627,29 @@ def _match_pair_session(
 def _match_worktree(row: WorkRow, worktrees: list[WorktreeInfo]) -> WorktreeInfo | None:
     wslug = row.work.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
     rbranch = row.branch.split(" (", 1)[0].split(" ", 1)[0].strip("`").lower()
+    rrepo = row.repo.split(" (", 1)[0].strip("` ").lower()
+
+    candidates = [wt for wt in worktrees if wt.repo.lower() == rrepo] if rrepo else list(worktrees)
+    if not candidates:
+        return None
+
     if rbranch and rbranch not in ("—", "-"):
-        for wt in worktrees:
-            if wt.branch.lower() == rbranch:
-                return wt
+        m_br = [wt for wt in candidates if wt.branch.lower() == rbranch]
+        if len(m_br) == 1:
+            return m_br[0]
+        if len(m_br) > 1:
+            return None
     if wslug:
-        for wt in worktrees:
-            if wt.path.name.lower() == wslug:
-                return wt
-    if wslug:
-        for wt in worktrees:
-            tail = wt.branch.rsplit("/", 1)[-1].lower()
-            if tail == wslug:
-                return wt
+        m_dir = [wt for wt in candidates if wt.path.name.lower() == wslug]
+        if len(m_dir) == 1:
+            return m_dir[0]
+        if len(m_dir) > 1:
+            return None
+        m_tail = [wt for wt in candidates if wt.branch.rsplit("/", 1)[-1].lower() == wslug]
+        if len(m_tail) == 1:
+            return m_tail[0]
+        if len(m_tail) > 1:
+            return None
     return None
 
 
