@@ -170,28 +170,31 @@ def _parse_report_metadata(report_text: str) -> tuple[dict[str, str], str]:
     in_fence = False
     fence_char = ""
     fence_len = 0
-    heading_idx = -1
+    heading_indices: list[int] = []
 
     for idx, line in enumerate(lines):
-        fm = FENCE_RE.match(line)
-        if fm:
-            marker = fm.group(1)
-            if not in_fence:
+        if not in_fence:
+            fm = FENCE_RE.match(line)
+            if fm:
+                marker = fm.group(1)
                 in_fence = True
                 fence_char = marker[0]
                 fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
+                continue
+        else:
+            if re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
             continue
-        if in_fence:
-            continue
         if METADATA_HEADING_RE.match(line):
-            heading_idx = idx
+            heading_indices.append(idx)
 
-    if heading_idx < 0:
+    if not heading_indices:
         return {}, "missing unfenced terminal '## Review Metadata' section"
+    if len(heading_indices) > 1:
+        return {}, "multiple unfenced '## Review Metadata' sections found"
+    heading_idx = heading_indices[0]
 
     meta: dict[str, str] = {}
     for line in lines[heading_idx + 1 :]:
@@ -337,24 +340,17 @@ def _auto_close_tab(
     label: str,
     workspace_id: str,
 ) -> bool:
-    """Auto-close strictly by stable pane_id / tab_id (never fall back to agent_name)."""
-    if backend is None or (not pane_id and not tab_id):
+    """Auto-close strictly by stable pane_id with expected tab and solo-tab ownership verification."""
+    if backend is None or not pane_id:
         return False
-    if pane_id:
-        try:
-            backend.close(target=pane_id, workspace_id=workspace_id, scope="tab")
-            return True
-        except lib.BstackError as exc:
-            if tab_id and tab_id != pane_id:
-                try:
-                    backend.close(target=tab_id, workspace_id=workspace_id, scope="tab")
-                    return True
-                except lib.BstackError:
-                    pass
-            print(f"[WARN] Failed to auto-close review tab '{label}': {exc}", file=sys.stderr)
-            return False
     try:
-        backend.close(target=tab_id, workspace_id=workspace_id, scope="tab")
+        backend.close(
+            target=pane_id,
+            workspace_id=workspace_id,
+            scope="tab",
+            expected_tab_id=tab_id,
+            require_exclusive_tab=True,
+        )
         return True
     except lib.BstackError as exc:
         print(f"[WARN] Failed to auto-close review tab '{label}': {exc}", file=sys.stderr)
@@ -646,6 +642,18 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
             )
             return 1
 
+    def _revalidate_after_wait(cur_res: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Re-check saved pane/tab ownership and fresh state after wait completes (B02)."""
+        ok_post, info_post = _inspect_pane_by_id(backend, pane_id, workspace_id, host=host_name, tab_id=tab_id)
+        if not ok_post or info_post is None:
+            return cur_res, False
+        post_state = str(info_post.get("state") or "")
+        if post_state in ("error", "exited"):
+            return {**cur_res, "status": "failed", "state": post_state}, False
+        if post_state == "blocked":
+            return {**cur_res, "status": "blocked", "state": "blocked"}, False
+        return cur_res, True
+
     res: dict[str, Any] = {}
     allow_auto_close = True
     if delivery_state == "delivered":
@@ -662,15 +670,21 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
             res = {"status": "failed", "state": "exited", "submitted": True}
             allow_auto_close = False
         elif verdict == "complete" and pane_state in ("idle", "done"):
-            # Confirmed settled state: verify no trust dialog is visible before accepting shortcut.
+            # Confirmed settled state: verify no trust dialog is visible; fail closed on read error (B02).
             dialog_visible = False
+            read_failed = False
             try:
                 tail_chk = backend.read(target=pane_id, lines=25, workspace_id=workspace_id)
                 dialog_visible = bool(lib.TRUST_DIALOG_RE.search(tail_chk or ""))
             except lib.BstackError:
-                dialog_visible = False
+                read_failed = True
             if dialog_visible:
                 res = {"status": "blocked", "state": "blocked", "submitted": True}
+                allow_auto_close = False
+            elif read_failed:
+                # Uncertain dialog state: keep tab open and still run verification
+                res = {"status": "settled", "state": pane_state, "submitted": True}
+                allow_auto_close = False
             else:
                 res = {"status": "settled", "state": pane_state, "submitted": True}
         else:
@@ -700,13 +714,9 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
                     notes_path=notes_path,
                 )
                 return 1
-            if not lookup_ok:
-                # Re-verify pane ownership after wait before auto-closing
-                ok_after, info_after = _inspect_pane_by_id(backend, pane_id, workspace_id, host=host_name, tab_id=tab_id)
-                if not ok_after or info_after is None:
-                    allow_auto_close = False
+            res, allow_auto_close = _revalidate_after_wait(res)
     elif delivery_state == "not_sent":
-        # B01: Restrict sending strictly to a previously created blocked pane with no artifacts or activity.
+        # B01: Restrict sending strictly to a previously created blocked pane with positive idle readiness.
         block_reasons: list[str] = []
         if run_status != "blocked":
             block_reasons.append(f"saved status is '{run_status}', not 'blocked'")
@@ -714,8 +724,10 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
             block_reasons.append("existing report/notes already present on disk")
         if not lookup_ok or pane_info is None:
             block_reasons.append(f"created pane '{pane_id}' could not be verified in live session")
-        elif pane_state in ("working", "done", "error", "exited"):
-            block_reasons.append(f"pane '{pane_id}' already shows state '{pane_state}'")
+        elif pane_state != "idle":
+            block_reasons.append(
+                f"pane '{pane_id}' is not confirmed idle for first delivery (observed state '{pane_state or 'unknown'}')"
+            )
 
         if block_reasons:
             print("status=unknown")
@@ -752,6 +764,7 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
                 workspace_id=workspace_id,
                 runner=runner,
                 on_submitted=_mark_delivered,
+                require_idle=True,
             )
         except lib.BstackError as exc:
             st["status"] = "timed_out" if "Timed out" in str(exc) else "failed"
@@ -769,6 +782,8 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
                 notes_path=notes_path,
             )
             return 1
+        if res.get("status") != "blocked" and str(res.get("state") or "") != "blocked":
+            res, allow_auto_close = _revalidate_after_wait(res)
 
     end_state = str(res.get("state") or "")
     if res.get("status") == "blocked" or end_state == "blocked":

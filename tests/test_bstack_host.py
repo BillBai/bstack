@@ -2597,6 +2597,111 @@ class TestBstackHost(unittest.TestCase):
             self.assertEqual(json.loads(r_cx.stdout)["state"], "done")
             self.assertTrue(report_p.is_file())
 
+            # 3. Startup idle race with working(t1) post-send snapshot + older queued idle(t0) -> working(t1) -> done(t2)
+            report_p2 = tmp_path / "report2.md"
+            sent_p2 = tmp_path / "sent2.flag"
+            mock_codex_snap = tmp_path / "mock-rex-codex-snap"
+            mock_codex_snap.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"rp = Path({str(report_p2)!r})\n"
+                f"sp = Path({str(sent_p2)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', "
+                "'label': 'rev:codex', 'focused_block_id': 'block:b2', "
+                "'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'rev-codex'}]}]}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    if not sp.exists():\n"
+                "        print(json.dumps({'records': []}))\n"
+                "    else:\n"
+                "        print(json.dumps({'records': [{'state': 'working', 'app': 'codex', 'updated_at': 't1'}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    print('codex ready >')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['send']:\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['send-key']:\n"
+                "    sp.write_text('1', encoding='utf-8')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['events']:\n"
+                "    def emit(st, upd):\n"
+                "        sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "            'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed',\n"
+                "            'payload': {'record': {'state': st, 'updated_at': upd}}}}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    while not sp.exists():\n"
+                "        time.sleep(0.01)\n"
+                "    emit('idle', 't0')\n"
+                "    time.sleep(0.05)\n"
+                "    emit('working', 't1')\n"
+                "    time.sleep(0.05)\n"
+                "    rp.write_text('complete report\\n', encoding='utf-8')\n"
+                "    emit('done', 't2')\n"
+                "    time.sleep(2.0)\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_codex_snap.chmod(mock_codex_snap.stat().st_mode | stat.S_IXUSR)
+            r_cx2 = self.run_host(
+                ["send", "rev-codex", "review prompt", "--wait", "--report-file", str(report_p2), "--timeout", "2000", "--json"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_codex_snap), "BSTACK_REX_SEND_DELAY": "0"},
+            )
+            self.assertEqual(r_cx2.returncode, 0, r_cx2.stdout + r_cx2.stderr)
+            self.assertEqual(json.loads(r_cx2.stdout)["state"], "done")
+            self.assertTrue(report_p2.is_file())
+
+            # 4. B05 R2: Plain settled wait with transient first process failure ({} -> last_exit=1), with & without report
+            for with_rep in (False, True):
+                with self.subTest(settled_exit_with_report=with_rep):
+                    proc_cnt = tmp_path / f"pcnt_{with_rep}.txt"
+                    proc_cnt.write_text("0", encoding="utf-8")
+                    rep_ex = tmp_path / f"rep_ex_{with_rep}.md"
+                    if with_rep:
+                        rep_ex.write_text("partial report\n", encoding="utf-8")
+                    mock_tr = tmp_path / f"mock-rex-tr-{with_rep}"
+                    mock_tr.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import json, sys, time\n"
+                        "from pathlib import Path\n"
+                        f"cf = Path({str(proc_cnt)!r})\n"
+                        "args = sys.argv[1:]\n"
+                        "if args[:2] == ['window', 'ls']:\n"
+                        "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', "
+                        "'label': 'work:foo', 'focused_block_id': 'block:b2', "
+                        "'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'work-foo'}]}]}]}))\n"
+                        "    sys.exit(0)\n"
+                        "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                        "    print(json.dumps({'records': []}))\n"
+                        "    sys.exit(0)\n"
+                        "if args[:2] == ['block', 'call'] and args[-1] == 'process':\n"
+                        "    n = int(cf.read_text()) + 1\n"
+                        "    cf.write_text(str(n))\n"
+                        "    if n == 1:\n"
+                        "        sys.exit(1)\n"
+                        "    print(json.dumps({'last_exit': 1, 'foreground': None}))\n"
+                        "    sys.exit(0)\n"
+                        "if args[:1] == ['events']:\n"
+                        "    time.sleep(3.0)\n"
+                        "    sys.exit(0)\n"
+                        "sys.exit(0)\n",
+                        encoding="utf-8",
+                    )
+                    mock_tr.chmod(mock_tr.stat().st_mode | stat.S_IXUSR)
+                    cmd = ["wait", "work-foo", "--until", "settled", "--timeout", "1500", "--json"]
+                    if with_rep:
+                        cmd.extend(["--report-file", str(rep_ex)])
+                    r_tr = self.run_host(
+                        cmd,
+                        {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_tr), "BSTACK_REPORT_SETTLE_SEC": "0"},
+                    )
+                    self.assertEqual(r_tr.returncode, 0, r_tr.stdout + r_tr.stderr)
+                    self.assertEqual(json.loads(r_tr.stdout)["state"], "exited")
+
 
 if __name__ == "__main__":
     unittest.main()

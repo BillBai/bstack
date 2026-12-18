@@ -195,7 +195,11 @@ class TestBstackCheckAcceptance(unittest.TestCase):
             ("**Blocked by:** 01 (64-bit ABI)\n", ["tickets/01-core.md"]),
             ("**Blocked by:** 01 (2-phase init)\n", ["tickets/01-core.md"]),
             ("**Blocked by:** None (2-phase init)\n", []),
+            ("**Blocked by:** None (supports modes 1 and 2)\n", []),
+            ("**Blocked by:** 01 (supports modes 1 & 2)\n", ["tickets/01-core.md"]),
             ("**Blocked by:**\n- [01-core.md](01-core.md)\n", ["tickets/01-core.md"]),
+            ("**Blocked by:**\n\n- [core](01-core.md)\n", ["tickets/01-core.md"]),
+            ("**Blocked by:** [core](01-core.v2.md)\n", []),
             ("**Blocked by:** 01 (supports\n2 modes)\n", ["tickets/01-core.md"]),
         ]
         for idx, (blk_block, expected_ups) in enumerate(cases):

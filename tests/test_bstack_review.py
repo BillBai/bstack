@@ -81,6 +81,14 @@ if args[:2] == ["tab", "create"]:
 if args[:2] == ["tab", "close"]:
     sys.exit(0)
 
+if args[:2] == ["pane", "list"]:
+    print(json.dumps({{
+        "result": {{
+            "panes": [{{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}}]
+        }}
+    }}))
+    sys.exit(0)
+
 if args[:2] == ["agent", "get"]:
     print(json.dumps({{
         "result": {{
@@ -1167,6 +1175,18 @@ class TestBstackReview(unittest.TestCase):
                     f"## Blockers\n\nNone.\n\n## Review Metadata\n- review_run_id: {rid}\n"
                     "- review_status: complete\n- covered_scope: app.txt\n- uncovered_scope: none\n\n## More\n",
                 ),
+                (
+                    "multiple_metadata_headings",
+                    f"## Blockers\n\nNone.\n\n## Review Metadata\n- review_run_id: {rid}\n"
+                    "- review_status: partial\n- covered_scope: a\n- uncovered_scope: b\n\n"
+                    f"## Review Metadata\n- review_run_id: {rid}\n- review_status: complete\n"
+                    "- covered_scope: all\n- uncovered_scope: none\n",
+                ),
+                (
+                    "fence_close_with_trailing_text",
+                    f"```markdown\nExample\n``` trailing-text-not-a-close\n## Review Metadata\n- review_run_id: {rid}\n"
+                    "- review_status: complete\n- covered_scope: app.txt\n- uncovered_scope: none\n```\n",
+                ),
             ]
 
             for case_name, content in bad_reports:
@@ -1223,6 +1243,9 @@ class TestBstackReview(unittest.TestCase):
                 "'root_pane': {'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'}}}))\n"
                 "    sys.exit(0)\n"
                 "if args[:2] in (['agent', 'start'], ['tab', 'close']):\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['pane', 'list']:\n"
+                "    print(json.dumps({'result': {'panes': [{'pane_id': 'w1:p1', 'tab_id': 'w1:t1', 'workspace_id': 'w1'}]}}))\n"
                 "    sys.exit(0)\n"
                 "if args[:2] == ['agent', 'get']:\n"
                 "    print(json.dumps({'result': {'agent': {'name': 'rev-neon-main', 'pane_id': 'w1:p1', "
@@ -1327,6 +1350,244 @@ class TestBstackReview(unittest.TestCase):
                 )
                 self.assertEqual(r_bad.returncode, 1)
                 self.assertIn("reserved review artifact", r_bad.stderr)
+
+    def test_r2_b01_refuses_running_unknown_and_idle_to_working_race_on_resume(self) -> None:
+        import json
+        from test_bstack_host import make_mock_rex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+            win_b2 = [{
+                "window_id": "window:w2", "label": "rev:b01r2", "focused_block_id": "block:b2",
+                "layers": [{"blocks": [{"block_id": "block:b2", "label": "rev-b01r2"}]}],
+            }]
+
+            def _write_blocked_state(od: Path) -> None:
+                od.mkdir(parents=True, exist_ok=True)
+                st = {
+                    "run_id": "rev-b01r200001", "attempt": 1, "parent_work": "w", "host": "rex",
+                    "workspace_id": "session:s1", "repo_dir": str(repo),
+                    "base_sha": base, "candidate_sha": cand, "before_head": cand, "before_status": "",
+                    "runner": "codex", "model": "gpt-6.3-astra", "effort": "high",
+                    "out_dir": str(od), "report_path": str(od / "report.md"),
+                    "notes_path": str(od / "notes.md"), "label": "rev:b01r2",
+                    "agent_name": "rev-b01r2", "pane_id": "block:b2", "tab_id": "window:w2",
+                    "delivery": "prompt", "keep_tab": False, "delivery_state": "not_sent",
+                    "submitted": False, "status": "blocked",
+                }
+                (od / "review-state.json").write_text(json.dumps(st), encoding="utf-8")
+
+            # 1 & 2. Non-OSC 'running' and 'unknown' states must NOT receive resend
+            for proc_cfg, label_case in (
+                ({"last_exit": None, "foreground": {"name": "codex", "pid": 55}}, "running"),
+                ({"last_exit": None, "foreground": None}, "unknown"),
+            ):
+                with self.subTest(case=label_case):
+                    od = tmp_path / f"out-{label_case}"
+                    _write_blocked_state(od)
+                    lf = tmp_path / f"{label_case}.log"
+                    mr = make_mock_rex(
+                        tmp_path / f"mr-{label_case}", lf, emit_osc=False, existing_windows=win_b2,
+                        block_program_status={"block:b2": []},
+                        block_processes={"block:b2": proc_cfg},
+                        capture_text="manual work in progress",
+                    )
+                    res = self.run_review(["--resume", str(od)], env={"REX_BIN": str(mr), "REX_BLOCK": "block:b0"})
+                    self.assertEqual(res.returncode, 1)
+                    self.assertIn("status=unknown", res.stdout)
+                    self.assertNotIn('"send"', lf.read_text(encoding="utf-8"))
+
+            # 3. Activity race: list_sessions sees 'idle', then pre-send snapshot sees 'working' -> zero sends!
+            od_race = tmp_path / "out-race"
+            _write_blocked_state(od_race)
+            lf_race = tmp_path / "race.log"
+            cnt_file = tmp_path / "ps_cnt.txt"
+            cnt_file.write_text("0", encoding="utf-8")
+            mr_race = tmp_path / "mr-race"
+            mr_race.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"lf = Path({str(lf_race)!r})\n"
+                f"cf = Path({str(cnt_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                f"    print(json.dumps({{'session_id': 'session:s1', 'windows': {win_b2!r}}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    n = int(cf.read_text()) + 1\n"
+                "    cf.write_text(str(n))\n"
+                "    st_val = 'idle' if n == 1 else 'working'\n"
+                "    print(json.dumps({'records': [{'state': st_val, 'app': 'claude', 'updated_at': f't{n}'}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    print('working now')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mr_race.chmod(mr_race.stat().st_mode | stat.S_IXUSR)
+            r_race = self.run_review(["--resume", str(od_race)], env={"REX_BIN": str(mr_race), "REX_BLOCK": "block:b0"})
+            self.assertEqual(r_race.returncode, 1)
+            self.assertIn("expected idle state before send", r_race.stderr)
+            self.assertNotIn('"send"', lf_race.read_text(encoding="utf-8"))
+
+    def test_r2_b02_never_closes_moved_shared_window_or_post_wait_error_or_failed_read(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            base, cand = make_test_repo(repo)
+            rid = "rev-b02r200001"
+
+            def _setup_delivered(od: Path) -> None:
+                od.mkdir(parents=True, exist_ok=True)
+                (od / "report.md").write_text(
+                    f"## Blockers\n\nNone.\n\n## Review Metadata\n- review_run_id: {rid}\n"
+                    "- review_status: complete\n- covered_scope: app.txt\n- uncovered_scope: none\n",
+                    encoding="utf-8",
+                )
+                st = {
+                    "run_id": rid, "attempt": 1, "parent_work": "w", "host": "rex",
+                    "workspace_id": "session:s1", "repo_dir": str(repo),
+                    "base_sha": base, "candidate_sha": cand, "before_head": cand, "before_status": "",
+                    "runner": "agy", "model": "gemini-4-neon", "effort": "high",
+                    "out_dir": str(od), "report_path": str(od / "report.md"),
+                    "notes_path": str(od / "notes.md"), "label": "rev:b02r2",
+                    "agent_name": "rev-b02r2", "pane_id": "block:b2", "tab_id": "window:w2",
+                    "delivery": "prompt", "keep_tab": False, "delivery_state": "delivered",
+                    "submitted": True, "status": "running",
+                }
+                (od / "review-state.json").write_text(json.dumps(st), encoding="utf-8")
+
+            # Trace 1: Pane starts working in window:w2, then moves to window:other shared with work-other before close
+            od1 = tmp_path / "out-moved"
+            _setup_delivered(od1)
+            lf1 = tmp_path / "moved.log"
+            phase1 = tmp_path / "p1.txt"
+            phase1.write_text("before_wait", encoding="utf-8")
+            mr1 = tmp_path / "mr-moved"
+            mr1.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"lf = Path({str(lf1)!r})\n"
+                f"pf = Path({str(phase1)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "ph = pf.read_text().strip()\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    if ph == 'before_wait':\n"
+                "        wins = [{'window_id': 'window:w2', 'label': 'rev:b02r2', 'focused_block_id': 'block:b2', "
+                "'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'rev-b02r2'}]}]}]\n"
+                "    else:\n"
+                "        wins = [{'window_id': 'window:other', 'label': 'work:other', 'focused_block_id': 'block:b2', "
+                "'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'rev-b02r2'}, {'block_id': 'block:other', 'label': 'work-other'}]}]}]\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': wins}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    st = 'working' if ph == 'before_wait' else 'done'\n"
+                "    print(json.dumps({'records': [{'state': st, 'app': 'agy', 'updated_at': ph}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['events']:\n"
+                "    pf.write_text('after_wait')\n"
+                "    sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "        'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed',\n"
+                "        'payload': {'record': {'state': 'done', 'updated_at': 't_done'}}}}}}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    print('done')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mr1.chmod(mr1.stat().st_mode | stat.S_IXUSR)
+            r1 = self.run_review(["--resume", str(od1)], env={"REX_BIN": str(mr1), "REX_BLOCK": "block:b0"})
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("tab_closed=false", r1.stdout)
+            self.assertNotIn('"window", "close"', lf1.read_text(encoding="utf-8"))
+
+            # Trace 2: First lookup fails -> wait returns done -> post-wait revalidation sees error -> exit 1, zero close, keep state
+            od2 = tmp_path / "out-post-err"
+            _setup_delivered(od2)
+            lf2 = tmp_path / "posterr.log"
+            cnt2 = tmp_path / "c2.txt"
+            cnt2.write_text("0", encoding="utf-8")
+            mr2 = tmp_path / "mr-posterr"
+            mr2.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"lf = Path({str(lf2)!r})\n"
+                f"cf = Path({str(cnt2)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    n = int(cf.read_text()) + 1\n"
+                "    cf.write_text(str(n))\n"
+                "    if n == 1:\n"
+                "        sys.stderr.write('transient ls failure\\n')\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', 'label': 'rev:b02r2', "
+                "'focused_block_id': 'block:b2', 'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'rev-b02r2'}]}]}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    n = int(cf.read_text())\n"
+                "    st = 'done' if n <= 2 else 'error'\n"
+                "    print(json.dumps({'records': [{'state': st, 'app': 'agy', 'updated_at': f't{n}'}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['events']:\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    print('ERROR crashed')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mr2.chmod(mr2.stat().st_mode | stat.S_IXUSR)
+            r2 = self.run_review(["--resume", str(od2)], env={"REX_BIN": str(mr2), "REX_BLOCK": "block:b0"})
+            self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+            self.assertIn("unexpected state 'error'", r2.stderr)
+            self.assertTrue((od2 / "review-state.json").is_file())
+            self.assertNotIn('"window", "close"', lf2.read_text(encoding="utf-8"))
+
+            # Trace 3: Settled shortcut where backend.read fails -> fails closed (keeps tab open!)
+            od3 = tmp_path / "out-readfail"
+            _setup_delivered(od3)
+            lf3 = tmp_path / "readfail.log"
+            mr3 = tmp_path / "mr-readfail"
+            mr3.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"lf = Path({str(lf3)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    # Succeed on initial list_sessions, fail on read's _resolve_target\n"
+                "    cnt = sum(1 for ln in lf.read_text().splitlines() if '\"window\", \"ls\"' in ln)\n"
+                "    if cnt >= 2:\n"
+                "        sys.stderr.write('read resolve failure\\n')\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', 'label': 'rev:b02r2', "
+                "'focused_block_id': 'block:b2', 'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'rev-b02r2'}]}]}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    print(json.dumps({'records': [{'state': 'idle', 'app': 'agy', 'updated_at': 't1'}]}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mr3.chmod(mr3.stat().st_mode | stat.S_IXUSR)
+            r3 = self.run_review(["--resume", str(od3)], env={"REX_BIN": str(mr3), "REX_BLOCK": "block:b0"})
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn("tab_closed=false", r3.stdout)
+            self.assertNotIn('"window", "close"', lf3.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

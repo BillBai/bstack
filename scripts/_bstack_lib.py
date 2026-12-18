@@ -994,9 +994,18 @@ class HerdrBackend:
         workspace_id: str = "",
         runner: str = "",
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
+        require_idle: bool = False,
     ) -> dict[str, Any]:
         del workspace_id, runner
         self.ensure_available()
+        if require_idle:
+            cur_res = _run([self.bin, "agent", "get", target], check=False)
+            if cur_res.returncode == 0 and cur_res.stdout.strip():
+                cur_st = self._parse_status(cur_res.stdout)
+                if cur_st in ("working", "done", "error", "exited"):
+                    raise BstackError(
+                        f"Refusing to send to Herdr agent '{target}': state changed to '{cur_st}' before send."
+                    )
         split_submit_wait = bool(wait and on_submitted is not None)
         deadline = (time.monotonic() + timeout_ms / 1000.0) if (split_submit_wait and timeout_ms is not None) else None
         cmd = self._prompt_cmd(target, text, False if split_submit_wait else wait, None if split_submit_wait else timeout_ms)
@@ -1164,7 +1173,15 @@ class HerdrBackend:
                 }
         return list(seen.values())
 
-    def close(self, *, target: str, workspace_id: str = "", scope: str = "auto") -> dict[str, str]:
+    def close(
+        self,
+        *,
+        target: str,
+        workspace_id: str = "",
+        scope: str = "auto",
+        expected_tab_id: str = "",
+        require_exclusive_tab: bool = False,
+    ) -> dict[str, str]:
         if scope not in ("auto", "pane", "tab"):
             raise BstackError(f"Unsupported close scope '{scope}' (expected: auto, pane, or tab)")
         self.ensure_available()
@@ -1216,6 +1233,26 @@ class HerdrBackend:
         if scope == "tab":
             if not tab_id:
                 raise BstackError(f"Could not resolve Herdr tab_id for '{target}'")
+            if expected_tab_id and tab_id != expected_tab_id:
+                raise BstackError(
+                    f"Refusing to close Herdr tab '{tab_id}' for '{target}': expected saved tab '{expected_tab_id}'."
+                )
+            if require_exclusive_tab:
+                ws_scope = agent_ws or workspace_id
+                panes = self._herdr_panes_in_tab_checked(tab_id, workspace_id=ws_scope)
+                if panes is None:
+                    raise BstackError(
+                        f"Refusing to close Herdr tab '{tab_id}' for '{target}': could not verify tab ownership."
+                    )
+                other_panes = [
+                    p for p in panes
+                    if str(p.get("pane_id") or "") not in (pane_id, "")
+                    and not self._is_herdr_board_pane(p)
+                ]
+                if other_panes:
+                    raise BstackError(
+                        f"Refusing to close Herdr tab '{tab_id}' for '{target}': tab contains other panes."
+                    )
             _run([self.bin, "tab", "close", tab_id])
             return {"host": "herdr", "closed": tab_id, "scope": "tab"}
 
@@ -3031,6 +3068,7 @@ class RexBackend:
         report_file: str = "",
         runner: str = "",
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
+        require_idle: bool = False,
     ) -> dict[str, Any]:
         if self._is_blocked(block_id, session_id):
             return {
@@ -3043,6 +3081,13 @@ class RexBackend:
             }
 
         if not wait:
+            if require_idle:
+                cur_ps = self._block_program_status(block_id, session_id)
+                cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
+                if cur_st != "idle":
+                    raise BstackError(
+                        f"Refusing to send to Rex block '{block_id}': expected idle state, observed '{cur_st or 'none'}'."
+                    )
             if not self._send_line(block_id, text, session_id):
                 return {
                     "host": "rex",
@@ -3056,13 +3101,12 @@ class RexBackend:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
             return {"host": "rex", "target": block_id, "status": "sent", "submitted": True}
 
-        # Subscribe FIRST, then re-verify not blocked on snapshot + dialog before sending
+        # Subscribe FIRST, then re-verify not blocked (and still idle when require_idle) before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
             before_ps = self._block_program_status(block_id, session_id)
-            if (before_ps and str(before_ps.get("state") or "") == "blocked") or self._has_trust_dialog(
-                block_id, session_id
-            ):
+            before_st = str(before_ps.get("state") or "") if before_ps else ""
+            if before_st == "blocked" or self._has_trust_dialog(block_id, session_id):
                 return {
                     "host": "rex",
                     "target": block_id,
@@ -3071,6 +3115,10 @@ class RexBackend:
                     "submitted": False,
                     "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
                 }
+            if require_idle and before_st != "idle":
+                raise BstackError(
+                    f"Refusing to send to Rex block '{block_id}': expected idle state before send, observed '{before_st or 'none'}'."
+                )
             before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
             if not self._send_line(block_id, text, session_id):
                 return {
@@ -3116,6 +3164,7 @@ class RexBackend:
         workspace_id: str = "",
         runner: str = "",
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
+        require_idle: bool = False,
     ) -> dict[str, Any]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
@@ -3128,6 +3177,7 @@ class RexBackend:
             report_file=report_file,
             runner=runner,
             on_submitted=on_submitted,
+            require_idle=require_idle,
         )
 
     def wait(
@@ -3190,10 +3240,20 @@ class RexBackend:
         report_path = Path(report_file) if report_file else None
 
         def _should_ignore_startup_idle(st_val: str) -> bool:
-            if not (ignore_initial_idle and not saw_working and st_val == "idle"):
+            if st_val != "idle":
                 return False
-            return report_path is None or not report_path.is_file() or report_path.stat().st_size == 0
+            no_report = report_path is None or not report_path.is_file() or report_path.stat().st_size == 0
+            if not no_report:
+                return False
+            if ignore_initial_idle and not saw_working_event:
+                return True
+            if report_path is not None:
+                live_ps = self._block_program_status(block_id, session_id)
+                if live_ps and str(live_ps.get("state") or "") == "working":
+                    return True
+            return False
 
+        saw_working_event = False
         cur_snap = self._block_program_status(block_id, session_id)
         if cur_snap:
             cur_state = str(cur_snap.get("state") or "")
@@ -3283,6 +3343,7 @@ class RexBackend:
                             last_osc_state = st
                             if st == "working":
                                 saw_working = True
+                                saw_working_event = True
                         if phase == "working":
                             if st == "working":
                                 if until == "working":
@@ -3355,6 +3416,8 @@ class RexBackend:
                     and report_path.is_file()
                     and report_path.stat().st_size > 0
                 ):
+                    if last_osc_state is None and self._block_process(block_id, session_id).get("last_exit") is not None:
+                        return {"host": "rex", "target": block_id, "state": "exited"}
                     if self._has_trust_dialog(block_id, session_id):
                         return {"host": "rex", "target": block_id, "state": "blocked"}
                     return {"host": "rex", "target": block_id, "state": "done"}
@@ -3373,8 +3436,10 @@ class RexBackend:
                         last_osc_state = cur_st
                     dialog_blocked_pending = False
 
-            # Non-OSC-7501 runner readiness & exit fallback (S01: only identified non-OSC runners)
-            if last_osc_state is None and (phase == "idle" or (phase == "working" and until == "working-then-settled")):
+            # Non-OSC-7501 runner readiness & exit fallback (B05 + S01: includes plain settled phase)
+            if last_osc_state is None and (
+                phase in ("idle", "settled") or (phase == "working" and until == "working-then-settled")
+            ):
                 proc = self._block_process(block_id, session_id)
                 if proc.get("last_exit") is not None:
                     return {"host": "rex", "target": block_id, "state": "exited"}
@@ -3411,6 +3476,8 @@ class RexBackend:
                                 report_stable_since is not None
                                 and (time.monotonic() - report_stable_since) >= self.report_settle_s
                             ):
+                                if last_osc_state is None and self._block_process(block_id, session_id).get("last_exit") is not None:
+                                    return {"host": "rex", "target": block_id, "state": "exited"}
                                 if self._has_trust_dialog(block_id, session_id):
                                     return {"host": "rex", "target": block_id, "state": "blocked"}
                                 return {"host": "rex", "target": block_id, "state": "done"}
@@ -3428,7 +3495,15 @@ class RexBackend:
             return "\n".join(all_lines[-lines:]) + "\n"
         return out
 
-    def close(self, *, target: str, workspace_id: str = "", scope: str = "auto") -> dict[str, str]:
+    def close(
+        self,
+        *,
+        target: str,
+        workspace_id: str = "",
+        scope: str = "auto",
+        expected_tab_id: str = "",
+        require_exclusive_tab: bool = False,
+    ) -> dict[str, str]:
         if scope not in ("auto", "pane", "tab"):
             raise BstackError(f"Unsupported close scope '{scope}' (expected: auto, pane, or tab)")
         self.ensure_available()
@@ -3446,6 +3521,36 @@ class RexBackend:
             return {"host": "rex", "closed": blk_id, "scope": "pane"}
 
         if scope == "tab":
+            if expected_tab_id and win_id != expected_tab_id:
+                raise BstackError(
+                    f"Refusing to close Rex window '{win_id or '<unknown>'}' for '{target}': "
+                    f"expected saved tab '{expected_tab_id}'."
+                )
+            if require_exclusive_tab:
+                if not win_id:
+                    raise BstackError(
+                        f"Refusing to close Rex tab for '{target}': could not verify owning window."
+                    )
+                target_win = next(
+                    (
+                        w for w in (view_data.get("windows") or [])
+                        if isinstance(w, dict) and str(w.get("window_id") or "") == win_id
+                    ),
+                    None,
+                )
+                if target_win is None:
+                    raise BstackError(
+                        f"Refusing to close Rex window '{win_id}' for '{target}': window missing from view."
+                    )
+                other_blocks = [
+                    b for b in self._iter_window_blocks(target_win)
+                    if str(b.get("block_id") or "") not in (blk_id, "")
+                    and not self._is_board_block_label(str(b.get("label") or ""))
+                ]
+                if other_blocks:
+                    raise BstackError(
+                        f"Refusing to close Rex window '{win_id}' for '{target}': tab contains other panes."
+                    )
             if win_id:
                 _run([self.bin, "window", "close", *s_args, win_id])
                 return {"host": "rex", "closed": win_id, "scope": "tab"}

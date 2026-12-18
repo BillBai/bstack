@@ -115,7 +115,7 @@ def _strip_parentheticals(text: str) -> str:
 
 
 def _split_top_level_clauses(text: str) -> list[str]:
-    """Split on newlines, ';', or ',' outside parentheses, and on ' and ' / '&' joining refs."""
+    """Split on newlines, ';', or ',' outside parentheses, and 'and'/'&' only after stripping parens."""
     clauses: list[str] = []
     buf: list[str] = []
     depth = 0
@@ -139,7 +139,11 @@ def _split_top_level_clauses(text: str) -> list[str]:
 
     expanded: list[str] = []
     for cl in clauses:
-        sub = re.split(r"\s+(?:and|&)\s+(?=(?:tickets?\s+)?#?\d{1,3}\b|\[|`)", cl, flags=re.IGNORECASE)
+        # Strip parenthetical prose BEFORE splitting on 'and'/'&' so '(supports modes 1 and 2)' stays inside parens
+        no_parens = _strip_parentheticals(cl).strip()
+        if not no_parens:
+            continue
+        sub = re.split(r"\s+(?:and|&)\s+(?=(?:tickets?\s+)?#?\d{1,3}\b|\[|`)", no_parens, flags=re.IGNORECASE)
         expanded.extend(p.strip() for p in sub if p.strip())
     return expanded
 
@@ -167,26 +171,27 @@ def _resolve_blocked_by_targets(
         base = clean.rsplit("/", 1)[-1].lower()
         return base[:-3] if base.endswith(".md") else base
 
-    # 1. Explicit Markdown link targets and backticked filenames/stems matched strictly against known ticket stems
+    # 1. Resolve explicit Markdown links and backticked spans once, then mask them before bare scans
     for m in MD_LINK_TARGET_RE.finditer(raw_text):
         _add(by_stem.get(_stem_from_path_token(m.group(1))))
-    for m in BACKTICK_TOKEN_RE.finditer(raw_text):
+    masked = MD_LINK_TARGET_RE.sub(" ", raw_text)
+    for m in BACKTICK_TOKEN_RE.finditer(masked):
         _add(by_stem.get(_stem_from_path_token(m.group(1))))
+    masked = BACKTICK_TOKEN_RE.sub(" ", masked)
 
-    # 2. Bare exact known ticket stems appearing anywhere in the text (e.g. 01-slot-rule.md or 01-slot-rule)
+    # 2. Bare exact known ticket stems appearing outside links and code spans
     for stem, ticket in by_stem.items():
-        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(stem)}(?:\.md)?(?![A-Za-z0-9_-])", raw_text, re.IGNORECASE):
+        if re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(stem)}(?:\.md)?(?![A-Za-z0-9_.-])", masked, re.IGNORECASE):
             _add(ticket)
 
-    # 3. Leading numeric ticket references per top-level clause (after removing links and parenthetical prose)
-    for clause in _split_top_level_clauses(raw_text):
-        no_links = MD_LINK_TARGET_RE.sub(" ", clause)
-        no_parens = _strip_parentheticals(no_links).strip("`* ")
-        if not no_parens:
+    # 3. Leading numeric ticket references per top-level clause (links/code/parens already masked/stripped)
+    for clause in _split_top_level_clauses(masked):
+        clean_cl = clause.strip("`* ")
+        if not clean_cl:
             continue
-        if re.match(r"^(?:none|n/a|—|-)(?:\b|\s*$|[.(])", no_parens, re.IGNORECASE):
+        if re.match(r"^(?:none|n/a|—|-)(?:\b|\s*$|[.(])", clean_cl, re.IGNORECASE):
             continue
-        m_lead = CLAUSE_LEADING_REF_RE.match(no_parens)
+        m_lead = CLAUSE_LEADING_REF_RE.match(clean_cl)
         if m_lead:
             n = int(m_lead.group(1))
             if by_num_counts.get(n) == 1:
@@ -233,12 +238,20 @@ def parse_tickets(change_dir: Path) -> list[TicketInfo]:
 
             if collecting_blocked:
                 stripped = line.strip()
-                if (
-                    not stripped
-                    or stripped.startswith(("#", ">", "|"))
+                if not stripped:
+                    if blocked_parts:
+                        collecting_blocked = False
+                    else:
+                        # Allow a blank separator line before a bulleted dependency list when header value was empty
+                        continue
+                elif (
+                    stripped.startswith(("#", ">", "|"))
                     or ANY_CHECKBOX_RE.match(line)
                     or FIELD_START_RE.match(line)
                 ):
+                    collecting_blocked = False
+                elif not blocked_parts and not re.match(r"^[-*+]\s+", stripped):
+                    # After an empty `Blocked by:` + blank line, only consume a bulleted list (not ordinary prose)
                     collecting_blocked = False
                 else:
                     blocked_parts.append(stripped)
