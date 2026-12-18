@@ -19,7 +19,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SUPPORTED_RUNNERS = ("claude", "codex", "agy", "cursor", "pi")
 TAB_TYPES = ("ctrl", "work", "rev", "crew", "drive", "pair")
@@ -54,6 +54,7 @@ TRUST_DIALOG_RE = re.compile(
     re.IGNORECASE,
 )
 OSC_READY_RUNNERS = frozenset({"claude", "agy"})
+OSC_FG_NAMES = frozenset({"claude", "claude-code", "agy", "antigravity"})
 
 MODELS_TABLE = """\
 Canonical runners and model identifiers (docs/agents/agent-environment.md):
@@ -522,10 +523,15 @@ class HerdrBackend:
         wait: bool = False,
         timeout_ms: int | None = None,
         extra_fields: dict[str, Any] | None = None,
+        on_spawned: Callable[[dict[str, Any]], None] | None = None,
+        on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         extra = dict(extra_fields) if extra_fields else {}
         first_cmd = self._prompt_cmd(name, first_prompt, True, None) if first_prompt else None
         prompt_cmd = self._prompt_cmd(name, prompt, wait, timeout_ms) if prompt else None
+
+        if on_spawned is not None:
+            on_spawned({"host": "herdr", "workspace_id": ws, "tab_id": tab_id, "pane_id": pane_id})
 
         def _blocked_payload() -> dict[str, Any]:
             return {
@@ -572,6 +578,8 @@ class HerdrBackend:
                     return _blocked_payload()
                 raise BstackError(f"Command failed ({res.returncode}): {shlex.join(prompt_cmd)}\n{detail}")
             submitted = True
+            if on_submitted is not None:
+                on_submitted({"host": "herdr", "workspace_id": ws, "tab_id": tab_id, "pane_id": pane_id})
             end_state = self._parse_status(res.stdout)
 
         status = "launched"
@@ -611,6 +619,8 @@ class HerdrBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         dry_run: bool = False,
+        on_spawned: Callable[[dict[str, Any]], None] | None = None,
+        on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         del report_file
         ws = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
@@ -664,6 +674,8 @@ class HerdrBackend:
             prompt=prompt,
             wait=wait,
             timeout_ms=timeout_ms,
+            on_spawned=on_spawned,
+            on_submitted=on_submitted,
         )
 
     def open_coordinator(
@@ -927,16 +939,20 @@ class HerdrBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         workspace_id: str = "",
+        runner: str = "",
+        on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        del report_file, workspace_id
+        del report_file, workspace_id, runner
         self.ensure_available()
         cmd = self._prompt_cmd(target, text, wait, timeout_ms)
         res = _run(cmd, check=False)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout).strip()
             if "agent_blocked" in detail:
-                return {"host": "herdr", "target": target, "status": "blocked", "state": "blocked"}
+                return {"host": "herdr", "target": target, "status": "blocked", "state": "blocked", "submitted": False}
             raise BstackError(f"Command failed ({res.returncode}): {shlex.join(cmd)}\n{detail}")
+        if on_submitted is not None:
+            on_submitted({"host": "herdr", "target": target})
         st = self._parse_status(res.stdout) if wait else "sent"
         if wait and not st:
             st = "done"
@@ -945,6 +961,7 @@ class HerdrBackend:
             "target": target,
             "status": "blocked" if st == "blocked" else ("settled" if wait else "sent"),
             "state": st,
+            "submitted": True,
         }
 
     def wait(
@@ -956,8 +973,9 @@ class HerdrBackend:
         report_file: str = "",
         workspace_id: str = "",
         settle_debounce_s: float = 0.0,
+        runner: str = "",
     ) -> dict[str, Any]:
-        del report_file, workspace_id
+        del report_file, workspace_id, runner
         self.ensure_available()
 
         def _timeout_args(deadline: float | None) -> list[str]:
@@ -2529,8 +2547,12 @@ class RexBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         extra_fields: dict[str, Any] | None = None,
+        on_spawned: Callable[[dict[str, Any]], None] | None = None,
+        on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         extra = dict(extra_fields) if extra_fields else {}
+        if on_spawned is not None:
+            on_spawned({"host": "rex", "workspace_id": session_id, "tab_id": window_id, "pane_id": block_id})
         ready_state, ready_detail = self._wait_for_startup(block_id, session_id, runner)
         if ready_state == "blocked":
             return {
@@ -2595,6 +2617,8 @@ class RexBackend:
                 wait=wait,
                 timeout_ms=timeout_ms,
                 report_file=report_file,
+                runner=runner,
+                on_submitted=on_submitted,
             )
             submitted = bool(res.get("submitted", False))
             if res.get("status") == "blocked" or res.get("state") == "blocked":
@@ -2642,6 +2666,8 @@ class RexBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         dry_run: bool = False,
+        on_spawned: Callable[[dict[str, Any]], None] | None = None,
+        on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         session_id = workspace_id or self.env.get("REX_BLOCK", "")
         win_cmd = [
@@ -2700,6 +2726,8 @@ class RexBackend:
             wait=wait,
             timeout_ms=timeout_ms,
             report_file=report_file,
+            on_spawned=on_spawned,
+            on_submitted=on_submitted,
         )
 
     def open_coordinator(
@@ -2925,11 +2953,14 @@ class RexBackend:
                     })
         return items
 
+    def _has_trust_dialog(self, block_id: str, session_id: str = "") -> bool:
+        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)))
+
     def _is_blocked(self, block_id: str, session_id: str = "") -> bool:
         ps = self._block_program_status(block_id, session_id)
         if ps and str(ps.get("state") or "") == "blocked":
             return True
-        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)))
+        return self._has_trust_dialog(block_id, session_id)
 
     def _send_to_block(
         self,
@@ -2940,6 +2971,8 @@ class RexBackend:
         wait: bool = False,
         timeout_ms: int | None = None,
         report_file: str = "",
+        runner: str = "",
+        on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if self._is_blocked(block_id, session_id):
             return {
@@ -2961,14 +2994,16 @@ class RexBackend:
                     "submitted": False,
                     "note": "Target pane became blocked before Enter; approve the dialog directly in Rex.",
                 }
+            if on_submitted is not None:
+                on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
             return {"host": "rex", "target": block_id, "status": "sent", "submitted": True}
 
         # Subscribe FIRST, then re-verify not blocked on snapshot + dialog before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
             before_ps = self._block_program_status(block_id, session_id)
-            if (before_ps and str(before_ps.get("state") or "") == "blocked") or TRUST_DIALOG_RE.search(
-                self._capture_dialog_tail(block_id, session_id)
+            if (before_ps and str(before_ps.get("state") or "") == "blocked") or self._has_trust_dialog(
+                block_id, session_id
             ):
                 return {
                     "host": "rex",
@@ -2988,6 +3023,8 @@ class RexBackend:
                     "submitted": False,
                     "note": "Target pane became blocked before Enter; approve the dialog directly in Rex.",
                 }
+            if on_submitted is not None:
+                on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
             res = self._wait_on_stream(
                 stream=stream,
                 block_id=block_id,
@@ -2996,6 +3033,7 @@ class RexBackend:
                 timeout_ms=timeout_ms,
                 report_file=report_file,
                 ignore_updated_at=before_updated,
+                runner=runner,
             )
             st = str(res["state"])
             return {
@@ -3017,6 +3055,8 @@ class RexBackend:
         timeout_ms: int | None = None,
         report_file: str = "",
         workspace_id: str = "",
+        runner: str = "",
+        on_submitted: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
@@ -3027,6 +3067,8 @@ class RexBackend:
             wait=wait,
             timeout_ms=timeout_ms,
             report_file=report_file,
+            runner=runner,
+            on_submitted=on_submitted,
         )
 
     def wait(
@@ -3038,6 +3080,7 @@ class RexBackend:
         report_file: str = "",
         workspace_id: str = "",
         settle_debounce_s: float = 0.0,
+        runner: str = "",
     ) -> dict[str, Any]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
@@ -3053,6 +3096,7 @@ class RexBackend:
                 timeout_ms=timeout_ms,
                 report_file=report_file,
                 settle_debounce_s=settle_debounce_s,
+                runner=runner,
             )
         finally:
             stream.close()
@@ -3068,6 +3112,7 @@ class RexBackend:
         report_file: str = "",
         ignore_updated_at: str = "",
         settle_debounce_s: float = 0.0,
+        runner: str = "",
     ) -> dict[str, Any]:
         valid = ("settled", "working", "idle", "done", "blocked", "working-then-settled")
         if until not in valid:
@@ -3079,6 +3124,8 @@ class RexBackend:
         pending_settled_state: str | None = None
         pending_settled_since: float | None = None
         use_debounce = settle_debounce_s > 0 and until in ("settled", "working-then-settled")
+        dialog_blocked_pending = False
+        paste_seen_at: float | None = None
 
         cur_snap = self._block_program_status(block_id, session_id)
         if cur_snap:
@@ -3088,21 +3135,30 @@ class RexBackend:
                 last_osc_state = cur_state
             is_fresh = (not ignore_updated_at) or (cur_upd and cur_upd != ignore_updated_at)
             if is_fresh:
-                if phase == "working" and cur_state == "working":
-                    if until == "working":
-                        return {"host": "rex", "target": block_id, "state": "working"}
-                    phase = "settled"
+                if phase == "working":
+                    if cur_state == "working":
+                        if until == "working":
+                            return {"host": "rex", "target": block_id, "state": "working"}
+                        phase = "settled"
+                    elif until == "working-then-settled" and cur_state in IMMEDIATE_SETTLED_STATES:
+                        return {"host": "rex", "target": block_id, "state": cur_state}
                 elif phase == "settled" and cur_state in SETTLED_STATES and until != "working-then-settled":
+                    if cur_state in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                        return {"host": "rex", "target": block_id, "state": "blocked"}
                     if not use_debounce or cur_state in IMMEDIATE_SETTLED_STATES:
                         return {"host": "rex", "target": block_id, "state": cur_state}
                     pending_settled_state = cur_state
                     pending_settled_since = time.monotonic()
                 elif phase == cur_state:
-                    return {"host": "rex", "target": block_id, "state": cur_state}
+                    if cur_state in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                        dialog_blocked_pending = True
+                    else:
+                        return {"host": "rex", "target": block_id, "state": cur_state}
 
         report_path = Path(report_file) if report_file else None
         last_report_sig: tuple[int, int] | None = None
         report_stable_since: float | None = None
+        first_poll = True
 
         while True:
             now = time.monotonic()
@@ -3116,10 +3172,14 @@ class RexBackend:
                         last_osc_state = "working"
                     else:
                         final_st = cur_st if cur_st in SETTLED_STATES else pending_settled_state
+                        if final_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                            return {"host": "rex", "target": block_id, "state": "blocked"}
                         return {"host": "rex", "target": block_id, "state": final_st}
 
             if deadline is not None and now >= deadline:
                 if pending_settled_state is not None:
+                    if pending_settled_state in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                        return {"host": "rex", "target": block_id, "state": "blocked"}
                     return {"host": "rex", "target": block_id, "state": pending_settled_state}
                 raise BstackError(f"Timed out waiting for Rex block '{block_id}' ({until})")
 
@@ -3127,6 +3187,12 @@ class RexBackend:
             if pending_settled_since is not None:
                 rem_deb = max(0.02, settle_debounce_s - (now - pending_settled_since))
                 poll_s = min(poll_s, rem_deb)
+            if dialog_blocked_pending or (phase == "idle" and last_osc_state is None):
+                poll_s = min(poll_s, 0.0 if first_poll else 0.2)
+                if paste_seen_at is not None:
+                    rem_paste = max(0.02, self.paste_settle_s - (now - paste_seen_at))
+                    poll_s = min(poll_s, rem_paste)
+            first_poll = False
             ev = stream.next_event(poll_s)
 
             if ev is not None:
@@ -3146,17 +3212,26 @@ class RexBackend:
                                 if until == "working":
                                     return {"host": "rex", "target": block_id, "state": "working"}
                                 phase = "settled"
+                            elif until == "working-then-settled" and st in IMMEDIATE_SETTLED_STATES:
+                                return {"host": "rex", "target": block_id, "state": st}
                         elif phase == "settled":
                             if st == "working":
                                 pending_settled_state = None
                                 pending_settled_since = None
                             elif st in SETTLED_STATES:
+                                if st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                                    return {"host": "rex", "target": block_id, "state": "blocked"}
                                 if not use_debounce or st in IMMEDIATE_SETTLED_STATES:
                                     return {"host": "rex", "target": block_id, "state": st}
                                 pending_settled_state = st
                                 pending_settled_since = time.monotonic()
                         elif st == phase:
-                            return {"host": "rex", "target": block_id, "state": st}
+                            if st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                                dialog_blocked_pending = True
+                            else:
+                                return {"host": "rex", "target": block_id, "state": st}
+                        elif phase in ("idle", "done") and st and st != phase:
+                            dialog_blocked_pending = False
                     elif ev_name == "child_exited":
                         return {"host": "rex", "target": block_id, "state": "exited"}
 
@@ -3176,21 +3251,25 @@ class RexBackend:
                         raise BstackError(
                             f"Rex event stream ended while block '{block_id}' resumed working{detail}"
                         )
-                    return {
-                        "host": "rex",
-                        "target": block_id,
-                        "state": cur_st if cur_st in SETTLED_STATES else pending_settled_state,
-                    }
+                    final_st = cur_st if cur_st in SETTLED_STATES else pending_settled_state
+                    if final_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                        return {"host": "rex", "target": block_id, "state": "blocked"}
+                    return {"host": "rex", "target": block_id, "state": final_st}
                 cur = self._block_program_status(block_id, session_id)
                 if cur:
                     cur_st = str(cur.get("state") or "")
                     cur_upd = str(cur.get("updated_at") or "")
                     is_fresh = (not ignore_updated_at) or (cur_upd and cur_upd != ignore_updated_at)
                     if is_fresh:
+                        if phase == "working" and until == "working-then-settled" and cur_st in IMMEDIATE_SETTLED_STATES:
+                            return {"host": "rex", "target": block_id, "state": cur_st}
                         if phase == "settled" and cur_st in SETTLED_STATES:
+                            if cur_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
+                                return {"host": "rex", "target": block_id, "state": "blocked"}
                             return {"host": "rex", "target": block_id, "state": cur_st}
                         if phase == cur_st:
-                            return {"host": "rex", "target": block_id, "state": cur_st}
+                            if not (cur_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id)):
+                                return {"host": "rex", "target": block_id, "state": cur_st}
                 if (
                     report_path
                     and phase in ("settled", "done")
@@ -3198,10 +3277,45 @@ class RexBackend:
                     and report_path.is_file()
                     and report_path.stat().st_size > 0
                 ):
+                    if self._has_trust_dialog(block_id, session_id):
+                        return {"host": "rex", "target": block_id, "state": "blocked"}
                     return {"host": "rex", "target": block_id, "state": "done"}
                 err = stream.stderr_text()
                 detail = f": {err}" if err else ""
                 raise BstackError(f"Rex event stream ended before block '{block_id}' reached '{until}'{detail}")
+
+            # Re-check trust dialog clearance for OSC runners that stayed idle/done across dialog approval
+            if dialog_blocked_pending and phase in ("idle", "done"):
+                if not self._has_trust_dialog(block_id, session_id):
+                    cur = self._block_program_status(block_id, session_id)
+                    cur_st = str(cur.get("state") or "") if cur else ""
+                    if cur_st == phase:
+                        return {"host": "rex", "target": block_id, "state": cur_st}
+                    if cur_st:
+                        last_osc_state = cur_st
+                    dialog_blocked_pending = False
+
+            # Non-OSC-7501 runner readiness fallback (e.g. codex, cursor, pi): trust-dialog-gone + bracketed_paste
+            if phase == "idle" and last_osc_state is None:
+                proc = self._block_process(block_id, session_id)
+                if proc.get("last_exit") is not None:
+                    return {"host": "rex", "target": block_id, "state": "exited"}
+                fg = str((proc.get("foreground") or {}).get("name") or "").strip().lower()
+                is_osc_runner = (runner in OSC_READY_RUNNERS) if runner else (fg in OSC_FG_NAMES)
+                if not is_osc_runner:
+                    cap = self._capture_dialog_tail(block_id, session_id)
+                    if TRUST_DIALOG_RE.search(cap):
+                        paste_seen_at = None
+                    elif self._block_bracketed_paste(block_id, session_id) and cap.strip():
+                        now_p = time.monotonic()
+                        if paste_seen_at is None:
+                            paste_seen_at = now_p
+                            if self.paste_settle_s <= 0:
+                                return {"host": "rex", "target": block_id, "state": "idle"}
+                        elif (now_p - paste_seen_at) >= self.paste_settle_s:
+                            return {"host": "rex", "target": block_id, "state": "idle"}
+                    else:
+                        paste_seen_at = None
 
             # Report-file fallback ONLY when block has never emitted OSC 7501 or is not actively working
             if report_path and phase in ("settled", "done") and last_osc_state != "working":
@@ -3214,6 +3328,8 @@ class RexBackend:
                                 report_stable_since is not None
                                 and (time.monotonic() - report_stable_since) >= self.report_settle_s
                             ):
+                                if self._has_trust_dialog(block_id, session_id):
+                                    return {"host": "rex", "target": block_id, "state": "blocked"}
                                 return {"host": "rex", "target": block_id, "state": "done"}
                         else:
                             last_report_sig = sig

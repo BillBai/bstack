@@ -41,16 +41,35 @@ def make_mock_rex(
     per_block_proc = block_processes or {}
     per_block_cap = block_captures or {}
     script = f"""#!/usr/bin/env python3
-import json, sys, time
+import json, re, sys, time
 from pathlib import Path
 
 log_file = Path({str(log_file)!r})
+created_file = Path(str(log_file) + ".created.json")
 args = sys.argv[1:]
 with log_file.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\\n")
 
 def _flag_val(flag: str) -> str:
     return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else ""
+
+def _write_report_file(report_str: str) -> None:
+    rp = Path(report_str)
+    prompt_p = rp.parent / "prompt.md"
+    run_id = ""
+    if prompt_p.is_file():
+        m = re.search(r"Review run ID:\\s*`([^`]+)`", prompt_p.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            run_id = m.group(1)
+    if run_id:
+        rp.write_text(
+            "## Blockers\\n\\nNone.\\n\\n## Suggestions & Alternatives\\n\\nNone.\\n\\n"
+            f"## Review Metadata\\n- review_run_id: {{run_id}}\\n- review_status: complete\\n"
+            "- covered_scope: all changed files\\n- uncovered_scope: none\\n",
+            encoding="utf-8",
+        )
+    else:
+        rp.write_text("## Blockers\\n\\nNone.\\n", encoding="utf-8")
 
 if args[:2] == ["whoami", "--json"]:
     print(json.dumps({{
@@ -62,14 +81,45 @@ if args[:2] == ["whoami", "--json"]:
     sys.exit(0)
 
 if args[:2] == ["window", "new"]:
+    # Record newly created window so subsequent window ls / close sees block:b2 -> window:w2
+    win_label = ""
+    i = 2
+    while i < len(args):
+        if args[i] in ("-s", "-c"):
+            i += 2
+            continue
+        if args[i] == "--":
+            break
+        if not args[i].startswith("-"):
+            win_label = args[i]
+            break
+        i += 1
+    created = [{{"window_id": "window:w2", "label": win_label or "rev:mock", "focused_block_id": "block:b2", "layers": [{{"blocks": [{{"block_id": "block:b2", "label": ""}}]}}]}}]
+    created_file.write_text(json.dumps(created), encoding="utf-8")
     print(json.dumps({{"window_id": "window:w2", "block_ids": ["block:b2"]}}))
     sys.exit(0)
 
 if args[:2] == ["window", "ls"]:
-    print(json.dumps({{"session_id": "session:s1", "windows": {wins!r}}}))
+    all_wins = list({wins!r})
+    if created_file.is_file():
+        existing_ids = {{w.get("window_id") for w in all_wins if isinstance(w, dict)}}
+        for cw in json.loads(created_file.read_text(encoding="utf-8")):
+            if cw.get("window_id") not in existing_ids:
+                all_wins.append(cw)
+    print(json.dumps({{"session_id": "session:s1", "windows": all_wins}}))
     sys.exit(0)
 
 if args[:2] == ["block", "rename"]:
+    if created_file.is_file() and len(args) >= 2:
+        new_lbl = args[-1]
+        bid_arg = args[-2]
+        cw_list = json.loads(created_file.read_text(encoding="utf-8"))
+        for cw in cw_list:
+            for ly in cw.get("layers") or []:
+                for blk in ly.get("blocks") or []:
+                    if blk.get("block_id") == bid_arg:
+                        blk["label"] = new_lbl
+        created_file.write_text(json.dumps(cw_list), encoding="utf-8")
     sys.exit(0)
 
 if args[:2] == ["block", "call"]:
@@ -128,7 +178,7 @@ if args[:1] == ["events"]:
         sys.exit(0)
     if {emit_osc!r}:
         if report:
-            Path(report).write_text("## Blockers\\n\\nNone.\\n", encoding="utf-8")
+            _write_report_file(report)
         # Write both working and done in a single burst without closing (proves B1 fix)
         burst = ""
         for st, ts in [("working", "t1"), ("done", "t2")]:
@@ -153,7 +203,7 @@ if args[:1] == ["events"]:
             time.sleep(5)
     else:
         if report:
-            Path(report).write_text("## Blockers\\n\\nNone.\\n", encoding="utf-8")
+            _write_report_file(report)
         time.sleep(0.4)
     sys.exit(0)
 
@@ -2282,6 +2332,172 @@ class TestBstackHost(unittest.TestCase):
                 self.run_host(["pair", "open", "work-foo", "--cwd", str(tmp_path), "--runner", "agy", "--ratio", "35", "--dry-run", "--json"], env_h).stdout
             )
             self.assertIn("--ratio 0.65", r_h35["planned_commands"][0])
+
+    def test_rex_wait_working_then_settled_immediate_on_blocked_error_exited(self) -> None:
+        """Regression test for _wait_on_stream: working-then-settled wakes immediately on blocked/error/exited."""
+        cases = [
+            # (initial_state, events_list, expected_state, expected_rc)
+            ("blocked", [], "blocked", 2),
+            ("error", [], "error", 0),
+            ("exited", [], "exited", 0),
+            ("idle", [("blocked", "t1")], "blocked", 2),
+            ("idle", [("error", "t1")], "error", 0),
+            ("idle", [("exited", "t1")], "exited", 0),
+            ("idle", [("working", "t1"), ("blocked", "t2")], "blocked", 2),
+            ("working", [("error", "t2")], "error", 0),
+        ]
+        for idx, (init_state, ev_seq, exp_state, exp_rc) in enumerate(cases):
+            with self.subTest(case=idx, init_state=init_state, ev_seq=ev_seq):
+                with tempfile.TemporaryDirectory() as tmp:
+                    mock_rex = Path(tmp) / "mock-rex"
+                    mock_rex.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import json, sys, time\n"
+                        "args = sys.argv[1:]\n"
+                        "if args[:2] == ['window', 'ls']:\n"
+                        "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', "
+                        "'label': 'work:foo', 'focused_block_id': 'block:b2', "
+                        "'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'work-foo'}]}]}]}))\n"
+                        "    sys.exit(0)\n"
+                        "if args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                        f"    print(json.dumps({{'records': [{{'state': {init_state!r}, 'app': 'claude', 'updated_at': 't0'}}]}}))\n"
+                        "    sys.exit(0)\n"
+                        "if args[:1] == ['capture']:\n"
+                        "    print('ready prompt')\n"
+                        "    sys.exit(0)\n"
+                        "if args[:1] == ['events']:\n"
+                        f"    for st, upd in {ev_seq!r}:\n"
+                        "        time.sleep(0.03)\n"
+                        "        sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                        "            'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed',\n"
+                        "            'payload': {'record': {'state': st, 'updated_at': upd}}}}}}) + '\\n')\n"
+                        "        sys.stdout.flush()\n"
+                        "    time.sleep(3.0)\n"
+                        "    sys.exit(0)\n"
+                        "sys.exit(0)\n",
+                        encoding="utf-8",
+                    )
+                    mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+                    env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex)}
+                    res = self.run_host(
+                        ["wait", "work-foo", "--until", "working-then-settled", "--settle-debounce", "45", "--timeout", "1500", "--json"],
+                        env,
+                    )
+                    self.assertEqual(res.returncode, exp_rc, res.stdout + res.stderr)
+                    self.assertEqual(json.loads(res.stdout)["state"], exp_state)
+
+    def test_rex_wait_trust_dialog_blocks_false_idle_and_non_osc_bracketed_paste_ready(self) -> None:
+        """Regression test for _wait_on_stream: trust dialog guard and non-OSC bracketed_paste readiness."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cap_file = tmp_path / "capture.txt"
+            fg_file = tmp_path / "fg.txt"
+            osc_file = tmp_path / "osc.txt"
+            paste_file = tmp_path / "paste.txt"
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"cap_file = Path({str(cap_file)!r})\n"
+                f"fg_file = Path({str(fg_file)!r})\n"
+                f"osc_file = Path({str(osc_file)!r})\n"
+                f"paste_file = Path({str(paste_file)!r})\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', "
+                "'label': 'work:foo', 'focused_block_id': 'block:b2', "
+                "'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'work-foo'}]}]}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    if m == 'program_status':\n"
+                "        st = osc_file.read_text(encoding='utf-8').strip()\n"
+                "        recs = [{'state': st, 'app': fg_file.read_text(encoding='utf-8').strip(), 'updated_at': 't0'}] if st else []\n"
+                "        print(json.dumps({'records': recs}))\n"
+                "    elif m == 'process':\n"
+                "        fg = fg_file.read_text(encoding='utf-8').strip()\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': fg, 'pid': 123}}))\n"
+                "    elif m == 'modes':\n"
+                "        is_set = paste_file.read_text(encoding='utf-8').strip() == '1'\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': is_set}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    print(cap_file.read_text(encoding='utf-8'))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['events']:\n"
+                "    time.sleep(3.0)\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0.05",
+            }
+
+            trust_txt = "Do you trust the files in this folder?\nYes, proceed\n"
+            ready_txt = "ready prompt >\n"
+
+            # 1. OSC runner showing program_status=idle while trust dialog is on screen must NOT false-return idle
+            osc_file.write_text("idle", encoding="utf-8")
+            fg_file.write_text("claude", encoding="utf-8")
+            paste_file.write_text("1", encoding="utf-8")
+            cap_file.write_text(trust_txt, encoding="utf-8")
+
+            r_block_idle = self.run_host(["wait", "work-foo", "--until", "idle", "--timeout", "250"], env)
+            self.assertNotEqual(r_block_idle.returncode, 0, "Should time out instead of returning false idle on trust dialog")
+
+            # 2. Same state with --until settled returns blocked (exit 2) immediately
+            r_settled_blk = self.run_host(["wait", "work-foo", "--until", "settled", "--timeout", "1000", "--json"], env)
+            self.assertEqual(r_settled_blk.returncode, 2, r_settled_blk.stdout + r_settled_blk.stderr)
+            self.assertEqual(json.loads(r_settled_blk.stdout)["state"], "blocked")
+
+            # 3. Once trust dialog clears on OSC runner (still idle, no new OSC event), --until idle returns idle
+            import threading
+            def _clear_later(delay: float) -> None:
+                import time as _t
+                _t.sleep(delay)
+                cap_file.write_text(ready_txt, encoding="utf-8")
+
+            t = threading.Thread(target=_clear_later, args=(0.12,), daemon=True)
+            t.start()
+            r_osc_ok = self.run_host(["wait", "work-foo", "--until", "idle", "--timeout", "2000", "--json"], env)
+            t.join(timeout=1.0)
+            self.assertEqual(r_osc_ok.returncode, 0, r_osc_ok.stdout + r_osc_ok.stderr)
+            self.assertEqual(json.loads(r_osc_ok.stdout)["state"], "idle")
+
+            # 4. Non-OSC runner (codex, no program_status): waits while trust dialog visible, then ready via bracketed_paste
+            osc_file.write_text("", encoding="utf-8")
+            fg_file.write_text("codex", encoding="utf-8")
+            paste_file.write_text("1", encoding="utf-8")
+            cap_file.write_text(trust_txt, encoding="utf-8")
+
+            r_codex_still_blocked = self.run_host(["wait", "work-foo", "--until", "idle", "--timeout", "250"], env)
+            self.assertNotEqual(r_codex_still_blocked.returncode, 0)
+
+            t2 = threading.Thread(target=_clear_later, args=(0.12,), daemon=True)
+            t2.start()
+            r_codex_ready = self.run_host(["wait", "work-foo", "--until", "idle", "--timeout", "2000", "--json"], env)
+            t2.join(timeout=1.0)
+            self.assertEqual(r_codex_ready.returncode, 0, r_codex_ready.stdout + r_codex_ready.stderr)
+            self.assertEqual(json.loads(r_codex_ready.stdout)["state"], "idle")
+
+            # 5. Non-OSC runner (cursor) does NOT report ready while bracketed_paste is False
+            fg_file.write_text("cursor", encoding="utf-8")
+            paste_file.write_text("0", encoding="utf-8")
+            cap_file.write_text(ready_txt, encoding="utf-8")
+            r_cursor_not_ready = self.run_host(["wait", "work-foo", "--until", "idle", "--timeout", "250"], env)
+            self.assertNotEqual(r_cursor_not_ready.returncode, 0)
+
+            # 6. OSC runner (claude) with empty OSC records does NOT trigger non-OSC bracketed_paste fallback
+            fg_file.write_text("claude", encoding="utf-8")
+            paste_file.write_text("1", encoding="utf-8")
+            cap_file.write_text(ready_txt, encoding="utf-8")
+            r_claude_no_osc = self.run_host(["wait", "work-foo", "--until", "idle", "--timeout", "250"], env)
+            self.assertNotEqual(r_claude_no_osc.returncode, 0)
 
 
 if __name__ == "__main__":
