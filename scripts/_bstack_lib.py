@@ -788,10 +788,11 @@ class HerdrBackend:
         strict_cross_type_check: bool = False,
     ) -> dict[str, Any]:
         extra = dict(extra_fields) if extra_fields else {}
-        first_cmd = self._prompt_cmd(name, first_prompt, True, None) if first_prompt else None
+        prompt_target = pane_id if strict_cross_type_check else name
+        first_cmd = self._prompt_cmd(prompt_target, first_prompt, True, timeout_ms) if first_prompt else None
         split_submit_wait = bool(prompt and wait and on_submitted is not None and not prefer_native_wait)
         prompt_cmd = (
-            self._prompt_cmd(name, prompt, False if split_submit_wait else wait, None if split_submit_wait else timeout_ms)
+            self._prompt_cmd(prompt_target, prompt, False if split_submit_wait else wait, None if split_submit_wait else timeout_ms)
             if prompt
             else None
         )
@@ -837,17 +838,16 @@ class HerdrBackend:
                 return _blocked_payload(prompt_stage="startup", delivery_stage="startup")
             raise BstackError(f"Herdr agent start failed ({start_res.returncode}): {detail}")
 
-        if strict_cross_type_check:
-            self._verify_herdr_unique_owner_before_delivery(
-                workspace_id=ws,
-                tab_id=tab_id,
-                pane_id=pane_id,
-                clean_tab=label,
-                clean_name=name,
-            )
-
         first_prompt_submitted = False
         if first_cmd:
+            if strict_cross_type_check:
+                self._verify_herdr_unique_owner_before_delivery(
+                    workspace_id=ws,
+                    tab_id=tab_id,
+                    pane_id=pane_id,
+                    clean_tab=label,
+                    clean_name=name,
+                )
             f_res = _run(first_cmd, check=False)
             if f_res.returncode != 0:
                 detail = (f_res.stderr or f_res.stdout).strip()
@@ -870,17 +870,24 @@ class HerdrBackend:
                     submitted_flag=False,
                     first_prompt_submitted_flag=True,
                 )
-            if f_st and f_st not in ("idle", "done"):
+            if f_st not in ("idle", "done"):
                 raise BstackError(
-                    f"Herdr first prompt ended in unexpected state '{f_st}' in fresh tab '{label}' "
+                    f"Herdr first prompt ended in unexpected state '{f_st or 'unknown'}' in fresh tab '{label}' "
                     f"({tab_id}/{pane_id}); first_prompt_submitted=true, boot prompt withheld (submitted=false)."
                 )
 
         end_state = ""
         submitted = False
         if prompt_cmd:
+            if strict_cross_type_check:
+                self._verify_herdr_unique_owner_before_delivery(
+                    workspace_id=ws,
+                    tab_id=tab_id,
+                    pane_id=pane_id,
+                    clean_tab=label,
+                    clean_name=name,
+                )
             initial_report_sig = self._report_sig(report_file)
-            deadline = (time.monotonic() + timeout_ms / 1000.0) if (split_submit_wait and timeout_ms is not None) else None
             res = _run(prompt_cmd, check=False)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout).strip()
@@ -901,8 +908,9 @@ class HerdrBackend:
             if on_submitted is not None:
                 on_submitted({"host": "herdr", "workspace_id": ws, "tab_id": tab_id, "pane_id": pane_id})
             if split_submit_wait:
+                deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
                 end_state = self._wait_after_submit(
-                    target=name,
+                    target=prompt_target,
                     deadline=deadline,
                     report_file=report_file,
                     initial_report_sig=initial_report_sig,
@@ -913,6 +921,14 @@ class HerdrBackend:
                     raise BstackError(
                         f"Herdr prompt wait returned unresolved state '{end_state or 'unknown'}' after submission."
                     )
+        elif strict_cross_type_check:
+            self._verify_herdr_unique_owner_before_delivery(
+                workspace_id=ws,
+                tab_id=tab_id,
+                pane_id=pane_id,
+                clean_tab=label,
+                clean_name=name,
+            )
 
         if end_state == "blocked":
             return _blocked_payload(
@@ -973,7 +989,7 @@ class HerdrBackend:
             "--no-focus",
         ]
         prompt_cmd = self._prompt_cmd(name, prompt, wait, timeout_ms) if prompt else None
-        first_cmd = self._prompt_cmd(name, first_prompt, True, None) if first_prompt else None
+        first_cmd = self._prompt_cmd(name, first_prompt, True, timeout_ms) if first_prompt else None
 
         if dry_run:
             planned = [
@@ -1803,6 +1819,11 @@ class HerdrBackend:
                     f"Pre-create Herdr inventory missing expected retired pane '{expected_retired_pane_id}' "
                     f"('{expected_retired_name}'); withholding tab create."
                 )
+            if expected_retired_tab_id and str(ret_pane.get("tab_id") or "") != expected_retired_tab_id:
+                raise BstackError(
+                    f"Pre-create Herdr inventory shows retired pane '{expected_retired_pane_id}' moved out of "
+                    f"tab '{expected_retired_tab_id}'; withholding tab create."
+                )
             if has_registered_agent:
                 ret_ag = next((a for a in all_agents if str(a.get("pane_id") or "") == expected_retired_pane_id), None)
                 if ret_ag is None or (expected_retired_name and str(ret_ag.get("name") or "").strip() != expected_retired_name):
@@ -2442,7 +2463,7 @@ class HerdrBackend:
         report_file: str = "",
         initial_report_sig: tuple[int, int] | None = None,
     ) -> str:
-        """Wait for a submitted Herdr prompt using only supported CLI states and turn-start evidence (B05-H)."""
+        """Wait for a submitted Herdr prompt using only supported CLI states and turn-start / fresh-report evidence (B05-H)."""
         def _rem_ms() -> int | None:
             if deadline is None:
                 return None
@@ -2459,45 +2480,67 @@ class HerdrBackend:
                 return False
             return initial_report_sig is None or sig != initial_report_sig
 
-        if _has_fresh_report():
-            res = self.wait(target=target, until="settled", timeout_ms=_rem_ms())
-            st = str(res.get("state") or "")
-            if st in ("idle", "done", "blocked"):
-                return st
-            raise BstackError(f"Herdr wait returned unresolved state '{st or 'unknown'}' for '{target}'.")
-
-        rem = _rem_ms()
-        t_args = ["--timeout", str(rem)] if rem is not None else []
-        w_res = _run(
-            [self.bin, "agent", "wait", target, "--until", "working", "--until", "blocked", *t_args],
-            check=False,
-        )
-        if w_res.returncode != 0:
-            if _has_fresh_report():
+        def _settle_after_fresh_report() -> str:
+            if deadline is None or (deadline - time.monotonic()) > 0.01:
                 res = self.wait(target=target, until="settled", timeout_ms=_rem_ms())
                 st = str(res.get("state") or "")
                 if st in ("idle", "done", "blocked"):
                     return st
+                raise BstackError(f"Herdr wait returned unresolved state '{st or 'unknown'}' for '{target}'.")
+            g_res = _run([self.bin, "agent", "get", target], check=False)
+            if g_res.returncode == 0 and g_res.stdout.strip():
+                g_st = self._parse_status(g_res.stdout)
+                if g_st in ("idle", "done", "blocked"):
+                    return g_st
+                raise BstackError(
+                    f"Timed out waiting for Herdr agent '{target}' to settle (last state: '{g_st or 'unknown'}')."
+                )
+            raise BstackError(f"Timed out waiting for Herdr agent '{target}' (settled)")
+
+        if _has_fresh_report():
+            return _settle_after_fresh_report()
+
+        while True:
+            rem = _rem_ms()
+            if report_file:
+                slice_ms = min(rem, 250) if rem is not None else 250
+                t_args = ["--timeout", str(max(1, slice_ms))]
+            else:
+                slice_ms = rem
+                t_args = ["--timeout", str(rem)] if rem is not None else []
+            t0 = time.monotonic()
+            w_res = _run(
+                [self.bin, "agent", "wait", target, "--until", "working", "--until", "blocked", *t_args],
+                check=False,
+            )
+            if w_res.returncode == 0:
+                w_st = self._parse_status(w_res.stdout)
+                if w_st in IMMEDIATE_SETTLED_STATES:
+                    return w_st
+                if w_st == "working":
+                    res2 = self.wait(target=target, until="settled", timeout_ms=_rem_ms())
+                    st2 = str(res2.get("state") or "")
+                    if st2 in ("idle", "done", "blocked"):
+                        return st2
+                    raise BstackError(f"Herdr wait returned unresolved state '{st2 or 'unknown'}' for '{target}'.")
+                raise BstackError(
+                    f"Herdr wait for turn start returned unexpected state '{w_st or 'unknown'}' for '{target}'."
+                )
+
             detail = (w_res.stderr or w_res.stdout).strip()
-            if self._is_herdr_wait_timeout(w_res):
+            if not self._is_herdr_wait_timeout(w_res):
+                raise BstackError(f"Herdr wait failed for '{target}' ({w_res.returncode}): {detail}")
+            if _has_fresh_report():
+                return _settle_after_fresh_report()
+            if not report_file or (deadline is not None and time.monotonic() >= deadline):
                 raise BstackError(
                     f"Timed out waiting for Herdr agent '{target}' to start working after submission: {detail}"
                 )
-            raise BstackError(f"Herdr wait failed for '{target}' ({w_res.returncode}): {detail}")
-        w_st = self._parse_status(w_res.stdout)
-        if w_st in IMMEDIATE_SETTLED_STATES:
-            return w_st
-        if w_st == "working":
-            res2 = self.wait(target=target, until="settled", timeout_ms=_rem_ms())
-            st2 = str(res2.get("state") or "")
-            if st2 in ("idle", "done", "blocked"):
-                return st2
-            raise BstackError(f"Herdr wait returned unresolved state '{st2 or 'unknown'}' for '{target}'.")
-        if w_st == "done" and report_file:
-            return "done"
-        raise BstackError(
-            f"Herdr wait for turn start returned unexpected state '{w_st or 'unknown'}' for '{target}'."
-        )
+            elapsed = time.monotonic() - t0
+            if slice_ms is not None and elapsed < (slice_ms / 2000.0):
+                nap = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
+                if nap > 0:
+                    time.sleep(nap)
 
     def send(
         self,
@@ -2543,7 +2586,6 @@ class HerdrBackend:
                 )
         initial_report_sig = self._report_sig(report_file)
         split_submit_wait = bool(wait and on_submitted is not None)
-        deadline = (time.monotonic() + timeout_ms / 1000.0) if (split_submit_wait and timeout_ms is not None) else None
         cmd = self._prompt_cmd(target, text, False if split_submit_wait else wait, None if split_submit_wait else timeout_ms)
         res = _run(cmd, check=False)
         if res.returncode != 0:
@@ -2555,6 +2597,7 @@ class HerdrBackend:
         if on_submitted is not None:
             on_submitted({"host": "herdr", "target": target})
         if split_submit_wait:
+            deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
             st = self._wait_after_submit(
                 target=target,
                 deadline=deadline,
@@ -4394,6 +4437,7 @@ class RexBackend:
         on_spawned: Callable[[dict[str, Any]], None] | None = None,
         on_first_prompt_submitted: Callable[[dict[str, Any]], None] | None = None,
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
+        strict_cross_type_check: bool = False,
     ) -> dict[str, Any]:
         extra = dict(extra_fields) if extra_fields else {}
         if on_spawned is not None:
@@ -4425,7 +4469,13 @@ class RexBackend:
 
         first_prompt_submitted = False
         if first_prompt:
-            fp_wait = runner in OSC_READY_RUNNERS or self._block_program_status(block_id, session_id) is not None
+            if strict_cross_type_check:
+                self._verify_rex_unique_owner_before_delivery(session_id, window_id, block_id, label, name)
+            fp_wait = (
+                strict_cross_type_check
+                or runner in OSC_READY_RUNNERS
+                or self._block_program_status(block_id, session_id) is not None
+            )
             fp_res = self._send_to_block(
                 block_id=block_id,
                 session_id=session_id,
@@ -4474,6 +4524,8 @@ class RexBackend:
         delivery_stage = ""
         draft_pasted = False
         if prompt:
+            if strict_cross_type_check:
+                self._verify_rex_unique_owner_before_delivery(session_id, window_id, block_id, label, name)
             res = self._send_to_block(
                 block_id=block_id,
                 session_id=session_id,
@@ -4722,6 +4774,7 @@ class RexBackend:
             on_spawned=None,
             on_first_prompt_submitted=on_first_prompt_submitted,
             on_submitted=on_submitted,
+            strict_cross_type_check=strict_cross_type_check,
         )
 
     def open_coordinator(
@@ -6163,6 +6216,7 @@ class RexBackend:
         saw_working = False
         saw_working_event = False
         saw_working_snap_upd = ""
+        last_working_event_upd = ""
         pending_settled_state: str | None = None
         pending_settled_since: float | None = None
         use_debounce = settle_debounce_s > 0 and until in ("settled", "working-then-settled")
@@ -6187,13 +6241,15 @@ class RexBackend:
                 return None
             return sig
 
-        def _classify_settled_idle(st_val: str, upd_val: str, *, source: str) -> tuple[str, str]:
-            """Unified settlement classifier for idle records across snapshot, event stream, and EOF (B05-R)."""
+        def _classify_settled_state(st_val: str, upd_val: str, *, source: str) -> tuple[str, str]:
+            """Unified settlement classifier for idle/done/immediate records across snapshot, stream, and EOF (B05-R)."""
             nonlocal saw_working, last_osc_state, saw_working_snap_upd
-            if st_val != "idle":
-                return "accept", st_val
             if _is_ignored_upd(upd_val):
                 return "ignore", ""
+            if st_val in IMMEDIATE_SETTLED_STATES:
+                return "accept", st_val
+            if st_val not in ("idle", "done"):
+                return "accept", st_val
 
             live_st = st_val if source in ("snapshot", "eof") else ""
             live_upd = upd_val if source in ("snapshot", "eof") else ""
@@ -6203,37 +6259,38 @@ class RexBackend:
                     live_st = str(live_ps.get("state") or "")
                     live_upd = str(live_ps.get("updated_at") or "")
                 if live_st == "working":
-                    saw_working = True
-                    last_osc_state = "working"
-                    if live_upd:
-                        saw_working_snap_upd = live_upd
-                    return "ignore", ""
+                    if (not saw_working_event) or (not live_upd) or (live_upd != last_working_event_upd):
+                        saw_working = True
+                        last_osc_state = "working"
+                        if live_upd:
+                            saw_working_snap_upd = live_upd
+                        return "ignore", ""
                 if live_st in IMMEDIATE_SETTLED_STATES and not _is_ignored_upd(live_upd):
                     return "override", live_st
-                if live_st == "idle" and _is_ignored_upd(live_upd):
+                if (not saw_working_event) and live_st in ("idle", "done") and _is_ignored_upd(live_upd):
                     return "ignore", ""
 
             if report_path is not None and _fresh_report_sig() is not None:
-                return "accept", "idle"
+                return "accept", st_val
 
-            if ignore_initial_idle:
+            if post_submit or ignore_initial_idle:
                 if saw_working_event:
-                    return "accept", "idle"
+                    return "accept", st_val
                 if saw_working:
-                    # Credit a fresh working snapshot when verified by a newer live idle transition
+                    # Credit a fresh working snapshot when verified by a newer live idle/done transition
                     if source in ("snapshot", "eof"):
                         if (not upd_val) or (upd_val != saw_working_snap_upd and not _is_ignored_upd(upd_val)):
-                            return "accept", "idle"
+                            return "accept", st_val
                         return "ignore", ""
                     if (
-                        live_st == "idle"
+                        live_st in ("idle", "done")
                         and (not upd_val or upd_val != saw_working_snap_upd)
                         and (not live_upd or (live_upd != saw_working_snap_upd and not _is_ignored_upd(live_upd)))
                     ):
-                        return "accept", "idle"
+                        return "accept", st_val
                 return "ignore", ""
 
-            return "accept", "idle"
+            return "accept", st_val
 
         cur_snap = self._block_program_status(block_id, session_id)
         if cur_snap:
@@ -6254,7 +6311,7 @@ class RexBackend:
                     elif until == "working-then-settled" and cur_state in IMMEDIATE_SETTLED_STATES:
                         return {"host": "rex", "target": block_id, "state": cur_state}
                 elif phase == "settled" and (cur_state in SETTLED_STATES or cur_state in IMMEDIATE_SETTLED_STATES) and until != "working-then-settled":
-                    act, eff_st = _classify_settled_idle(cur_state, cur_upd, source="snapshot")
+                    act, eff_st = _classify_settled_state(cur_state, cur_upd, source="snapshot")
                     if act == "override":
                         return {"host": "rex", "target": block_id, "state": eff_st}
                     if act == "accept":
@@ -6341,6 +6398,7 @@ class RexBackend:
                                 saw_working_event = True
                                 if upd:
                                     saw_working_snap_upd = upd
+                                    last_working_event_upd = upd
                                 if until == "working":
                                     return {"host": "rex", "target": block_id, "state": "working"}
                                 phase = "settled"
@@ -6353,10 +6411,11 @@ class RexBackend:
                                 saw_working_event = True
                                 if upd:
                                     saw_working_snap_upd = upd
+                                    last_working_event_upd = upd
                                 pending_settled_state = None
                                 pending_settled_since = None
                             elif st in SETTLED_STATES or st in IMMEDIATE_SETTLED_STATES:
-                                act, eff_st = _classify_settled_idle(st, upd, source="event")
+                                act, eff_st = _classify_settled_state(st, upd, source="event")
                                 if act == "ignore":
                                     continue
                                 if act == "override":
@@ -6421,11 +6480,16 @@ class RexBackend:
                     cur_st = str(cur.get("state") or "")
                     cur_upd = str(cur.get("updated_at") or "")
                     is_fresh = (not ignored_upds) or (bool(cur_upd) and cur_upd not in ignored_upds)
-                    if is_fresh:
+                    if cur_st == "working":
+                        last_osc_state = "working"
+                        saw_working = True
+                        if cur_upd:
+                            saw_working_snap_upd = cur_upd
+                    elif is_fresh:
                         if phase == "working" and until == "working-then-settled" and cur_st in IMMEDIATE_SETTLED_STATES:
                             return {"host": "rex", "target": block_id, "state": cur_st}
                         if phase == "settled" and (cur_st in SETTLED_STATES or cur_st in IMMEDIATE_SETTLED_STATES):
-                            act, eff_st = _classify_settled_idle(cur_st, cur_upd, source="eof")
+                            act, eff_st = _classify_settled_state(cur_st, cur_upd, source="eof")
                             if act in ("accept", "override"):
                                 if eff_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                                     return {"host": "rex", "target": block_id, "state": "blocked"}
@@ -6503,6 +6567,15 @@ class RexBackend:
                             report_stable_since is not None
                             and (time.monotonic() - report_stable_since) >= self.report_settle_s
                         ):
+                            live_rep_ps = self._block_program_status(block_id, session_id)
+                            live_rep_st = str(live_rep_ps.get("state") or "") if live_rep_ps else ""
+                            if live_rep_st == "working":
+                                last_osc_state = "working"
+                                saw_working = True
+                                report_stable_since = None
+                                continue
+                            if live_rep_st in IMMEDIATE_SETTLED_STATES:
+                                return {"host": "rex", "target": block_id, "state": live_rep_st}
                             if last_osc_state is None and self._block_process(block_id, session_id).get("last_exit") is not None:
                                 return {"host": "rex", "target": block_id, "state": "exited"}
                             if self._has_trust_dialog(block_id, session_id):

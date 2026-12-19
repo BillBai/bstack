@@ -5136,6 +5136,436 @@ sys.exit(9)
             self.assertNotIn('"send"', dup_log)
             self.assertNotIn('"send-key"', dup_log)
 
+    def test_r4_b02_overlapping_handoff_ownership_loss_during_startup_and_first_prompt_both_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Rex: during startup capture, a second handoff retires window:w2/block:b2 and boots window:w3/block:b3
+            rsf = tmp_path / "rex_r4_b02.json"
+            rlf = tmp_path / "rex_r4_b02.log"
+            mock_r = tmp_path / "mock-rex-r4-b02"
+            mock_r.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(rsf)!r})\n"
+                f"lf = Path({str(rlf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == args[-2]: w['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == args[-2]: b['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': 'ctrl:demo', 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'shell'}]}]})\n"
+                "    save()\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    if m == 'program_status': print(json.dumps({'records': [{'state': 'idle', 'updated_at': 't0'}]}))\n"
+                "    elif m == 'process': print(json.dumps({'last_exit': None, 'foreground': {'name': 'claude', 'pid': 77}}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    # Simulate second handoff retiring w2/b2 -> -old-2 and launching w3/b3 during w2's startup wait\n"
+                "    if not st.get('hijacked'):\n"
+                "        st['hijacked'] = True\n"
+                "        for w in st['windows']:\n"
+                "            if w['window_id'] == 'window:w2':\n"
+                "                w['label'] = 'ctrl:demo-old-2'\n"
+                "                w['layers'][0]['blocks'][0]['label'] = 'ctrl-demo-old-2'\n"
+                "        st['windows'].append({'window_id': 'window:w3', 'label': 'ctrl:demo', 'focused_block_id': 'block:b3',\n"
+                "                              'layers': [{'blocks': [{'block_id': 'block:b3', 'label': 'ctrl-demo'}]}]})\n"
+                "        save()\n"
+                "    print('claude ready >')\n"
+                "elif args[:1] == ['events']:\n"
+                "    time.sleep(1.0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_r.chmod(mock_r.stat().st_mode | stat.S_IXUSR)
+            rsf.write_text(json.dumps({
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }), encoding="utf-8")
+            r_rex = self.run_host(
+                ["handoff", "--from", "ctrl:demo", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"],
+                {"REX_BLOCK": "block:b1", "REX_BIN": str(mock_r), "BSTACK_REX_SEND_DELAY": "0"},
+            )
+            self.assertEqual(r_rex.returncode, 1)
+            self.assertIn("withholding prompt delivery", r_rex.stderr)
+            self.assertIn("window:w2/block:b2", r_rex.stderr)
+            r_log = rlf.read_text(encoding="utf-8")
+            self.assertNotIn('"send"', r_log)
+            self.assertNotIn('"send-key"', r_log)
+
+            # 2. Herdr: during --first-prompt, second handoff retires w1:p2 and boots w1:p3 -> NO duplicate boot!
+            #    Also covers --timeout propagation to first prompt (preview + live), empty {} first-prompt rejection,
+            #    and moved retired pane tab membership rejection.
+            hsf = tmp_path / "herdr_r4_b02.json"
+            hlf = tmp_path / "herdr_r4_b02.log"
+            mock_h = tmp_path / "mock-herdr-r4-b02"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(hsf)!r})\n"
+                f"lf = Path({str(hlf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['workspace', 'list']:\n"
+                "    print(json.dumps({'result': {'workspaces': [{'workspace_id': 'w1', 'label': 'demo'}]}}))\n"
+                "elif args[:2] == ['tab', 'list']:\n"
+                "    print(json.dumps({'result': {'tabs': st['tabs']}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    if st.get('move_retiree_after_rename') and any(t['label'] == 'ctrl:demo-old' for t in st['tabs']):\n"
+                "        for p in st['panes']:\n"
+                "            if p['pane_id'] == 'w1:p1': p['tab_id'] = 'w1:t_other'\n"
+                "    print(json.dumps({'result': {'panes': st['panes']}}))\n"
+                "elif args[:2] == ['agent', 'list']:\n"
+                "    print(json.dumps({'result': {'agents': st['agents']}}))\n"
+                "elif args[:2] == ['tab', 'rename']:\n"
+                "    for t in st['tabs']:\n"
+                "        if t['tab_id'] == args[2]: t['label'] = args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['agent', 'rename']:\n"
+                "    for a in st['agents']:\n"
+                "        if a['pane_id'] == args[2]: a['name'] = args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['pane', 'rename']:\n"
+                "    pid, lbl = (args[3], '') if '--clear' in args else (args[2], args[3])\n"
+                "    for p in st['panes']:\n"
+                "        if p['pane_id'] == pid: p['label'] = lbl\n"
+                "    save()\n"
+                "elif args[:2] == ['tab', 'create']:\n"
+                "    lbl = args[args.index('--label') + 1]\n"
+                "    st['tabs'].append({'tab_id': 'w1:t2', 'workspace_id': 'w1', 'label': lbl})\n"
+                "    st['panes'].append({'pane_id': 'w1:p2', 'tab_id': 'w1:t2', 'workspace_id': 'w1', 'label': ''})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'tab': {'tab_id': 'w1:t2'}, 'root_pane': {'pane_id': 'w1:p2'}}}))\n"
+                "elif args[:2] == ['agent', 'start']:\n"
+                "    st['agents'].append({'name': args[2], 'kind': 'claude', 'agent_status': 'idle', 'pane_id': 'w1:p2', 'tab_id': 'w1:t2', 'workspace_id': 'w1'})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['agent', 'prompt']:\n"
+                "    if st.get('empty_first_prompt'):\n"
+                "        print(json.dumps({'result': {}}))\n"
+                "        sys.exit(0)\n"
+                "    if st.get('hijack_on_first_prompt') and not st.get('hijacked'):\n"
+                "        st['hijacked'] = True\n"
+                "        for t in st['tabs']:\n"
+                "            if t['tab_id'] == 'w1:t2': t['label'] = 'ctrl:demo-old-2'\n"
+                "        for a in st['agents']:\n"
+                "            if a['pane_id'] == 'w1:p2': a['name'] = 'ctrl-demo-old-2'\n"
+                "        st['tabs'].append({'tab_id': 'w1:t3', 'workspace_id': 'w1', 'label': 'ctrl:demo'})\n"
+                "        st['panes'].append({'pane_id': 'w1:p3', 'tab_id': 'w1:t3', 'workspace_id': 'w1', 'label': ''})\n"
+                "        st['agents'].append({'name': 'ctrl-demo', 'kind': 'claude', 'agent_status': 'idle', 'pane_id': 'w1:p3', 'tab_id': 'w1:t3', 'workspace_id': 'w1'})\n"
+                "        save()\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'done'}}}))\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+            henv = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1", "HERDR_BIN": str(mock_h)}
+            hbase = lambda **kw: {
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+                **kw,
+            }
+
+            # 2a. Dry-run propagates --timeout 150 to first prompt
+            hsf.write_text(json.dumps(hbase()), encoding="utf-8")
+            r_dry = self.run_host(
+                ["handoff", "--from", "ctrl:demo", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "setup", "--timeout", "150", "--dry-run", "--json"],
+                henv,
+            )
+            self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
+            dry_cmds = json.loads(r_dry.stdout)["planned_commands"]
+            fp_dry = [c for c in dry_cmds if "setup" in c]
+            self.assertTrue(fp_dry and "--timeout 150" in fp_dry[0], dry_cmds)
+
+            # 2b. Ownership lost during first prompt -> targets w1:p2 with --timeout 150, withholds boot (only 1 prompt total!)
+            hlf.write_text("", encoding="utf-8")
+            hsf.write_text(json.dumps(hbase(hijack_on_first_prompt=True)), encoding="utf-8")
+            r_hj = self.run_host(
+                ["handoff", "--from", "ctrl:demo", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "setup", "--timeout", "150", "--json"],
+                henv,
+            )
+            self.assertEqual(r_hj.returncode, 1)
+            self.assertIn("first_prompt_submitted=true", r_hj.stderr)
+            self.assertIn("submitted=false", r_hj.stderr)
+            self.assertIn("w1:t2/w1:p2", r_hj.stderr)
+            p_calls = [json.loads(x) for x in hlf.read_text(encoding="utf-8").splitlines() if '"agent", "prompt"' in x]
+            self.assertEqual(len(p_calls), 1)
+            self.assertEqual(p_calls[0][2], "w1:p2")
+            self.assertIn("--timeout", p_calls[0])
+            self.assertIn("150", p_calls[0])
+
+            # 2c. Empty {'result': {}} on Herdr first prompt fails closed and withholds boot
+            hlf.write_text("", encoding="utf-8")
+            hsf.write_text(json.dumps(hbase(empty_first_prompt=True)), encoding="utf-8")
+            r_emp = self.run_host(
+                ["handoff", "--from", "ctrl:demo", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "setup", "--json"],
+                henv,
+            )
+            self.assertEqual(r_emp.returncode, 1)
+            self.assertIn("first_prompt_submitted=true", r_emp.stderr)
+            self.assertEqual(sum(1 for x in hlf.read_text(encoding="utf-8").splitlines() if '"agent", "prompt"' in x), 1)
+
+            # 2d. Retired pane moving to another tab before create stops creation cleanly
+            hlf.write_text("", encoding="utf-8")
+            hsf.write_text(json.dumps(hbase(move_retiree_after_rename=True)), encoding="utf-8")
+            r_mv = self.run_host(
+                ["handoff", "--from", "ctrl:demo", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"],
+                henv,
+            )
+            self.assertEqual(r_mv.returncode, 1)
+            self.assertIn("moved out of tab", r_mv.stderr)
+            self.assertNotIn('"tab", "create"', hlf.read_text(encoding="utf-8"))
+
+    def test_r4_b05r_b09_rex_capture_refresh_done_queue_eof_working_veto_and_no_osc_first_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_r4_b05.json"
+            lf = tmp_path / "rex_r4_b05.log"
+            rep_f = tmp_path / "rep_r4.md"
+            mock_r = tmp_path / "mock-rex-r4-b05"
+            mock_r.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                f"rf = Path({str(rep_f)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == args[-2]: w['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == args[-2]: b['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': 'ctrl:demo', 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'shell'}]}]})\n"
+                "    save()\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "elif args[:2] == ['window', 'move']: sys.exit(0)\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    mode = st['mode']\n"
+                "    if m == 'program_status':\n"
+                "        if mode == 'capture_refresh_idle':\n"
+                "            if st.get('entered'): recs = [{'state': 'idle', 'updated_at': 't1'}]\n"
+                "            elif st.get('captured_after_paste'): recs = [{'state': 'idle', 'updated_at': 't1'}]\n"
+                "            else: recs = [{'state': 'idle', 'updated_at': 't0'}]\n"
+                "        elif mode in ('done_before_working', 'done_before_working_fp'):\n"
+                "            if st.get('entered'): recs = [{'state': 'working', 'updated_at': 't2'}]\n"
+                "            else: recs = [{'state': 'idle', 'updated_at': 't0'}]\n"
+                "        elif mode == 'eof_working_veto':\n"
+                "            if st.get('eof_ready'): recs = [{'state': 'working', 'updated_at': 'w1'}]\n"
+                "            else: recs = []\n"
+                "        elif mode == 'codex_no_osc_fp_error':\n"
+                "            recs = [{'state': 'error', 'updated_at': 'e1'}] if st.get('entered') else []\n"
+                "        elif mode == 'codex_no_osc_fp_working':\n"
+                "            recs = [{'state': 'working', 'updated_at': 'w1'}] if st.get('entered') else []\n"
+                "        elif mode == 'codex_no_osc_fp_exit':\n"
+                "            recs = []\n"
+                "        else:\n"
+                "            recs = []\n"
+                "        print(json.dumps({'records': recs}))\n"
+                "    elif m == 'process':\n"
+                "        le = 1 if (st['mode'] == 'codex_no_osc_fp_exit' and st.get('entered')) else None\n"
+                "        print(json.dumps({'last_exit': le, 'foreground': {'name': 'codex', 'pid': 55}}))\n"
+                "    elif m == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    if st.get('pasted'):\n"
+                "        st['captured_after_paste'] = True\n"
+                "        save()\n"
+                "    print('codex ready >')\n"
+                "elif args[:1] == ['send']:\n"
+                "    st['pasted'] = True\n"
+                "    save()\n"
+                "elif args[:1] == ['send-key']:\n"
+                "    st['entered'] = True\n"
+                "    save()\n"
+                "elif args[:1] == ['events']:\n"
+                "    mode = st['mode']\n"
+                "    def emit(s_val, upd):\n"
+                "        sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "            'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed',\n"
+                "            'payload': {'record': {'state': s_val, 'updated_at': upd}}}}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    for _ in range(80):\n"
+                "        if json.loads(sf.read_text(encoding='utf-8')).get('entered'): break\n"
+                "        time.sleep(0.01)\n"
+                "    if json.loads(sf.read_text(encoding='utf-8')).get('entered'):\n"
+                "        if mode == 'capture_refresh_idle':\n"
+                "            emit('idle', 't1'); time.sleep(0.02); emit('working', 't2'); time.sleep(0.02); emit('blocked', 't3'); time.sleep(1.0)\n"
+                "        elif mode in ('done_before_working', 'done_before_working_fp'):\n"
+                "            emit('done', 't1'); time.sleep(0.02); emit('working', 't2'); time.sleep(0.02); emit('blocked', 't3'); time.sleep(1.0)\n"
+                "        elif mode == 'eof_working_veto':\n"
+                "            rf.write_text('changed report\\n', encoding='utf-8')\n"
+                "            cur_st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "            cur_st['eof_ready'] = True\n"
+                "            sf.write_text(json.dumps(cur_st), encoding='utf-8')\n"
+                "            time.sleep(0.02)\n"
+                "        elif mode == 'codex_no_osc_fp_error':\n"
+                "            emit('error', 'e1'); time.sleep(1.0)\n"
+                "        elif mode == 'codex_no_osc_fp_working':\n"
+                "            emit('working', 'w1'); time.sleep(1.0)\n"
+                "        elif mode == 'codex_no_osc_fp_exit':\n"
+                "            sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "                'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'child_exited', 'payload': {'exit_code': 1}}}}}) + '\\n')\n"
+                "            sys.stdout.flush()\n"
+                "            time.sleep(1.0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_r.chmod(mock_r.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b1",
+                "REX_BIN": str(mock_r),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+                "BSTACK_REPORT_SETTLE_SEC": "0",
+            }
+            init = lambda m: {
+                "mode": m,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }
+
+            # 1. Refreshed idle t1 during final capture (with and without unchanged report) -> exit 2 blocked, 1 Enter
+            rep_f.write_text("unchanged\n", encoding="utf-8")
+            for extra_args in ([], ["--report-file", str(rep_f)]):
+                lf.write_text("", encoding="utf-8")
+                sf.write_text(json.dumps(init("capture_refresh_idle")), encoding="utf-8")
+                r = self.run_host(
+                    ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1000", *extra_args, "--json"],
+                    env,
+                )
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(json.loads(r.stdout)["status"], "blocked")
+                self.assertEqual(sum(1 for ln in lf.read_text(encoding="utf-8").splitlines() if json.loads(ln)[:1] == ["send-key"]), 1)
+
+            # 2. Queued done(t1) ahead of working(t2)+blocked(t3) -> blocked exit 2 on boot AND first-prompt (no second Enter)
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("done_before_working")), encoding="utf-8")
+            r_dbw = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r_dbw.returncode, 2, r_dbw.stdout + r_dbw.stderr)
+            self.assertEqual(sum(1 for ln in lf.read_text(encoding="utf-8").splitlines() if json.loads(ln)[:1] == ["send-key"]), 1)
+
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("done_before_working_fp")), encoding="utf-8")
+            r_dbw_fp = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r_dbw_fp.returncode, 2, r_dbw_fp.stdout + r_dbw_fp.stderr)
+            self.assertFalse(json.loads(r_dbw_fp.stdout)["submitted"])
+            self.assertTrue(json.loads(r_dbw_fp.stdout)["first_prompt_submitted"])
+            self.assertEqual(sum(1 for ln in lf.read_text(encoding="utf-8").splitlines() if json.loads(ln)[:1] == ["send-key"]), 1)
+
+            # 3. EOF live working snapshot vetoes changed report completion -> exit 1 (ALREADY SUBMITTED)
+            rep_f.write_text("initial\n", encoding="utf-8")
+            sf.write_text(json.dumps(init("eof_working_veto")), encoding="utf-8")
+            r_eof = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--report-file", str(rep_f), "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r_eof.returncode, 1)
+            self.assertIn("ALREADY SUBMITTED", r_eof.stderr)
+
+            # 4. B09: Codex with NO initial status record at startup still settles --first-prompt (error, working, exit)
+            for mode_name in ("codex_no_osc_fp_error", "codex_no_osc_fp_working", "codex_no_osc_fp_exit"):
+                with self.subTest(codex_fp_mode=mode_name):
+                    lf.write_text("", encoding="utf-8")
+                    sf.write_text(json.dumps(init(mode_name)), encoding="utf-8")
+                    r_fp = self.run_host(
+                        ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "250", "--json"],
+                        env,
+                    )
+                    self.assertEqual(r_fp.returncode, 1, r_fp.stdout + r_fp.stderr)
+                    self.assertIn("first_prompt_submitted=true", r_fp.stderr)
+                    self.assertIn("submitted=false", r_fp.stderr)
+                    calls = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(sum(1 for c in calls if c[:1] == ["send"]), 1)
+                    self.assertEqual(sum(1 for c in calls if c[:1] == ["send-key"]), 1)
+
+    def test_r4_b05h_herdr_split_wait_bounded_slices_fresh_report_and_unexpected_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rep = tmp_path / "report.md"
+            mode_f = tmp_path / "mode.txt"
+            mock_h = tmp_path / "mock-herdr-r4-b05h"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"rep = Path({str(rep)!r})\n"
+                f"mode = Path({str(mode_f)!r}).read_text(encoding='utf-8').strip()\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['agent', 'prompt']:\n"
+                "    print(json.dumps({'result': {'status': 'sent'}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['agent', 'wait']:\n"
+                "    if mode == 'fresh_report_on_slice_timeout':\n"
+                "        time.sleep(0.05)\n"
+                "        rep.write_text('fresh report written during wait\\n', encoding='utf-8')\n"
+                "        print(json.dumps({'error': {'code': 'timeout'}}), file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    if mode == 'unexpected_done_without_report':\n"
+                "        print(json.dumps({'result': {'agent': {'agent_status': 'done'}}}))\n"
+                "        sys.exit(0)\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'done'}}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(9)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+            hb = lib.HerdrBackend(binary=str(mock_h), env={"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1"})
+
+            # 1. Fresh report appearing as the 40ms bounded wait slice expires completes cleanly via agent get
+            mode_f.write_text("fresh_report_on_slice_timeout", encoding="utf-8")
+            sent: list[dict] = []
+            res_ok = hb.send(target="rev-demo", text="go", wait=True, timeout_ms=40, report_file=str(rep), on_submitted=sent.append)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(res_ok["state"], "done")
+
+            # 2. Unexpected 'done' from --until working --until blocked with unchanged/missing report raises BstackError
+            rep.unlink()
+            mode_f.write_text("unexpected_done_without_report", encoding="utf-8")
+            with self.assertRaises(lib.BstackError):
+                hb.send(target="rev-demo", text="go", wait=True, timeout_ms=200, report_file=str(rep), on_submitted=sent.append)
+
     def test_herdr_wait_protocol_22_strict_blocked_debounce_and_rejected_error(self) -> None:
         """Regression tests for B1: Herdr 0.9.5 valid --until set and non-timeout error propagation."""
         def _make_strict_herdr(path: Path, mode: str, calls_file: Path) -> None:

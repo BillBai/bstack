@@ -1421,6 +1421,85 @@ class TestBstackBoard(unittest.TestCase):
                 self.assertIsNone(ng["service"][0].focus_target)
                 self.assertEqual(ng["service-2026"][0].focus_target["pane_id"], "b_s26_2")
 
+    def test_r4_b06_needs_you_tab_hint_inventory_order_and_incidental_id_mention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws_dot = tmp_path / "api.v2_workspace"
+            ws_dash = tmp_path / "api-v2_workspace"
+            (ws_dot / "control").mkdir(parents=True)
+            (ws_dash / "control").mkdir(parents=True)
+            pe_dot = board.ProjectEntry(name="api.v2", workspace=ws_dot, checkout=None)
+            pe_dash = board.ProjectEntry(name="api-v2", workspace=ws_dash, checkout=None)
+
+            s_dot = {"host": "rex", "name": "ctrl-api-v2", "label": "ctrl:api.v2", "state": "idle", "pane_id": "block:b1", "tab_id": "w1", "workspace_id": "s1"}
+            s_dash = {"host": "rex", "name": "ctrl-api-v2", "label": "ctrl:api-v2", "state": "idle", "pane_id": "block:b2", "tab_id": "w2", "workspace_id": "s2"}
+            s_work = {"host": "rex", "name": "work-auth", "label": "work:auth", "state": "idle", "pane_id": "block:bw", "tab_id": "w3", "workspace_id": "s1"}
+            s_pair = {"host": "rex", "name": "pair-auth", "label": "pair:auth", "state": "idle", "pane_id": "block:bp", "tab_id": "w3", "workspace_id": "s1"}
+
+            st_dot = board.StatusDoc(
+                title="Status: api.v2",
+                needs_you=[
+                    "ctrl-api-v2 (tab ctrl:api.v2): approve deployment",
+                    "work-auth (tab work:auth): review PR",
+                    "pair-auth (tab pair:auth): check diff",
+                ],
+            )
+            st_dash = board.StatusDoc(
+                title="Status: api-v2",
+                needs_you=["ctrl-api-v2 (tab ctrl:api-v2): approve deployment"],
+            )
+
+            # 1. Both inventory orders route each project's Needs You & Projects cards to its exact tab, keeping work/pair pointers
+            for order_name, live in (("dot_first", [s_dot, s_dash, s_work, s_pair]), ("dash_first", [s_dash, s_dot, s_work, s_pair])):
+                with self.subTest(order=order_name):
+                    snap = board.BoardSnapshot(
+                        role="chief", cwd=tmp_path, collected_at="12:00", disk="100 GB",
+                        status=board.StatusDoc(title="Status: chief"), archive=[],
+                        live_sessions=live,
+                        projects=[(pe_dot, st_dot, [], []), (pe_dash, st_dash, [], [])],
+                    )
+                    proj_cards = {c.title: c for g in board._build_chief_projects_section(snap, 60).groups for c in g.cards}
+                    self.assertEqual(proj_cards["api.v2"].focus_target["pane_id"], "block:b1")
+                    self.assertEqual(proj_cards["api-v2"].focus_target["pane_id"], "block:b2")
+
+                    needs_groups = {g.label.split(" (", 1)[0]: g.cards for g in board._build_chief_needs_section(snap, 60).groups}
+                    self.assertEqual(needs_groups["api.v2"][0].focus_target["pane_id"], "block:b1")
+                    self.assertEqual(needs_groups["api.v2"][1].focus_target["pane_id"], "block:bw")
+                    self.assertEqual(needs_groups["api.v2"][2].focus_target["pane_id"], "block:bp")
+                    self.assertEqual(needs_groups["api-v2"][0].focus_target["pane_id"], "block:b2")
+
+            # 2. With only a generic window live, Needs You ALSO withholds focus for both colliding projects
+            s_gen = {"host": "rex", "name": "ctrl-api-v2", "label": "Window 1", "state": "idle", "pane_id": "block:b1", "tab_id": "w1", "workspace_id": "s1"}
+            snap_gen = board.BoardSnapshot(
+                role="chief", cwd=tmp_path, collected_at="12:00", disk="100 GB",
+                status=board.StatusDoc(title="Status: chief"), archive=[],
+                live_sessions=[s_gen],
+                projects=[
+                    (pe_dot, board.StatusDoc(title="Status: api.v2", needs_you=["ctrl-api-v2: approve deployment"]), [], []),
+                    (pe_dash, board.StatusDoc(title="Status: api-v2", needs_you=["ctrl-api-v2: approve deployment"]), [], []),
+                ],
+            )
+            proj_gen = {c.title: c for g in board._build_chief_projects_section(snap_gen, 60).groups for c in g.cards}
+            self.assertIsNone(proj_gen["api.v2"].focus_target)
+            self.assertIsNone(proj_gen["api-v2"].focus_target)
+            needs_gen = {g.label.split(" (", 1)[0]: g.cards for g in board._build_chief_needs_section(snap_gen, 60).groups}
+            self.assertIsNone(needs_gen["api.v2"][0].focus_target)
+            self.assertIsNone(needs_gen["api-v2"][0].focus_target)
+
+            # 3. Incidental pane ID mention under Overlaps does NOT claim another project's coordinator
+            (ws_dot / "control" / "status.md").write_text(
+                "# Status: api.v2\n\nCoordinator pane: block:b1\n", encoding="utf-8"
+            )
+            (ws_dash / "control" / "status.md").write_text(
+                "# Status: api-v2\n\n## Overlaps\n- Ask api.v2 in block:b1 before landing.\n", encoding="utf-8"
+            )
+            proj_decl = {c.title: c for g in board._build_chief_projects_section(snap_gen, 60).groups for c in g.cards}
+            self.assertEqual(proj_decl["api.v2"].focus_target["pane_id"], "block:b1")
+            self.assertIsNone(proj_decl["api-v2"].focus_target)
+            needs_decl = {g.label.split(" (", 1)[0]: g.cards for g in board._build_chief_needs_section(snap_gen, 60).groups}
+            self.assertEqual(needs_decl["api.v2"][0].focus_target["pane_id"], "block:b1")
+            self.assertIsNone(needs_decl["api-v2"][0].focus_target)
+
 
 if __name__ == "__main__":
     unittest.main()

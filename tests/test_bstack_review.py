@@ -122,7 +122,10 @@ if args[:2] == ["agent", "read"]:
     sys.exit(0)
 
 if args[:2] == ["agent", "wait"]:
-    print(json.dumps({{"result": {{"agent": {{"agent_status": "done"}}}}}}))
+    if "--until" in args and "working" in args:
+        print(json.dumps({{"result": {{"agent": {{"agent_status": "working"}}}}}}))
+    else:
+        print(json.dumps({{"result": {{"agent": {{"agent_status": "done"}}}}}}))
     sys.exit(0)
 
 if args[:2] == ["agent", "start"]:

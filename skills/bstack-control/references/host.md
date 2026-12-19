@@ -97,19 +97,20 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
      in `ctrl:<base>` (do not roll back or send keys). Check `submitted`,
      `first_prompt_submitted`, `draft_pasted`, `prompt_stage`, and `delivery_stage` for
      recovery after owner approval:
+     - `draft_pasted=true, submitted=false`: text was pasted into the input box right before
+       Enter was withheld (takes precedence even if `first_prompt_submitted=true` for a
+       pending boot draft); inspect `<returned-pane-id>` after approval and submit the pending
+       draft (or send only what is missing) without duplicating text.
+     - `first_prompt_submitted=true, submitted=false, draft_pasted=false` (including if
+       `--first-prompt` later timed out or errored after Enter): the optional `--first-prompt`
+       was already submitted, while the boot prompt (`/bstack-control <role>` /
+       `/skill:bstack-control <role>`) is still withheld. Inspect `<returned-pane-id>` via
+       `bstack-host read`, do not replay the first prompt or blindly close the fresh tab, and
+       send only the boot prompt once the first prompt has settled.
      - `submitted=false, draft_pasted=false` (and no `first_prompt_submitted=true`): approving
        the dialog alone does **not** deliver the withheld prompt(s); inspect `<returned-pane-id>`
        via `bstack-host read` and send any withheld `--first-prompt` and `/bstack-control <role>`
        (or `/skill:bstack-control <role>` for `pi`) only if missing.
-     - `first_prompt_submitted=true, submitted=false` (including if `--first-prompt` later
-       timed out or errored after Enter): the optional `--first-prompt` was already submitted,
-       while the boot prompt (`/bstack-control <role>` / `/skill:bstack-control <role>`) is
-       still withheld. Inspect `<returned-pane-id>` via `bstack-host read`, do not replay the
-       first prompt or blindly close the fresh tab, and send only the boot prompt once the
-       first prompt has settled.
-     - `draft_pasted=true, submitted=false`: text was pasted into the input box right before
-       Enter was withheld; inspect `<returned-pane-id>` after approval and submit the pending
-       draft (or send only what is missing) without duplicating text.
      - `submitted=true` (including if `--wait` later timed out after confirmed Enter): never
        replay the boot prompt or close the fresh tab solely because settlement timed out —
        inspect `<returned-pane-id>` with `bstack-host read` first.
