@@ -107,12 +107,12 @@ for `<topic>` (`<one-line summary of the main work item>`):
      suggested draft** verbatim (if ambiguous or stale, confirm exact text first). Check live
      state first: refuse on `blocked`; warn and confirm on `working` unless the owner
      explicitly authorized interrupting now. Cancel any prior wait, run synchronous
-     `bstack-host send <anchor-name-or-pane-id> "<message>" --if-settled` (omitting
-     `--if-settled` only on explicit interruption), and verify `status=sent` and
-     `submitted=true` before confirming or watching (if `status=blocked` with
-     `text_typed=true` or refused as busy, inspect the pane for any partial draft before
-     retrying). Once confirmed sent, reply in 1–2 lines and — if the capability gate passes
-     — start one background wait (`--until settled --settle-debounce 15`, restoring
+     `bstack-host send <anchor-name-or-pane-id> "<message>" --if-settled --json` (omitting
+     `--if-settled` only on explicit interruption), and verify `status == "sent"` and
+     `submitted == true` in the JSON output before confirming or watching (if `submitted` is
+     `false` with `text_typed: true` or refused as busy, inspect the pane for any partial
+     draft before retrying). Once confirmed sent, reply in 1–2 lines and — if the capability
+     gate passes — start one background wait (`--until settled --settle-debounce 15`, restoring
      continuous follow afterward if it was enabled).
 
 ## Read first

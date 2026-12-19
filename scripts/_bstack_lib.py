@@ -947,17 +947,36 @@ class HerdrBackend:
             pass
         return ""
 
-    @staticmethod
-    def _is_herdr_wait_timeout(res: subprocess.CompletedProcess[str]) -> bool:
-        """Distinguish a genuine Herdr wait timeout from a rejected command or protocol error."""
-        detail = (res.stderr or res.stdout).strip().lower()
+    _HERDR_WAIT_TIMEOUT_RE = re.compile(
+        r"\b(timed\s+out|wait\s+timeout|wait_timeout|deadline\s+exceeded)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_herdr_wait_timeout(cls, res: subprocess.CompletedProcess[str]) -> bool:
+        """Recognize only genuine Herdr wait-expiry responses (never arbitrary command failures)."""
         if res.returncode == 2:
             return False
-        if any(tok in detail for tok in ("timeout", "timed out", "deadline")):
-            return True
-        if not detail and res.returncode == 1:
-            return True
-        return False
+        for stream in (res.stdout, res.stderr):
+            raw = (stream or "").strip()
+            if not raw or not raw.startswith("{"):
+                continue
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+                code = str(obj["error"].get("code") or "").strip().lower()
+                msg = str(obj["error"].get("message") or "").strip()
+                if code in ("timeout", "wait_timeout", "timed_out", "deadline_exceeded"):
+                    return True
+                if code:
+                    return False
+                return bool(cls._HERDR_WAIT_TIMEOUT_RE.search(msg))
+        detail = (res.stderr or res.stdout or "").strip()
+        if not detail:
+            return False
+        return bool(cls._HERDR_WAIT_TIMEOUT_RE.search(detail))
 
     def _wait_after_submit(
         self,
@@ -1132,7 +1151,12 @@ class HerdrBackend:
                     detail = (rework.stderr or rework.stdout).strip()
                     raise BstackError(f"Command failed ({rework.returncode}): {shlex.join(deb_cmd)}\n{detail}")
                 cur_res = _run([self.bin, "agent", "get", target], check=False)
-                cur_st = self._parse_status(cur_res.stdout) if cur_res.returncode == 0 else ""
+                if cur_res.returncode != 0:
+                    detail = (cur_res.stderr or cur_res.stdout).strip()
+                    raise BstackError(
+                        f"Failed to verify Herdr agent '{target}' status after debounce ({cur_res.returncode}): {detail}"
+                    )
+                cur_st = self._parse_status(cur_res.stdout)
                 if cur_st == "working":
                     res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
                     state = self._parse_status(res.stdout) or "settled"
@@ -1154,6 +1178,62 @@ class HerdrBackend:
             return res.stdout
         return _run([self.bin, "agent", "read", target, "--source", "visible"]).stdout
 
+    @staticmethod
+    def _extract_herdr_agent_identity(
+        agent: dict[str, Any],
+    ) -> tuple[str, int, str, tuple[str, str] | None]:
+        """Extract (runner, pid, cwd, session_ref) from a Herdr AgentInfo record."""
+        sref_raw = agent.get("agent_session")
+        sref_agent = ""
+        session_ref: tuple[str, str] | None = None
+        if isinstance(sref_raw, dict):
+            sk = str(sref_raw.get("kind") or "").strip().lower()
+            sv = str(sref_raw.get("value") or "").strip()
+            sref_agent = str(sref_raw.get("agent") or "").strip()
+            if sk in ("id", "path") and sv:
+                session_ref = (sk, sv)
+        runner = ""
+        for r_cand in (
+            agent.get("agent"),
+            agent.get("display_agent"),
+            agent.get("kind"),
+            agent.get("agent_kind"),
+            agent.get("runner"),
+            sref_agent,
+        ):
+            runner = normalize_transcript_runner(str(r_cand or ""))
+            if runner:
+                break
+        agent_cwd = str(agent.get("cwd") or agent.get("working_dir") or "").strip()
+        try:
+            pid = int(agent.get("pid") or 0)
+            if pid < 0:
+                pid = 0
+        except (TypeError, ValueError):
+            pid = 0
+        return runner, pid, agent_cwd, session_ref
+
+    def _try_raw_herdr_agents(self) -> list[dict[str, Any]] | None:
+        try:
+            res = _run([self.bin, "agent", "list"], check=False, timeout_s=5.0)
+        except (BstackError, OSError):
+            return None
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            data = json.loads(res.stdout)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        res_obj = data.get("result")
+        raw = res_obj.get("agents") if isinstance(res_obj, dict) else None
+        if raw is None:
+            raw = data.get("agents")
+        if not isinstance(raw, list):
+            return None
+        return [a for a in raw if isinstance(a, dict)]
+
     def read(
         self,
         *,
@@ -1171,6 +1251,7 @@ class HerdrBackend:
             pid = 0
             agent_cwd = ""
             session_ref: tuple[str, str] | None = None
+            got_agent = False
             try:
                 get_res = _run([self.bin, "agent", "get", target], check=False, timeout_s=5.0)
             except (BstackError, OSError):
@@ -1186,47 +1267,25 @@ class HerdrBackend:
                         agent = res_obj.get("agent") if isinstance(res_obj.get("agent"), dict) else res_obj
                     else:
                         agent = {}
-                    if isinstance(agent, dict):
-                        sref_raw = agent.get("agent_session")
-                        sref_agent = ""
-                        if isinstance(sref_raw, dict):
-                            sk = str(sref_raw.get("kind") or "").strip().lower()
-                            sv = str(sref_raw.get("value") or "").strip()
-                            sref_agent = str(sref_raw.get("agent") or "").strip()
-                            if sk in ("id", "path") and sv:
-                                session_ref = (sk, sv)
-                        for r_cand in (
-                            agent.get("agent"),
-                            agent.get("display_agent"),
-                            agent.get("kind"),
-                            agent.get("agent_kind"),
-                            agent.get("runner"),
-                            sref_agent,
-                        ):
-                            runner = normalize_transcript_runner(str(r_cand or ""))
-                            if runner:
-                                break
-                        agent_cwd = str(agent.get("cwd") or agent.get("working_dir") or "").strip()
-                        try:
-                            pid = int(agent.get("pid") or 0)
-                        except (TypeError, ValueError):
-                            pid = 0
-            if not runner:
+                    if isinstance(agent, dict) and agent:
+                        runner, pid, agent_cwd, session_ref = self._extract_herdr_agent_identity(agent)
+                        got_agent = bool(runner or session_ref)
+            if not got_agent:
                 ws_scope = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
-                try:
-                    listed = self._try_list_sessions(
-                        workspace_id=ws_scope,
-                        all_workspaces=not bool(ws_scope),
-                        include_tab_labels=False,
-                    )
-                except (BstackError, OSError, ValueError, TypeError):
-                    listed = None
-                matches = [
-                    item for item in (listed or [])
-                    if target in (item.get("name", ""), item.get("pane_id", ""))
-                ]
+                raw_agents = self._try_raw_herdr_agents()
+                matches: list[dict[str, Any]] = []
+                for a in raw_agents or []:
+                    aws = str(a.get("workspace_id") or "")
+                    if ws_scope and aws and aws != ws_scope:
+                        continue
+                    if target in (
+                        str(a.get("name") or ""),
+                        str(a.get("agent_name") or ""),
+                        str(a.get("pane_id") or ""),
+                    ):
+                        matches.append(a)
                 if len(matches) == 1:
-                    runner = normalize_transcript_runner(matches[0].get("runner", ""))
+                    runner, pid, agent_cwd, session_ref = self._extract_herdr_agent_identity(matches[0])
             cwd_hints = [c for c in (agent_cwd, cwd) if c]
             text, reason = read_target_transcript(
                 runner=runner,
@@ -1250,17 +1309,8 @@ class HerdrBackend:
         *,
         include_tab_labels: bool = True,
     ) -> list[dict[str, str]] | None:
-        res = _run([self.bin, "agent", "list"], check=False, timeout_s=5.0)
-        if res.returncode != 0 or not res.stdout.strip():
-            return None
-        try:
-            data = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            return None
-        raw = (data.get("result") or {}).get("agents")
+        raw = self._try_raw_herdr_agents()
         if raw is None:
-            raw = data.get("agents") if isinstance(data, dict) else None
-        if not isinstance(raw, list):
             return None
         ws_filter = "" if all_workspaces else (workspace_id or self.env.get("HERDR_WORKSPACE_ID", ""))
         tmap = self._herdr_tab_label_map(workspace_id=ws_filter) if include_tab_labels else None
@@ -2345,8 +2395,9 @@ class RexBackend:
         *,
         autostart: bool = True,
         timeout_s: float | None = None,
+        check: bool = False,
     ) -> str:
-        raw = self._capture_text(block_id, session_id, autostart=autostart, timeout_s=timeout_s)
+        raw = self._capture_text(block_id, session_id, autostart=autostart, timeout_s=timeout_s, check=check)
         return "\n".join(raw.splitlines()[-lines:])
 
     def _iter_window_blocks(self, win: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2677,16 +2728,21 @@ class RexBackend:
         *,
         require_settled: bool = False,
     ) -> str:
-        """Send text and Enter unless a trust/approval dialog or resumed work intervenes before Enter."""
+        """Send text and Enter unless a trust/approval dialog, capture error, or resumed work intervenes before Enter."""
         s_args = self._session_arg(session_id)
         _run([self.bin, "send", *s_args, "-b", block_id, "--", text])
         if self.send_delay_s > 0:
             time.sleep(self.send_delay_s)
-        if self._is_blocked(block_id, session_id):
-            return "blocked"
+        try:
+            if self._is_blocked(block_id, session_id, check_capture=require_settled):
+                return "blocked"
+        except BstackError:
+            return "capture_failed"
         if require_settled:
             cur_ps = self._block_program_status(block_id, session_id)
             cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
+            if cur_st == "blocked":
+                return "blocked"
             if cur_st not in ("idle", "done"):
                 return f"busy:{cur_st or 'none'}"
         _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
@@ -3192,14 +3248,14 @@ class RexBackend:
                     })
         return items
 
-    def _has_trust_dialog(self, block_id: str, session_id: str = "") -> bool:
-        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)))
+    def _has_trust_dialog(self, block_id: str, session_id: str = "", *, check: bool = False) -> bool:
+        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id, check=check)))
 
-    def _is_blocked(self, block_id: str, session_id: str = "") -> bool:
+    def _is_blocked(self, block_id: str, session_id: str = "", *, check_capture: bool = False) -> bool:
         ps = self._block_program_status(block_id, session_id)
         if ps and str(ps.get("state") or "") == "blocked":
             return True
-        return self._has_trust_dialog(block_id, session_id)
+        return self._has_trust_dialog(block_id, session_id, check=check_capture)
 
     def _send_to_block(
         self,
@@ -3215,7 +3271,7 @@ class RexBackend:
         require_idle: bool = False,
         require_settled: bool = False,
     ) -> dict[str, Any]:
-        if self._is_blocked(block_id, session_id):
+        if self._is_blocked(block_id, session_id, check_capture=require_settled):
             return {
                 "host": "rex",
                 "target": block_id,
@@ -3261,6 +3317,19 @@ class RexBackend:
                         "approve the dialog and inspect the pane before retrying."
                     ),
                 }
+            if line_res == "capture_failed":
+                return {
+                    "host": "rex",
+                    "target": block_id,
+                    "status": "error",
+                    "state": "capture_failed",
+                    "submitted": False,
+                    "text_typed": True,
+                    "note": (
+                        "Dialog check failed before Enter (text may already be in the input box); "
+                        "inspect the pane before retrying."
+                    ),
+                }
             if line_res.startswith("busy:"):
                 obs = line_res.split(":", 1)[1]
                 raise BstackError(
@@ -3276,7 +3345,7 @@ class RexBackend:
         try:
             before_ps = self._block_program_status(block_id, session_id)
             before_st = str(before_ps.get("state") or "") if before_ps else ""
-            if before_st == "blocked" or self._has_trust_dialog(block_id, session_id):
+            if before_st == "blocked" or self._has_trust_dialog(block_id, session_id, check=require_settled):
                 return {
                     "host": "rex",
                     "target": block_id,
@@ -3306,6 +3375,19 @@ class RexBackend:
                     "note": (
                         "Target pane became blocked before Enter (text may already be in the input box); "
                         "approve the dialog and inspect the pane before retrying."
+                    ),
+                }
+            if line_res == "capture_failed":
+                return {
+                    "host": "rex",
+                    "target": block_id,
+                    "status": "error",
+                    "state": "capture_failed",
+                    "submitted": False,
+                    "text_typed": True,
+                    "note": (
+                        "Dialog check failed before Enter (text may already be in the input box); "
+                        "inspect the pane before retrying."
                     ),
                 }
             if line_res.startswith("busy:"):
@@ -3458,7 +3540,7 @@ class RexBackend:
                         phase = "settled"
                     elif until == "working-then-settled" and cur_state in IMMEDIATE_SETTLED_STATES:
                         return {"host": "rex", "target": block_id, "state": cur_state}
-                elif phase == "settled" and cur_state in SETTLED_STATES and until != "working-then-settled":
+                elif phase == "settled" and (cur_state in SETTLED_STATES or cur_state in IMMEDIATE_SETTLED_STATES) and until != "working-then-settled":
                     if cur_state in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                         return {"host": "rex", "target": block_id, "state": "blocked"}
                     if not _should_ignore_startup_idle(cur_state):
@@ -3492,7 +3574,7 @@ class RexBackend:
                         pending_settled_since = None
                         last_osc_state = "working"
                     else:
-                        final_st = cur_st if cur_st in SETTLED_STATES else pending_settled_state
+                        final_st = cur_st if (cur_st in SETTLED_STATES or cur_st in IMMEDIATE_SETTLED_STATES) else pending_settled_state
                         if final_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                             return {"host": "rex", "target": block_id, "state": "blocked"}
                         return {"host": "rex", "target": block_id, "state": final_st}
@@ -3542,7 +3624,7 @@ class RexBackend:
                             if st == "working":
                                 pending_settled_state = None
                                 pending_settled_since = None
-                            elif st in SETTLED_STATES:
+                            elif st in SETTLED_STATES or st in IMMEDIATE_SETTLED_STATES:
                                 if st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                                     return {"host": "rex", "target": block_id, "state": "blocked"}
                                 if _should_ignore_startup_idle(st):
@@ -3589,7 +3671,7 @@ class RexBackend:
                     if is_fresh:
                         if phase == "working" and until == "working-then-settled" and cur_st in IMMEDIATE_SETTLED_STATES:
                             return {"host": "rex", "target": block_id, "state": cur_st}
-                        if phase == "settled" and cur_st in SETTLED_STATES:
+                        if phase == "settled" and (cur_st in SETTLED_STATES or cur_st in IMMEDIATE_SETTLED_STATES):
                             if cur_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                                 return {"host": "rex", "target": block_id, "state": "blocked"}
                             return {"host": "rex", "target": block_id, "state": cur_st}
@@ -4743,7 +4825,7 @@ def _lsof_open_paths(pid: int, env: dict[str, str] | None = None) -> list[str]:
     e = os.environ if env is None else env
     lsof_bin = e.get("BSTACK_LSOF_BIN") or "lsof"
     try:
-        res = _run([lsof_bin, "-Fn", "-p", str(pid)], check=False, timeout_s=3.0)
+        res = _run([lsof_bin, "-Fn", "-p", str(pid)], check=False, timeout_s=10.0)
     except (BstackError, OSError):
         return []
     if res.returncode != 0 and not res.stdout:
@@ -4933,9 +5015,13 @@ def _resolve_by_session_ref(
 
     if kind == "path":
         cand = Path(val)
-        if cand.is_file() and _is_within(cand, store_root):
-            return cand, ""
-        return None, f"{runner} session_ref path unavailable or outside store"
+        if not (cand.is_file() and _is_within(cand, store_root)):
+            return None, f"{runner} session_ref path unavailable or outside store"
+        if runner == "codex":
+            meta, ok = _codex_session_meta(cand)
+            if not ok or _is_codex_subagent(meta):
+                return None, "codex session_ref path is not an eligible top-level session"
+        return cand, ""
 
     if kind == "id":
         if not _is_safe_session_id(val):
@@ -4956,7 +5042,17 @@ def _resolve_by_session_ref(
                     ]
                 except OSError:
                     matches = []
-                elig = [p for p in matches if not _is_codex_subagent(_codex_session_meta(p)[0])]
+                elig: list[Path] = []
+                for p in matches:
+                    meta, ok = _codex_session_meta(p)
+                    if not ok or _is_codex_subagent(meta):
+                        continue
+                    mid = str(meta.get("id") or "").strip()
+                    if mid:
+                        if mid == val:
+                            elig.append(p)
+                    elif p.stem == val or p.stem.endswith(f"-{val}"):
+                        elig.append(p)
                 if len(elig) == 1:
                     return elig[0], ""
                 if len(elig) > 1:
@@ -4971,9 +5067,22 @@ def _resolve_by_session_ref(
                     ]
                 except OSError:
                     matches = []
-                if len(matches) == 1:
-                    return matches[0], ""
-                if len(matches) > 1:
+                elig_pi: list[Path] = []
+                for p in matches:
+                    try:
+                        with p.open("r", encoding="utf-8", errors="replace") as fh:
+                            first = json.loads(fh.readline(_META_LINE_MAX_BYTES).strip())
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        first = {}
+                    fid = str(first.get("id") or "").strip() if isinstance(first, dict) and first.get("type") == "session" else ""
+                    if fid:
+                        if fid == val:
+                            elig_pi.append(p)
+                    elif p.stem == val or p.stem.endswith(f"_{val}"):
+                        elig_pi.append(p)
+                if len(elig_pi) == 1:
+                    return elig_pi[0], ""
+                if len(elig_pi) > 1:
                     return None, f"ambiguous pi session ID '{val}'"
             return None, f"pi session '{val}' transcript file not yet created"
         if runner == "cursor":
@@ -5065,11 +5174,11 @@ def resolve_transcript_path(
 
     if norm_runner == "codex":
         sessions_root = home / ".codex" / "sessions"
-        # Tier 2: exact PID open files
+        # Tier 2: exact PID open files (fail closed on multiple eligible or unresolved open rollouts)
         if pid > 0:
-            open_cands: list[tuple[bool, Path]] = []
+            open_cands: list[Path] = []
             seen_open: set[Path] = set()
-            meta_truncated = False
+            unresolved_open = 0
             for raw_p in _lsof_open_paths(pid, env=e):
                 if not raw_p.endswith(".jsonl"):
                     continue
@@ -5084,21 +5193,18 @@ def resolve_transcript_path(
                 seen_open.add(rp)
                 meta, ok = _codex_session_meta(p)
                 if not ok:
-                    meta_truncated = True
+                    unresolved_open += 1
                     continue
                 if _is_codex_subagent(meta):
                     continue
-                open_cands.append((meta.get("source") == "cli", p))
-            if len(open_cands) == 1:
-                return open_cands[0][1], ""
-            if len(open_cands) > 1:
-                cli_only = [p for is_cli, p in open_cands if is_cli]
-                if len(cli_only) == 1:
-                    return cli_only[0], ""
-                return None, f"ambiguous: {len(open_cands)} open codex transcripts for pid {pid}"
-            if meta_truncated:
-                return None, "codex session_meta exceeded parser limit on open rollout"
-        # Tier 3: unambiguous CWD match
+                open_cands.append(p)
+            if len(open_cands) == 1 and unresolved_open == 0:
+                return open_cands[0], ""
+            if len(open_cands) > 1 or (len(open_cands) == 1 and unresolved_open > 0):
+                return None, f"ambiguous: {len(open_cands) + unresolved_open} open codex transcripts for pid {pid}"
+            if unresolved_open > 0:
+                return None, "codex open rollout metadata unresolved or exceeded parser limit"
+        # Tier 3: unambiguous CWD match (must complete scan before asserting uniqueness)
         if cwds and sessions_root.is_dir():
             try:
                 files = [p for p in sessions_root.rglob("*.jsonl") if p.is_file() and _is_within(p, sessions_root)]
@@ -5106,9 +5212,7 @@ def resolve_transcript_path(
                 files = []
             files.sort(key=_safe_mtime, reverse=True)
             matches: list[Path] = []
-            scanned = 0
             for p in files[:_CODEX_SCAN_LIMIT]:
-                scanned += 1
                 meta, ok = _codex_session_meta(p)
                 if not ok or _is_codex_subagent(meta):
                     continue
@@ -5117,10 +5221,10 @@ def resolve_transcript_path(
                     matches.append(p)
                     if len(matches) > 1:
                         return None, "ambiguous: multiple codex transcripts match cwd without session identity"
+            if len(files) > _CODEX_SCAN_LIMIT:
+                return None, f"codex CWD scan incomplete ({len(files)} files exceed limit {_CODEX_SCAN_LIMIT})"
             if len(matches) == 1:
                 return matches[0], ""
-            if len(files) > _CODEX_SCAN_LIMIT and scanned >= _CODEX_SCAN_LIMIT:
-                return None, f"codex CWD scan limit ({_CODEX_SCAN_LIMIT} files) reached without match"
         return None, "no transcript file found for codex"
 
     if norm_runner == "agy":
@@ -5292,26 +5396,21 @@ def _clean_cursor_user_text(text: str) -> str:
 
 def _recover_agy_full_content(
     compact_path: Path,
-    targets: list[tuple[int, int | None, str]],
+    targets: list[tuple[int, int, str]],
 ) -> dict[int, str]:
-    """Recover untruncated AGY content by validating both step_index and record type."""
+    """Recover untruncated AGY content by validating containment, step_index, and record type."""
     full_path = compact_path.with_name("transcript_full.jsonl")
-    if not targets or not full_path.is_file():
+    if not targets or not full_path.is_file() or not _is_within(full_path, compact_path.parent):
         return {}
 
     by_step: dict[int, list[tuple[int, str]]] = {}
-    by_line: dict[int, str] = {}
     for line_idx, step_idx, exp_type in targets:
-        if step_idx is not None:
-            by_step.setdefault(step_idx, []).append((line_idx, exp_type))
-        else:
-            by_line[line_idx] = exp_type
+        by_step.setdefault(step_idx, []).append((line_idx, exp_type))
 
     step_hits: dict[int, list[tuple[str, str]]] = {}
-    line_hits: dict[int, tuple[str, str]] = {}
     try:
         with full_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for f_idx, obj in _iter_jsonl_dicts(fh, prefilter=('"USER_INPUT"', '"PLANNER_RESPONSE"')):
+            for _, obj in _iter_jsonl_dicts(fh, prefilter=('"USER_INPUT"', '"PLANNER_RESPONSE"')):
                 otype = str(obj.get("type") or "")
                 content = obj.get("content")
                 if not isinstance(content, str) or not content.strip():
@@ -5319,8 +5418,6 @@ def _recover_agy_full_content(
                 raw_step = obj.get("step_index")
                 if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step in by_step:
                     step_hits.setdefault(raw_step, []).append((otype, content.strip()))
-                if f_idx in by_line:
-                    line_hits[f_idx] = (otype, content.strip())
     except OSError:
         return {}
 
@@ -5331,10 +5428,6 @@ def _recover_agy_full_content(
             typed_vals = {txt for otype, txt in hits if otype == exp_type}
             if len(typed_vals) == 1:
                 recovered[line_idx] = next(iter(typed_vals))
-    for line_idx, exp_type in by_line.items():
-        hit = line_hits.get(line_idx)
-        if hit and hit[0] == exp_type:
-            recovered[line_idx] = hit[1]
     return recovered
 
 
@@ -5362,28 +5455,35 @@ def _parse_claude_turns(fh: Any, limit: int) -> tuple[list[tuple[str, str]], int
 def _parse_codex_turns(fh: Any, limit: int) -> tuple[list[tuple[str, str]], int]:
     recent: deque[tuple[str, str]] = deque(maxlen=limit)
     total = 0
-    last_item: tuple[str, str] | None = None
+    last_entry: tuple[str, str, str] | None = None
     for _, obj in _iter_jsonl_dicts(fh, prefilter=('"message"', '"user_message"', '"agent_message"')):
         otype = obj.get("type")
         pl = obj.get("payload")
         if not isinstance(pl, dict):
             continue
+        source_kind = ""
         item: tuple[str, str] | None = None
         if otype == "response_item" and pl.get("type") == "message":
             role = pl.get("role")
             if role in ("user", "assistant"):
                 txt = _extract_text_content(pl.get("content"))
                 if txt and not (role == "user" and _is_codex_scaffold_user(txt)):
+                    source_kind = "response_item"
                     item = (role, txt)
         elif otype == "event_msg" and pl.get("type") in ("user_message", "agent_message"):
             role = "user" if pl.get("type") == "user_message" else "assistant"
             raw_msg = pl.get("message")
             txt = raw_msg.strip() if isinstance(raw_msg, str) else ""
             if txt and not (role == "user" and _is_codex_scaffold_user(txt)):
+                source_kind = "event_msg"
                 item = (role, txt)
-        if item is not None and item != last_item:
+        if item is not None:
+            # Deduplicate cross-source mirrors (response_item <-> event_msg) while preserving repeated same-source messages
+            if last_entry is not None and last_entry[0] != source_kind and last_entry[1] == item[0] and last_entry[2] == item[1]:
+                last_entry = (source_kind, item[0], item[1])
+                continue
             recent.append(item)
-            last_item = item
+            last_entry = (source_kind, item[0], item[1])
             total += 1
     return list(recent), total
 
@@ -5409,7 +5509,7 @@ def _parse_agy_turns(fh: Any, path: Path, limit: int) -> tuple[list[tuple[str, s
             if isinstance(raw_c, str) and raw_c.strip():
                 recent.append((idx, step_idx, "PLANNER_RESPONSE", "assistant", raw_c.strip(), trunc))
                 total += 1
-    needed = [(idx, step_idx, otype) for idx, step_idx, otype, _, _, trunc in recent if trunc]
+    needed = [(idx, step_idx, otype) for idx, step_idx, otype, _, _, trunc in recent if trunc and step_idx is not None]
     full_map = _recover_agy_full_content(path, needed)
     out_turns: list[tuple[str, str]] = []
     for idx, _, _, role, txt, _ in recent:

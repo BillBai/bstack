@@ -169,12 +169,12 @@ Choose the branch from the owner's argument:
      confirm before sending — unless the owner explicitly asked to interrupt/queue now (e.g.,
      "直接插队发" / "send now anyway").
    - Dispatch safely: cancel any existing background wait on `<target>`, then run synchronous
-     `bstack-host send <resolved-target> "<message>" --if-settled` for ordinary relays
+     `bstack-host send <resolved-target> "<message>" --if-settled --json` for ordinary relays
      (omitting `--if-settled` only when the owner explicitly authorized interrupting a
-     `working` pane). Verify `status=sent` and `submitted=true` before confirming or starting
-     a watch; if `status=blocked` (especially with `text_typed=true`) or `--if-settled`
-     refuses because `<target>` resumed `working`, inspect the pane for any partial draft
-     before retrying. Once confirmed sent, reply in 1–2 short lines and — if the capability
-     gate passes — launch one background
+     `working` pane). Verify `status == "sent"` and `submitted == true` in the JSON output
+     before confirming or starting a watch; if `submitted` is `false` (for example `blocked`
+     or `capture_failed` with `text_typed: true`) or `--if-settled` refuses because `<target>`
+     resumed `working`, inspect the pane for any partial draft before retrying. Once confirmed
+     sent, reply in 1–2 short lines and — if the capability gate passes — launch one background
      `bstack-host wait <resolved-target> --until settled --settle-debounce 15` (restoring
      continuous follow afterward if it was enabled).

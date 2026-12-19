@@ -106,7 +106,14 @@ hits `blocked`/`error` immediately).
 3. **Update `status.md` selectively:** edit `status.md` only if the session's stage,
    blocker, or completion state changed (skip routine back-and-forth chatter).
 4. Notify the owner **only** when it needs them or hit an anomaly, as a 1-line **pointer**
-   ([status.md](status.md), "Pointers"). Then restart the debounced wait loop.
+   ([status.md](status.md), "Pointers").
+   - Restart `bstack-host wait <name> --until working-then-settled --settle-debounce 45`
+     **only** after a normal `idle`/`done` wakeup.
+   - If the wait returned `blocked` (exit code `2`) or `error`, alert **once** and suspend
+     re-arming `working-then-settled` while that state persists (wait for owner clearance or
+     a state transition before resuming).
+   - If the wait returned `exited` or `bstack-host wait` failed with a command error (distinct
+     from exit code `2` `blocked`), alert **once** and stop watching that session.
 
 ## Check
 

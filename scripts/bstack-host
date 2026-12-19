@@ -374,7 +374,11 @@ def main(argv: list[str]) -> int:
                 require_settled=args.if_settled,
             )
             _emit(res, args.json)
-            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
+            if res.get("status") == "blocked" or res.get("state") == "blocked":
+                return 2
+            if res.get("status") == "error":
+                return 1
+            return 0
 
         if args.cmd == "wait":
             debounce_s = lib.resolve_settle_debounce(args.settle_debounce)
