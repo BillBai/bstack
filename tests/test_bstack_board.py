@@ -1263,6 +1263,59 @@ class TestBstackBoard(unittest.TestCase):
         s_ret_ord = {"host": "rex", "name": "shell", "label": "ctrl:demo-old", "state": "idle", "pane_id": "b_ret", "tab_id": "w1", "workspace_id": "s1"}
         self.assertIsNone(board._find_project_ctrl_session(pe_demo, p_status, [s_ret_ord]))
 
+    def test_r2_b06_catalog_reserved_numeric_projects_and_token_boundary(self) -> None:
+        pe_svc = board.ProjectEntry(name="service", workspace=Path("/tmp/service_workspace"), checkout=None)
+        pe_svc2026 = board.ProjectEntry(name="service-2026", workspace=Path("/tmp/service-2026_workspace"), checkout=None)
+        st_svc = board.StatusDoc(title="Status: service", needs_you=["approve design"])
+        st_svc2026 = board.StatusDoc(title="Status: service-2026", needs_you=["ship release"])
+
+        live_2026_only = [
+            {"host": "rex", "name": "ctrl-service-2026", "label": "ctrl:service-2026", "state": "idle", "pane_id": "b_2026", "tab_id": "w1", "workspace_id": "s1"},
+        ]
+        snap = board.BoardSnapshot(
+            role="chief",
+            cwd=Path("/tmp/chief_workspace"),
+            collected_at="12:00",
+            disk="100 GB Finder",
+            status=board.StatusDoc(title="Status: chief"),
+            archive=[],
+            live_sessions=live_2026_only,
+            projects=[(pe_svc, st_svc, [], []), (pe_svc2026, st_svc2026, [], [])],
+        )
+
+        # Both project cards and Needs You cards reserve ctrl:service-2026 for service-2026 (service stays offline)
+        proj_sec = board._build_chief_projects_section(snap, 60)
+        by_title = {c.title: c for g in proj_sec.groups for c in g.cards}
+        self.assertIsNone(by_title["service"].focus_target)
+        self.assertEqual(by_title["service-2026"].focus_target["pane_id"], "b_2026")
+
+        needs_sec = board._build_chief_needs_section(snap, 60)
+        needs_by_group = {g.label.split(" (", 1)[0]: g.cards for g in needs_sec.groups}
+        self.assertIsNone(needs_by_group["service"][0].focus_target)
+        self.assertEqual(needs_by_group["service-2026"][0].focus_target["pane_id"], "b_2026")
+
+        # When ctrl-service runs in an untyped window alongside ctrl:service-2026, each maps to its own pane
+        live_both = [
+            *live_2026_only,
+            {"host": "rex", "name": "ctrl-service", "label": "Window 1", "state": "idle", "pane_id": "b_svc", "tab_id": "w2", "workspace_id": "s2"},
+        ]
+        self.assertEqual(
+            board._find_project_ctrl_session(pe_svc, st_svc, live_both, catalog_project_names=["service", "service-2026"])["pane_id"],
+            "b_svc",
+        )
+
+        # Uncatalogued legacy ctrl:tater-2 still falls back to tater
+        pe_tater = board.ProjectEntry(name="tater", workspace=None, checkout=None)
+        live_leg = [{"host": "rex", "name": "ctrl-tater-2", "label": "ctrl:tater-2", "state": "idle", "pane_id": "b_t2", "tab_id": "wt", "workspace_id": "st"}]
+        self.assertEqual(
+            board._find_project_ctrl_session(pe_tater, st_svc, live_leg, catalog_project_names=["tater", "service"])["pane_id"],
+            "b_t2",
+        )
+
+        # Substring fallback must NOT match ctrl-microservice for project 'service'
+        live_micro = [{"host": "rex", "name": "ctrl-microservice", "label": "Window 1", "state": "idle", "pane_id": "b_m", "tab_id": "wm", "workspace_id": "sm"}]
+        self.assertIsNone(board._find_project_ctrl_session(pe_svc, st_svc, live_micro, catalog_project_names=["service"]))
+
 
 if __name__ == "__main__":
     unittest.main()

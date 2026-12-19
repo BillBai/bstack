@@ -1030,6 +1030,48 @@ class HerdrBackend:
                 return str(w.get("label") or "").strip()
         return ""
 
+    def _herdr_other_aliases(
+        self,
+        *,
+        tabs: list[dict[str, Any]],
+        panes: list[dict[str, Any]],
+        all_agents: list[dict[str, Any]],
+        exclude_tab_id: str = "",
+        exclude_pane_id: str = "",
+    ) -> dict[str, str]:
+        """Map lowercased alias -> owner description across other tabs, panes (local ws), and all live agents."""
+        owners: dict[str, str] = {}
+        for t in tabs:
+            tid = str(t.get("tab_id") or "")
+            tlbl = str(t.get("label") or "").strip()
+            if tid and tid != exclude_tab_id and tlbl:
+                owners.setdefault(tlbl.lower(), f"tab {tid}")
+        for p in panes:
+            pid = str(p.get("pane_id") or "")
+            ptab = str(p.get("tab_id") or "")
+            plbl = self._herdr_pane_label(p)
+            if not pid or not plbl:
+                continue
+            if exclude_pane_id:
+                if pid == exclude_pane_id:
+                    continue
+            elif exclude_tab_id and ptab == exclude_tab_id:
+                continue
+            owners.setdefault(plbl.lower(), f"pane {pid}")
+        for a in all_agents:
+            apid = str(a.get("pane_id") or "")
+            atab = str(a.get("tab_id") or "")
+            aname = str(a.get("name") or "").strip()
+            if not aname or aname == apid:
+                continue
+            if exclude_pane_id:
+                if apid == exclude_pane_id:
+                    continue
+            elif exclude_tab_id and atab == exclude_tab_id:
+                continue
+            owners.setdefault(aname.lower(), f"agent {apid or aname}")
+        return owners
+
     def _resolve_herdr_rename_context(
         self,
         *,
@@ -1057,26 +1099,37 @@ class HerdrBackend:
         is_explicit_tab_id = bool(target and HERDR_TAB_ID_RE.match(target))
         is_explicit_pane_id = bool(target and HERDR_PANE_ID_RE.match(target))
 
+        tabs: list[dict[str, Any]] | None = None
+        panes: list[dict[str, Any]] | None = None
+
         if target and not is_explicit_tab_id and not is_explicit_pane_id:
-            # Check cross-type text aliases (tab label vs agent name vs pane label) before choosing an owner
+            # Resolve text against ONE complete inventory of tabs, agents, and panes (B07a)
+            tabs = self._herdr_tabs(workspace_id=ws_hint)
+            if tabs is None:
+                raise BstackError("Failed to list Herdr tabs; refusing to resolve text target with incomplete inventory.")
+            panes = self._herdr_panes(workspace_id=ws_hint)
+            if panes is None:
+                raise BstackError("Failed to list Herdr panes; refusing to resolve text target with incomplete inventory.")
+
             t_low = target.strip().lower()
-            tab_matches = self._find_herdr_tabs_by_label(target, workspace_id=ws_hint)
+            tab_matches = [
+                t for t in tabs
+                if str(t.get("label") or "").strip().lower() == t_low and str(t.get("tab_id") or "")
+            ]
             agent_matches = [
                 a for a in all_agents
                 if (not workspace_id or a.get("workspace_id") == workspace_id)
                 and str(a.get("name") or "").strip().lower() == t_low
                 and str(a.get("name") or "").strip() != str(a.get("pane_id") or "")
             ]
-            ws_panes_probe = self._herdr_panes(workspace_id=ws_hint)
             pane_label_matches = [
-                p for p in (ws_panes_probe or [])
-                if self._herdr_pane_label(p).lower() == t_low
+                p for p in panes
+                if self._herdr_pane_label(p).lower() == t_low and str(p.get("pane_id") or "")
             ]
             owner_tabs: dict[str, list[str]] = {}
             for m in tab_matches:
-                tid = m.get("tab_id", "")
-                if tid:
-                    owner_tabs.setdefault(tid, []).append(f"tab {tid}")
+                tid = str(m.get("tab_id") or "")
+                owner_tabs.setdefault(tid, []).append(f"tab {tid}")
             for a in agent_matches:
                 tid = str(a.get("tab_id") or "")
                 pid = str(a.get("pane_id") or "")
@@ -1093,94 +1146,143 @@ class HerdrBackend:
                     f"Ambiguous Herdr target '{target}' matches multiple tabs ({desc}); "
                     "pass an explicit tab ID or pane ID."
                 )
-            if len(owner_tabs) == 1:
-                only_tid = next(iter(owner_tabs))
-                if not require_pane:
+            if not owner_tabs:
+                raise BstackError(f"Herdr target not found: '{target}'")
+
+            only_tid = next(iter(owner_tabs))
+            if not require_pane:
+                tab_id = only_tid
+                if tab_matches:
+                    ws = str(tab_matches[0].get("workspace_id") or ws_hint)
+                    anchor_tab_label = str(tab_matches[0].get("label") or "")
+                elif agent_matches:
+                    ws = str(agent_matches[0].get("workspace_id") or ws_hint)
+                    pane_id = str(agent_matches[0].get("pane_id") or "")
+                elif pane_label_matches:
+                    ws = str(pane_label_matches[0].get("workspace_id") or ws_hint)
+                    pane_id = str(pane_label_matches[0].get("pane_id") or "")
+            else:
+                matched_pids = {
+                    str(a.get("pane_id") or "") for a in agent_matches if a.get("pane_id")
+                } | {
+                    str(p.get("pane_id") or "") for p in pane_label_matches if p.get("pane_id")
+                }
+                if len(matched_pids) > 1:
+                    raise BstackError(
+                        f"Ambiguous Herdr target '{target}' matches multiple panes ({', '.join(sorted(matched_pids))}); "
+                        "pass an explicit pane ID."
+                    )
+                if len(matched_pids) == 1:
                     tab_id = only_tid
-                    if tab_matches:
-                        ws = tab_matches[0].get("workspace_id") or ws_hint
-                        anchor_tab_label = tab_matches[0].get("label", "")
-                    elif agent_matches:
-                        ws = agent_matches[0].get("workspace_id") or ws_hint
-                        pane_id = agent_matches[0].get("pane_id", "")
+                    pane_id = next(iter(matched_pids))
+                    if agent_matches:
+                        ws = str(agent_matches[0].get("workspace_id") or ws_hint)
                     elif pane_label_matches:
                         ws = str(pane_label_matches[0].get("workspace_id") or ws_hint)
-                        pane_id = str(pane_label_matches[0].get("pane_id") or "")
                 else:
-                    matched_pids = {
-                        str(a.get("pane_id") or "") for a in agent_matches if a.get("pane_id")
-                    } | {
-                        str(p.get("pane_id") or "") for p in pane_label_matches if p.get("pane_id")
-                    }
-                    if len(matched_pids) > 1:
+                    # Matched tab label uniquely; select its sole non-pair, non-board occupant
+                    tab_id = only_tid
+                    ws = str(tab_matches[0].get("workspace_id") or ws_hint)
+                    anchor_tab_label = str(tab_matches[0].get("label") or "")
+                    tab_agents = [a for a in all_agents if a.get("tab_id") == tab_id]
+                    non_comp = [
+                        a for a in tab_agents
+                        if not is_pair_agent_name(a.get("name", ""))
+                        and a.get("name", "").strip().lower() != BOARD_PANE_LABEL
+                    ]
+                    if len(non_comp) == 1:
+                        pane_id = non_comp[0].get("pane_id", "")
+                    elif len(non_comp) > 1:
+                        desc = ", ".join(f"{a.get('name', '')} ({a.get('pane_id', '')})" for a in non_comp)
                         raise BstackError(
-                            f"Ambiguous Herdr target '{target}' matches multiple panes ({', '.join(sorted(matched_pids))}); "
-                            "pass an explicit pane ID."
+                            f"Herdr tab '{target}' has multiple worker panes ({desc}); specify an agent name or pane ID."
                         )
-                    if len(matched_pids) == 1:
-                        tab_id = only_tid
-                        pane_id = next(iter(matched_pids))
-                        if agent_matches:
-                            ws = agent_matches[0].get("workspace_id") or ws_hint
-                        elif pane_label_matches:
-                            ws = str(pane_label_matches[0].get("workspace_id") or ws_hint)
-
-        if not tab_id and is_explicit_tab_id and not require_pane:
+                    else:
+                        non_board_panes = [
+                            p for p in panes
+                            if str(p.get("tab_id") or "") == tab_id and not self._is_herdr_board_pane(p)
+                        ]
+                        if len(non_board_panes) == 1:
+                            pane_id = str(non_board_panes[0].get("pane_id") or "")
+                        else:
+                            raise BstackError(f"Herdr tab '{target}' has no unambiguous targetable pane.")
+        elif is_explicit_tab_id:
             tab_ws = target.split(":", 1)[0]
             if workspace_id and tab_ws != workspace_id:
                 raise BstackError(f"Herdr tab '{target}' does not belong to workspace '{workspace_id}'.")
             ws = tab_ws or ws_hint
             tab_id = target
-
-        if not tab_id and (require_pane or target or self.env.get("HERDR_PANE_ID")):
-            anchor = self._resolve_herdr_anchor(target, workspace_id=workspace_id)
-            ws = anchor.get("workspace_id") or ws_hint
-            tab_id = anchor.get("tab_id", "")
-            pane_id = anchor.get("pane_id", "")
-            anchor_tab_label = anchor.get("tab_label", "")
-        elif not tab_id:
-            tab_id = self.env.get("HERDR_TAB_ID", "")
+            if require_pane:
+                anchor = self._resolve_herdr_anchor(target, workspace_id=ws)
+                pane_id = anchor.get("pane_id", "")
+                anchor_tab_label = anchor.get("tab_label", "")
+        elif is_explicit_pane_id:
+            pane_ws = target.split(":", 1)[0]
+            if workspace_id and pane_ws != workspace_id:
+                raise BstackError(f"Herdr pane '{target}' does not belong to workspace '{workspace_id}'.")
+            ws = pane_ws or ws_hint
+            pane_id = target
+            ag_match = next((a for a in all_agents if a.get("pane_id") == pane_id), None)
+            if ag_match:
+                tab_id = str(ag_match.get("tab_id") or "")
+                ws = str(ag_match.get("workspace_id") or ws)
+        else:
+            # Current caller context (no target specified)
+            if require_pane or self.env.get("HERDR_PANE_ID"):
+                anchor = self._resolve_herdr_anchor("", workspace_id=workspace_id)
+                ws = anchor.get("workspace_id") or ws_hint
+                tab_id = anchor.get("tab_id", "")
+                pane_id = anchor.get("pane_id", "")
+                anchor_tab_label = anchor.get("tab_label", "")
+            else:
+                tab_id = self.env.get("HERDR_TAB_ID", "")
 
         if not ws and tab_id and HERDR_TAB_ID_RE.match(tab_id):
             ws = tab_id.split(":", 1)[0]
         if not ws and pane_id and HERDR_PANE_ID_RE.match(pane_id):
             ws = pane_id.split(":", 1)[0]
 
-        tabs = self._herdr_tabs(workspace_id=ws)
-        if tabs is None:
-            raise BstackError("Failed to list Herdr tabs; refusing to proceed with unverified inventory.")
-        panes = self._herdr_panes(workspace_id=ws)
-        if (require_pane or for_handoff) and panes is None:
-            raise BstackError("Failed to list Herdr panes; refusing to proceed with unverified inventory.")
-
-        if tab_id and not any(str(t.get("tab_id") or "") == tab_id for t in tabs):
-            raise BstackError(f"Herdr tab '{tab_id}' not found in workspace '{ws}'.")
+        # Re-fetch tabs/panes only if not already fetched for this exact workspace
+        if tabs is None or ws != ws_hint:
+            tabs = self._herdr_tabs(workspace_id=ws)
+            if tabs is None:
+                raise BstackError("Failed to list Herdr tabs; refusing to proceed with unverified inventory.")
+        if panes is None or ws != ws_hint:
+            panes = self._herdr_panes(workspace_id=ws)
+            if panes is None:
+                raise BstackError("Failed to list Herdr panes; refusing to proceed with unverified inventory.")
 
         pane_obj = (
-            next((p for p in (panes or []) if str(p.get("pane_id") or "") == pane_id), None)
+            next((p for p in panes if str(p.get("pane_id") or "") == pane_id), None)
             if pane_id
             else None
         )
-        if require_pane or for_handoff:
+        if require_pane or for_handoff or is_explicit_pane_id:
             if not pane_id:
                 raise BstackError(f"Could not resolve Herdr pane_id for '{target or 'current'}'.")
             if pane_obj is None:
                 raise BstackError(f"Herdr pane '{pane_id}' not found in workspace '{ws}' pane inventory.")
-            p_tab = str(pane_obj.get("tab_id") or "")
-            p_ws = str(pane_obj.get("workspace_id") or "")
+            p_tab = str(pane_obj.get("tab_id") or "").strip()
+            if not p_tab:
+                raise BstackError(f"Herdr pane '{pane_id}' is missing required tab_id in pane inventory.")
+            p_ws = str(pane_obj.get("workspace_id") or "").strip()
             if p_ws and ws and p_ws != ws:
                 raise BstackError(f"Herdr pane '{pane_id}' belongs to workspace '{p_ws}', not '{ws}'.")
-            if p_tab and tab_id and p_tab != tab_id:
+            if tab_id and p_tab != tab_id:
                 raise BstackError(f"Herdr pane '{pane_id}' belongs to tab '{p_tab}', not '{tab_id}'.")
-            if not tab_id and p_tab:
-                tab_id = p_tab
-            if tab_id and not any(str(t.get("tab_id") or "") == tab_id for t in tabs):
-                raise BstackError(f"Herdr tab '{tab_id}' not found in workspace '{ws}'.")
+            tab_id = p_tab
+
+        if tab_id and not any(str(t.get("tab_id") or "") == tab_id for t in tabs):
+            raise BstackError(f"Herdr tab '{tab_id}' not found in workspace '{ws}'.")
 
         tab_obj = next((t for t in tabs if str(t.get("tab_id") or "") == tab_id), None)
         old_tab_label = str((tab_obj or {}).get("label") or anchor_tab_label or "").strip()
-        pane_label_known = pane_obj is not None
-        old_pane_label = self._herdr_pane_label(pane_obj) if pane_obj is not None else ""
+        if pane_obj is not None:
+            old_pane_label = self._herdr_pane_label(pane_obj)
+            pane_label_known = ("label" in pane_obj) or ("pane_label" in pane_obj) or bool(old_pane_label)
+        else:
+            old_pane_label = ""
+            pane_label_known = False
 
         agent_obj = (
             next((a for a in all_agents if a.get("pane_id") == pane_id), None)
@@ -1222,23 +1324,14 @@ class HerdrBackend:
                         "run handoff from the coordinator tab or pass --from ctrl:<base>."
                     )
 
-        other_tab_labels = {
-            str(t.get("label") or "").strip().lower()
-            for t in tabs
-            if str(t.get("tab_id") or "") != tab_id and str(t.get("label") or "").strip()
-        }
-        other_agent_names = {
-            str(a.get("name") or "").strip().lower()
-            for a in all_agents
-            if a.get("pane_id") != pane_id
-            and str(a.get("name") or "").strip()
-            and str(a.get("name") or "").strip() != str(a.get("pane_id") or "")
-        }
-        other_pane_labels = {
-            self._herdr_pane_label(p).lower()
-            for p in (panes or [])
-            if str(p.get("pane_id") or "") != pane_id and self._herdr_pane_label(p)
-        }
+        other_alias_map = self._herdr_other_aliases(
+            tabs=tabs,
+            panes=panes,
+            all_agents=all_agents,
+            exclude_tab_id=tab_id,
+            exclude_pane_id=pane_id,
+        )
+        other_all_aliases = set(other_alias_map.keys())
 
         return {
             "workspace_id": ws,
@@ -1249,8 +1342,8 @@ class HerdrBackend:
             "old_pane_label": old_pane_label,
             "pane_label_known": pane_label_known,
             "has_registered_agent": has_registered_agent,
-            "other_tab_labels": other_tab_labels,
-            "other_pane_names": other_agent_names | other_pane_labels,
+            "other_all_aliases": other_all_aliases,
+            "other_alias_map": other_alias_map,
         }
 
     def _plan_herdr_rename_cmds(
@@ -1275,9 +1368,74 @@ class HerdrBackend:
                 cmds.append([self.bin, "pane", "rename", pane_id, new_pane_name])
         return cmds
 
+    def _guarded_herdr_partial_rollback(
+        self,
+        *,
+        workspace_id: str,
+        tab_id: str,
+        pane_id: str,
+        completed_steps: list[dict[str, Any]],
+        incomplete_notes: list[str],
+    ) -> tuple[bool, list[str]]:
+        """Reconcile live Herdr inventory before undoing each completed rename step (B02 + B07b)."""
+        if not completed_steps:
+            return (len(incomplete_notes) == 0), list(incomplete_notes)
+        try:
+            tabs = self._herdr_tabs(workspace_id=workspace_id)
+            all_agents = self._try_list_sessions(all_workspaces=True, include_tab_labels=False)
+            panes = self._herdr_panes(workspace_id=workspace_id)
+        except BstackError as exc:
+            return False, [*incomplete_notes, f"skipped rollback (inventory check failed: {exc})"]
+        if tabs is None or all_agents is None or panes is None:
+            return False, [*incomplete_notes, "skipped rollback (cannot reconcile live Herdr inventory)"]
+
+        other_owners = self._herdr_other_aliases(
+            tabs=tabs,
+            panes=panes,
+            all_agents=all_agents,
+            exclude_tab_id=tab_id,
+            exclude_pane_id=pane_id,
+        )
+        cur_tab = next((t for t in tabs if str(t.get("tab_id") or "") == tab_id), None)
+        cur_pane = next((p for p in panes if str(p.get("pane_id") or "") == pane_id), None) if pane_id else None
+        cur_ag = next((a for a in all_agents if a.get("pane_id") == pane_id), None) if pane_id else None
+
+        issues: list[str] = list(incomplete_notes)
+        for step in reversed(completed_steps):
+            kind = step["kind"]
+            expected = step["expected"]
+            restore_name = step["restore_name"]
+            rb_cmd = step["rb_cmd"]
+
+            if kind == "tab":
+                if cur_tab is None or str(cur_tab.get("label") or "").strip() != expected:
+                    issues.append(f"skipped tab rollback: tab '{tab_id}' no longer holds '{expected}'")
+                    continue
+            elif kind == "agent":
+                if cur_ag is None or str(cur_ag.get("name") or "").strip() != expected:
+                    issues.append(f"skipped agent rollback: pane '{pane_id}' no longer holds agent '{expected}'")
+                    continue
+            elif kind == "pane":
+                if cur_pane is None or self._herdr_pane_label(cur_pane) != expected:
+                    issues.append(f"skipped pane rollback: pane '{pane_id}' no longer holds label '{expected}'")
+                    continue
+
+            if restore_name and restore_name.lower() in other_owners:
+                issues.append(
+                    f"skipped {kind} rollback to '{restore_name}': {other_owners[restore_name.lower()]} already owns it"
+                )
+                continue
+
+            res = _run(rb_cmd, check=False)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                issues.append(f"{shlex.join(rb_cmd)} (rc={res.returncode}: {detail})")
+        return (len(issues) == 0), issues
+
     def _apply_herdr_rename(
         self,
         *,
+        workspace_id: str,
         tab_id: str,
         pane_id: str,
         new_tab_label: str = "",
@@ -1289,40 +1447,65 @@ class HerdrBackend:
         pane_label_known: bool = True,
     ) -> tuple[list[list[str]], list[str]]:
         rollback_cmds: list[list[str]] = []
+        completed_steps: list[dict[str, Any]] = []
         incomplete_notes: list[str] = []
 
-        def _exec(cmd: list[str], rb: list[str] | None, missing_note: str = "") -> None:
+        def _exec(
+            kind: str,
+            cmd: list[str],
+            rb: list[str] | None,
+            expected: str,
+            restore_name: str,
+            missing_note: str = "",
+        ) -> None:
             res = _run(cmd, check=False)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout).strip()
-                rb_ok, rb_errs = _run_rollback(rollback_cmds)
                 rb_note = ""
-                if rollback_cmds or incomplete_notes:
-                    if rb_ok and not incomplete_notes:
+                if completed_steps or incomplete_notes:
+                    rb_ok, rb_issues = self._guarded_herdr_partial_rollback(
+                        workspace_id=workspace_id,
+                        tab_id=tab_id,
+                        pane_id=pane_id,
+                        completed_steps=completed_steps,
+                        incomplete_notes=incomplete_notes,
+                    )
+                    if rb_ok:
                         rb_note = " (rolled back prior rename steps)"
                     else:
-                        parts = [*rb_errs, *incomplete_notes]
-                        rb_note = f" (incomplete rollback: {'; '.join(parts)})"
+                        rb_note = f" (incomplete/skipped rollback: {'; '.join(rb_issues)})"
                 raise BstackError(f"Herdr rename failed ({res.returncode}): {shlex.join(cmd)}\n{detail}{rb_note}")
             if rb:
                 rollback_cmds.append(rb)
+                completed_steps.append({
+                    "kind": kind,
+                    "rb_cmd": rb,
+                    "expected": expected,
+                    "restore_name": restore_name,
+                })
             elif missing_note:
                 incomplete_notes.append(missing_note)
 
         if new_tab_label and new_tab_label != old_tab_label:
             _exec(
+                "tab",
                 [self.bin, "tab", "rename", tab_id, new_tab_label],
                 [self.bin, "tab", "rename", tab_id, old_tab_label] if old_tab_label else None,
+                new_tab_label,
+                old_tab_label,
                 missing_note=f"tab {tab_id} had no prior label to restore",
             )
         if new_pane_name and has_registered_agent and new_pane_name != old_agent_name:
             _exec(
+                "agent",
                 [self.bin, "agent", "rename", pane_id, new_pane_name],
                 (
                     [self.bin, "agent", "rename", pane_id, old_agent_name]
                     if old_agent_name
                     else [self.bin, "agent", "rename", pane_id, "--clear"]
                 ),
+                new_pane_name,
+                old_agent_name,
             )
         if new_pane_name and new_pane_name != old_pane_label:
             if old_pane_label:
@@ -1333,8 +1516,15 @@ class HerdrBackend:
                 pane_note = ""
             else:
                 pane_rb = None
-                pane_note = f"pane {pane_id} prior label was unverified and could not be safely restored"
-            _exec([self.bin, "pane", "rename", pane_id, new_pane_name], pane_rb, missing_note=pane_note)
+                pane_note = f"pane {pane_id} prior label field was absent and could not be safely cleared"
+            _exec(
+                "pane",
+                [self.bin, "pane", "rename", pane_id, new_pane_name],
+                pane_rb,
+                new_pane_name,
+                old_pane_label,
+                missing_note=pane_note,
+            )
         return rollback_cmds, incomplete_notes
 
     def _reconcile_herdr_rollback(
@@ -1353,10 +1543,13 @@ class HerdrBackend:
         clean_name: str,
         create_attempted: bool,
     ) -> tuple[bool, str]:
-        """Reconcile live Herdr inventory before rolling back a failed handoff."""
-        tabs = self._herdr_tabs(workspace_id=workspace_id)
-        all_agents = self._try_list_sessions(all_workspaces=True, include_tab_labels=False)
-        panes = self._herdr_panes(workspace_id=workspace_id)
+        """Reconcile live Herdr inventory across all cross-type aliases before rolling back (B02 + B07b + B04s)."""
+        try:
+            tabs = self._herdr_tabs(workspace_id=workspace_id)
+            all_agents = self._try_list_sessions(all_workspaces=True, include_tab_labels=False)
+            panes = self._herdr_panes(workspace_id=workspace_id)
+        except BstackError as exc:
+            return False, f"cannot reconcile live Herdr inventory after failure: {exc}"
         if tabs is None or all_agents is None or panes is None:
             return False, "cannot reconcile live Herdr inventory after failure"
 
@@ -1373,34 +1566,47 @@ class HerdrBackend:
             if cur_ag is None or str(cur_ag.get("name") or "").strip() != retired_name:
                 return False, f"retiring agent on '{pane_id}' no longer holds name '{retired_name}'"
 
-        tab_names_to_check = {old_tab_label.lower()} if old_tab_label else set()
+        other_owners = self._herdr_other_aliases(
+            tabs=tabs,
+            panes=panes,
+            all_agents=all_agents,
+            exclude_tab_id=tab_id,
+            exclude_pane_id=pane_id,
+        )
+        names_to_check: list[str] = []
+        for nm in (old_tab_label, old_agent_name, old_pane_label):
+            if nm and nm.strip():
+                names_to_check.append(nm.strip())
         if create_attempted:
-            tab_names_to_check.add(clean_tab.lower())
-        for t in tabs:
-            tid = str(t.get("tab_id") or "")
-            tlbl = str(t.get("label") or "").strip()
-            if tid != tab_id and tlbl.lower() in tab_names_to_check:
-                return False, f"tab '{tid}' already owns '{tlbl}'"
+            names_to_check.extend([clean_tab, clean_name])
 
-        agent_names_to_check = {old_agent_name.lower()} if old_agent_name else set()
-        if create_attempted:
-            agent_names_to_check.add(clean_name.lower())
-        for a in all_agents:
-            apid = str(a.get("pane_id") or "")
-            aname = str(a.get("name") or "").strip()
-            if apid != pane_id and aname and aname != apid and aname.lower() in agent_names_to_check:
-                return False, f"agent on pane '{apid}' already owns '{aname}'"
-
-        pane_names_to_check = {old_pane_label.lower()} if old_pane_label else set()
-        if create_attempted:
-            pane_names_to_check.add(clean_name.lower())
-        for p in panes:
-            ppid = str(p.get("pane_id") or "")
-            plbl = self._herdr_pane_label(p)
-            if ppid != pane_id and plbl.lower() in pane_names_to_check:
-                return False, f"pane '{ppid}' already owns '{plbl}'"
+        for nm in names_to_check:
+            owner = other_owners.get(nm.lower())
+            if owner:
+                return False, f"{owner} already owns '{nm}'"
 
         return True, ""
+
+    def _verify_herdr_clean_before_create(
+        self,
+        *,
+        workspace_id: str,
+        clean_tab: str,
+        clean_name: str,
+    ) -> None:
+        """Fail-closed pre-create inventory recheck right before `herdr tab create` (B02)."""
+        tabs = self._herdr_tabs(workspace_id=workspace_id)
+        all_agents = self._try_list_sessions(all_workspaces=True, include_tab_labels=False)
+        panes = self._herdr_panes(workspace_id=workspace_id)
+        if tabs is None or all_agents is None or panes is None:
+            raise BstackError("Pre-create Herdr inventory verification failed; withholding tab create.")
+        owners = self._herdr_other_aliases(tabs=tabs, panes=panes, all_agents=all_agents)
+        for cand in (clean_tab, clean_name):
+            owner = owners.get(cand.lower())
+            if owner:
+                raise BstackError(
+                    f"Competing Herdr target ({owner}) appeared owning '{cand}' before create; withholding launch."
+                )
 
     def _validate_herdr_rename_target(
         self,
@@ -1414,10 +1620,15 @@ class HerdrBackend:
             raise BstackError(f"Could not resolve Herdr tab_id for '{target or 'current'}'.")
         if new_name and not ctx["pane_id"]:
             raise BstackError(f"Could not resolve Herdr pane_id for '{target or 'current'}'.")
-        if new_tab and new_tab.lower() in ctx["other_tab_labels"]:
-            raise BstackError(f"Herdr tab '{new_tab}' already exists in workspace '{ctx['workspace_id']}'.")
-        if new_name and new_name.lower() in ctx["other_pane_names"]:
-            raise BstackError(f"Herdr pane/agent '{new_name}' already exists.")
+        other_map = ctx["other_alias_map"]
+        if new_tab and new_tab.lower() in other_map:
+            raise BstackError(
+                f"Herdr alias '{new_tab}' already owned by {other_map[new_tab.lower()]}; choose a unique name."
+            )
+        if new_name and new_name.lower() in other_map:
+            raise BstackError(
+                f"Herdr alias '{new_name}' already owned by {other_map[new_name.lower()]}; choose a unique name."
+            )
 
     def rename(
         self,
@@ -1432,8 +1643,8 @@ class HerdrBackend:
         new_name = validate_agent_name(name.strip()) if name.strip() else ""
         if not new_tab and not new_name:
             raise BstackError("Specify at least one of --tab-label or --name.")
-        if new_name and new_name.lower() == BOARD_PANE_LABEL:
-            raise BstackError(f"Cannot assign reserved companion name '{BOARD_PANE_LABEL}' via rename.")
+        if new_name and new_name.lower() in (BOARD_PANE_LABEL, "shell"):
+            raise BstackError(f"Cannot assign reserved name '{new_name}' via rename.")
 
         if dry_run:
             try:
@@ -1502,6 +1713,7 @@ class HerdrBackend:
         self._validate_herdr_rename_target(ctx=ctx, target=target, new_tab=new_tab, new_name=new_name)
 
         self._apply_herdr_rename(
+            workspace_id=ctx["workspace_id"],
             tab_id=ctx["tab_id"],
             pane_id=ctx["pane_id"],
             new_tab_label=new_tab,
@@ -1624,8 +1836,8 @@ class HerdrBackend:
                 base=base,
                 clean_tab_label=clean_tab,
                 clean_pane_name=clean_name,
-                occupied_tab_labels=ctx["other_tab_labels"],
-                occupied_pane_names=ctx["other_pane_names"],
+                occupied_tab_labels=ctx["other_all_aliases"],
+                occupied_pane_names=ctx["other_all_aliases"],
             )
             rename_cmds = self._plan_herdr_rename_cmds(
                 tab_id=ctx["tab_id"],
@@ -1695,11 +1907,12 @@ class HerdrBackend:
             base=base,
             clean_tab_label=clean_tab,
             clean_pane_name=clean_name,
-            occupied_tab_labels=ctx["other_tab_labels"],
-            occupied_pane_names=ctx["other_pane_names"],
+            occupied_tab_labels=ctx["other_all_aliases"],
+            occupied_pane_names=ctx["other_all_aliases"],
         )
 
         rollback_cmds, incomplete_rb_notes = self._apply_herdr_rename(
+            workspace_id=ws,
             tab_id=tab_id,
             pane_id=pane_id,
             new_tab_label=retired_tab,
@@ -1712,13 +1925,23 @@ class HerdrBackend:
         )
 
         create_attempted = False
+        boot_submitted = False
         fresh_spawned: dict[str, Any] = {}
 
         def _mark_create_attempt() -> None:
             nonlocal create_attempted
             create_attempted = True
 
+        def _mark_submitted(_info: dict[str, Any]) -> None:
+            nonlocal boot_submitted
+            boot_submitted = True
+
         try:
+            self._verify_herdr_clean_before_create(
+                workspace_id=ws,
+                clean_tab=clean_tab,
+                clean_name=clean_name,
+            )
             res = self.spawn(
                 cwd=cwd,
                 label=clean_tab,
@@ -1734,13 +1957,25 @@ class HerdrBackend:
                 dry_run=False,
                 on_create_attempt=_mark_create_attempt,
                 on_spawned=lambda info: fresh_spawned.update(info),
+                on_submitted=_mark_submitted,
             )
         except BstackError as exc:
             if fresh_spawned:
+                ft = fresh_spawned.get("tab_id", "")
+                fp = fresh_spawned.get("pane_id", "")
+                if boot_submitted:
+                    raise BstackError(
+                        f"Handoff renamed retiring coordinator ({tab_id}/{pane_id}) to '{retired_tab}' / '{retired_name}' "
+                        f"and launched fresh tab '{clean_tab}' ({ft}/{fp}); boot prompt was ALREADY SUBMITTED "
+                        f"(submitted=true), but waiting for settlement failed/timed out: {exc}. "
+                        f"Inspect the fresh pane with 'bstack-host read {fp}' — do not replay the boot prompt "
+                        "or close the fresh tab solely due to wait timeout."
+                    ) from exc
                 raise BstackError(
                     f"Handoff renamed retiring coordinator ({tab_id}/{pane_id}) to '{retired_tab}' / '{retired_name}', "
-                    f"and created fresh tab '{clean_tab}' ({fresh_spawned.get('tab_id', '')}/{fresh_spawned.get('pane_id', '')}), "
-                    f"which then failed during startup: {exc}. Inspect or close the failed fresh tab before retrying."
+                    f"and created fresh tab '{clean_tab}' ({ft}/{fp}), "
+                    f"which then failed before boot prompt submission: {exc}. "
+                    "Inspect or close the failed fresh tab before retrying."
                 ) from exc
 
             can_rb, conflict_reason = self._reconcile_herdr_rollback(
@@ -1796,8 +2031,8 @@ class HerdrBackend:
             else:
                 res["note"] = (
                     f"Retiring coordinator was renamed to '{retired_tab}'; fresh coordinator '{clean_tab}' "
-                    "paused on a trust/approval prompt before boot prompt delivery. "
-                    "Approve it directly in the Herdr tab, inspect with read, then send the boot prompt only if missing."
+                    "paused on a trust/approval prompt before boot prompt delivery (submitted=false). "
+                    "Approve it directly in the Herdr tab, inspect with read, then send any withheld prompt only if missing."
                 )
         return res
 
@@ -3680,6 +3915,9 @@ class RexBackend:
                 "status": "blocked",
                 "state": "blocked",
                 "submitted": False,
+                "prompt_stage": "startup",
+                "delivery_stage": "startup",
+                "draft_pasted": False,
                 "workspace_id": session_id,
                 "tab_id": window_id,
                 "pane_id": block_id,
@@ -3712,6 +3950,9 @@ class RexBackend:
                     "status": "blocked",
                     "state": "blocked",
                     "submitted": False,
+                    "prompt_stage": "first_prompt",
+                    "delivery_stage": str(fp_res.get("delivery_stage") or ("after_submit" if first_prompt_submitted else "before_paste")),
+                    "draft_pasted": bool(fp_res.get("draft_pasted", False)),
                     "workspace_id": session_id,
                     "tab_id": window_id,
                     "pane_id": block_id,
@@ -3729,6 +3970,8 @@ class RexBackend:
         final_status = "launched"
         end_state = ""
         submitted = False
+        delivery_stage = ""
+        draft_pasted = False
         if prompt:
             res = self._send_to_block(
                 block_id=block_id,
@@ -3741,6 +3984,8 @@ class RexBackend:
                 on_submitted=on_submitted,
             )
             submitted = bool(res.get("submitted", False))
+            delivery_stage = str(res.get("delivery_stage") or "")
+            draft_pasted = bool(res.get("draft_pasted", False))
             if res.get("status") == "blocked" or res.get("state") == "blocked":
                 final_status = "blocked"
                 end_state = "blocked"
@@ -3767,9 +4012,35 @@ class RexBackend:
         }
         if first_prompt_submitted:
             out["first_prompt_submitted"] = True
+        if final_status == "blocked":
+            out["prompt_stage"] = "boot_prompt"
+            if delivery_stage:
+                out["delivery_stage"] = delivery_stage
+            out["draft_pasted"] = draft_pasted
         if end_state:
             out["state"] = end_state
         return out
+
+    def _verify_rex_clean_before_create(self, session_id: str, label: str, name: str) -> None:
+        """Fail-closed cross-type pre-create duplicate check right before `rex window new` (B02)."""
+        view_data = self._window_ls(session_id)
+        for win in view_data.get("windows") or []:
+            if not isinstance(win, dict):
+                continue
+            wid = str(win.get("window_id") or "")
+            wlabel = str(win.get("label") or "").strip()
+            if wlabel and wlabel.lower() in (label.lower(), name.lower()):
+                raise BstackError(
+                    f"Competing Rex window '{wid}' appeared owning '{wlabel}' before create; withholding launch."
+                )
+            for blk in self._iter_window_blocks(win):
+                bid = str(blk.get("block_id") or "")
+                blabel = str(blk.get("label") or "").strip()
+                if self._is_named_block_label(blabel) and blabel.lower() in (label.lower(), name.lower()):
+                    raise BstackError(
+                        f"Competing Rex block '{bid}' (in window '{wid}') appeared owning '{blabel}' before create; "
+                        "withholding launch."
+                    )
 
     def spawn(
         self,
@@ -3790,6 +4061,7 @@ class RexBackend:
         on_spawned: Callable[[dict[str, Any]], None] | None = None,
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
         require_block_rename: bool = False,
+        strict_cross_type_check: bool = False,
     ) -> dict[str, Any]:
         session_id = workspace_id or self.env.get("REX_BLOCK", "")
         win_cmd = [
@@ -3826,14 +4098,19 @@ class RexBackend:
         self.ensure_available()
         if not session_id:
             raise BstackError("REX_BLOCK is not set; run inside Rex or pass --session <id>")
-        self._check_duplicate_in_session(session_id, label, name)
+        if strict_cross_type_check:
+            self._verify_rex_clean_before_create(session_id, label, name)
+        else:
+            self._check_duplicate_in_session(session_id, label, name)
 
         if on_create_attempt is not None:
             on_create_attempt()
         created = _parse_json(_run(win_cmd).stdout, "rex window new")
-        window_id = str(created.get("window_id") or "")
-        block_ids = created.get("block_ids") or []
-        block_id = str(block_ids[0]) if block_ids else ""
+        raw_wid = created.get("window_id") if isinstance(created, dict) else None
+        window_id = raw_wid.strip() if isinstance(raw_wid, str) else ""
+        raw_blocks = created.get("block_ids") if isinstance(created, dict) else None
+        raw_bid = raw_blocks[0] if (isinstance(raw_blocks, list) and raw_blocks) else None
+        block_id = raw_bid.strip() if isinstance(raw_bid, str) else ""
         if (window_id or block_id) and on_spawned is not None:
             on_spawned({"host": "rex", "workspace_id": session_id, "tab_id": window_id, "pane_id": block_id})
         if not window_id or not block_id:
@@ -4208,6 +4485,69 @@ class RexBackend:
             cmds.append([self.bin, "block", "rename", *s_args, block_id, new_pane_name])
         return cmds
 
+    def _guarded_rex_partial_rollback(
+        self,
+        *,
+        session_id: str,
+        window_id: str,
+        block_id: str,
+        completed_steps: list[dict[str, Any]],
+    ) -> tuple[bool, list[str]]:
+        """Reconcile live Rex inventory before undoing each completed rename step (B02)."""
+        if not completed_steps:
+            return True, []
+        try:
+            view_data = self._window_ls(session_id)
+        except BstackError as exc:
+            return False, [f"skipped rollback (cannot reconcile live Rex inventory: {exc})"]
+
+        windows = [w for w in (view_data.get("windows") or []) if isinstance(w, dict)]
+        cur_win = next((w for w in windows if str(w.get("window_id") or "") == window_id), None)
+        cur_blk = (
+            next((b for b in self._iter_window_blocks(cur_win) if str(b.get("block_id") or "") == block_id), None)
+            if (cur_win is not None and block_id)
+            else None
+        )
+        other_owners: dict[str, str] = {}
+        for w in windows:
+            wid = str(w.get("window_id") or "")
+            wlbl = str(w.get("label") or "").strip()
+            if wid and wid != window_id and wlbl:
+                other_owners.setdefault(wlbl.lower(), f"window {wid}")
+            for b in self._iter_window_blocks(w):
+                bid = str(b.get("block_id") or "")
+                blbl = str(b.get("label") or "").strip()
+                if bid and bid != block_id and self._is_named_block_label(blbl):
+                    other_owners.setdefault(blbl.lower(), f"block {bid}")
+
+        issues: list[str] = []
+        for step in reversed(completed_steps):
+            kind = step["kind"]
+            expected = step["expected"]
+            restore_name = step["restore_name"]
+            rb_cmd = step["rb_cmd"]
+
+            if kind == "window":
+                if cur_win is None or str(cur_win.get("label") or "").strip() != expected:
+                    issues.append(f"skipped window rollback: window '{window_id}' no longer holds '{expected}'")
+                    continue
+            elif kind == "block":
+                if cur_blk is None or str(cur_blk.get("label") or "").strip() != expected:
+                    issues.append(f"skipped block rollback: block '{block_id}' no longer holds '{expected}'")
+                    continue
+
+            if restore_name and (kind == "window" or self._is_named_block_label(restore_name)):
+                owner = other_owners.get(restore_name.lower())
+                if owner:
+                    issues.append(f"skipped {kind} rollback to '{restore_name}': {owner} already owns it")
+                    continue
+
+            res = _run(rb_cmd, check=False)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                issues.append(f"{shlex.join(rb_cmd)} (rc={res.returncode}: {detail})")
+        return (len(issues) == 0), issues
+
     def _apply_rex_rename(
         self,
         *,
@@ -4221,31 +4561,49 @@ class RexBackend:
     ) -> list[list[str]]:
         s_args = self._session_arg(session_id)
         rollback_cmds: list[list[str]] = []
+        completed_steps: list[dict[str, Any]] = []
 
-        def _exec(cmd: list[str], rb: list[str]) -> None:
+        def _exec(kind: str, cmd: list[str], rb: list[str], expected: str, restore_name: str) -> None:
             res = _run(cmd, check=False)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout).strip()
-                rb_ok, rb_errs = _run_rollback(rollback_cmds)
                 rb_note = ""
-                if rollback_cmds:
+                if completed_steps:
+                    rb_ok, rb_issues = self._guarded_rex_partial_rollback(
+                        session_id=session_id,
+                        window_id=window_id,
+                        block_id=block_id,
+                        completed_steps=completed_steps,
+                    )
                     rb_note = (
                         " (rolled back prior rename steps)"
                         if rb_ok
-                        else f" (incomplete rollback: {'; '.join(rb_errs)})"
+                        else f" (incomplete/skipped rollback: {'; '.join(rb_issues)})"
                     )
                 raise BstackError(f"Rex rename failed ({res.returncode}): {shlex.join(cmd)}\n{detail}{rb_note}")
             rollback_cmds.append(rb)
+            completed_steps.append({
+                "kind": kind,
+                "rb_cmd": rb,
+                "expected": expected,
+                "restore_name": restore_name,
+            })
 
         if new_tab_label and new_tab_label != old_tab_label:
             _exec(
+                "window",
                 [self.bin, "window", "rename", *s_args, window_id, new_tab_label],
                 [self.bin, "window", "rename", *s_args, window_id, old_tab_label],
+                new_tab_label,
+                old_tab_label,
             )
         if new_pane_name and new_pane_name != old_pane_name:
             _exec(
+                "block",
                 [self.bin, "block", "rename", *s_args, block_id, new_pane_name],
                 [self.bin, "block", "rename", *s_args, block_id, old_pane_name],
+                new_pane_name,
+                old_pane_name,
             )
         return rollback_cmds
 
@@ -4333,8 +4691,8 @@ class RexBackend:
         new_name = validate_agent_name(name.strip()) if name.strip() else ""
         if not new_tab and not new_name:
             raise BstackError("Specify at least one of --tab-label or --name.")
-        if new_name and new_name.lower() == BOARD_PANE_LABEL:
-            raise BstackError(f"Cannot assign reserved companion name '{BOARD_PANE_LABEL}' via rename.")
+        if new_name and new_name.lower() in (BOARD_PANE_LABEL, "shell"):
+            raise BstackError(f"Cannot assign reserved name '{new_name}' via rename.")
 
         if dry_run:
             try:
@@ -4623,11 +4981,16 @@ class RexBackend:
         )
 
         create_attempted = False
+        boot_submitted = False
         fresh_spawned: dict[str, Any] = {}
 
         def _mark_create_attempt() -> None:
             nonlocal create_attempted
             create_attempted = True
+
+        def _mark_submitted(_info: dict[str, Any]) -> None:
+            nonlocal boot_submitted
+            boot_submitted = True
 
         try:
             res = self.spawn(
@@ -4645,14 +5008,27 @@ class RexBackend:
                 dry_run=False,
                 on_create_attempt=_mark_create_attempt,
                 on_spawned=lambda info: fresh_spawned.update(info),
+                on_submitted=_mark_submitted,
                 require_block_rename=True,
+                strict_cross_type_check=True,
             )
         except BstackError as exc:
             if fresh_spawned:
+                ft = fresh_spawned.get("tab_id", "")
+                fp = fresh_spawned.get("pane_id", "")
+                if boot_submitted:
+                    raise BstackError(
+                        f"Handoff renamed retiring coordinator ({win_id}/{blk_id}) to '{retired_tab}' / '{retired_name}' "
+                        f"and launched fresh tab '{clean_tab}' ({ft}/{fp}); boot prompt was ALREADY SUBMITTED "
+                        f"(submitted=true), but waiting for settlement failed/timed out: {exc}. "
+                        f"Inspect the fresh pane with 'bstack-host read {fp}' — do not replay the boot prompt "
+                        "or close the fresh tab solely due to wait timeout."
+                    ) from exc
                 raise BstackError(
                     f"Handoff renamed retiring coordinator ({win_id}/{blk_id}) to '{retired_tab}' / '{retired_name}', "
-                    f"and created fresh tab '{clean_tab}' ({fresh_spawned.get('tab_id', '')}/{fresh_spawned.get('pane_id', '')}), "
-                    f"which then failed during startup: {exc}. Inspect or close the failed fresh tab before retrying."
+                    f"and created fresh tab '{clean_tab}' ({ft}/{fp}), "
+                    f"which then failed before boot prompt submission: {exc}. "
+                    "Inspect or close the failed fresh tab before retrying."
                 ) from exc
 
             can_rb, conflict_reason = self._reconcile_rex_rollback(
@@ -4714,11 +5090,21 @@ class RexBackend:
                     "paused on an approval prompt after boot prompt submission (submitted=true). "
                     "Approve it directly in the Rex tab; do not replay the boot prompt."
                 )
-            else:
+            elif res.get("draft_pasted"):
+                pstage = str(res.get("prompt_stage") or "boot_prompt")
                 res["note"] = (
                     f"Retiring coordinator was renamed to '{retired_tab}'; fresh coordinator '{clean_tab}' "
-                    "paused on a trust/approval prompt before boot prompt delivery. "
-                    "Approve it directly in the Rex tab, inspect with read, then send the boot prompt only if missing."
+                    f"paused on an approval prompt after pasting {pstage} text before Enter "
+                    "(draft_pasted=true, submitted=false). Approve it directly in the Rex tab, inspect the "
+                    "input box for the pending draft, and submit without duplicating text."
+                )
+            else:
+                pstage = str(res.get("prompt_stage") or "startup")
+                res["note"] = (
+                    f"Retiring coordinator was renamed to '{retired_tab}'; fresh coordinator '{clean_tab}' "
+                    f"paused on a trust/approval prompt during {pstage} before boot prompt delivery "
+                    "(submitted=false). Approve it directly in the Rex tab, inspect with read, then send any "
+                    "withheld first prompt / boot prompt only if missing."
                 )
         return res
 
@@ -4854,6 +5240,8 @@ class RexBackend:
                 "status": "blocked",
                 "state": "blocked",
                 "submitted": False,
+                "delivery_stage": "before_paste",
+                "draft_pasted": False,
                 "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
             }
         if blk_state == "unverified":
@@ -4876,11 +5264,27 @@ class RexBackend:
                     "status": "blocked",
                     "state": "blocked",
                     "submitted": False,
-                    "note": "Target pane became blocked before Enter; approve the dialog directly in Rex.",
+                    "delivery_stage": "pasted_before_enter",
+                    "draft_pasted": True,
+                    "note": (
+                        "Target pane became blocked after pasting text and before Enter "
+                        "(draft_pasted=true, submitted=false); approve the dialog directly in Rex."
+                    ),
                 }
             if on_submitted is not None:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
-            return {"host": "rex", "target": block_id, "status": "sent", "submitted": True}
+            return {"host": "rex", "target": block_id, "status": "sent", "submitted": True, "delivery_stage": "after_submit", "draft_pasted": False}
+
+        initial_report_sig: tuple[int, int] | None = None
+        if report_file:
+            rp0 = Path(report_file)
+            if rp0.is_file():
+                try:
+                    st0 = rp0.stat()
+                    if st0.st_size > 0:
+                        initial_report_sig = (st0.st_size, st0.st_mtime_ns)
+                except OSError:
+                    pass
 
         # Subscribe FIRST, then re-verify not blocked (and still idle when require_idle) before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
@@ -4894,6 +5298,8 @@ class RexBackend:
                     "status": "blocked",
                     "state": "blocked",
                     "submitted": False,
+                    "delivery_stage": "before_paste",
+                    "draft_pasted": False,
                     "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
                 }
             cap_ok, cap_tail, cap_err = self._capture_dialog_tail_checked(block_id, session_id)
@@ -4908,6 +5314,8 @@ class RexBackend:
                     "status": "blocked",
                     "state": "blocked",
                     "submitted": False,
+                    "delivery_stage": "before_paste",
+                    "draft_pasted": False,
                     "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
                 }
             if require_idle and before_st != "idle":
@@ -4922,7 +5330,12 @@ class RexBackend:
                     "status": "blocked",
                     "state": "blocked",
                     "submitted": False,
-                    "note": "Target pane became blocked before Enter; approve the dialog directly in Rex.",
+                    "delivery_stage": "pasted_before_enter",
+                    "draft_pasted": True,
+                    "note": (
+                        "Target pane became blocked after pasting text and before Enter "
+                        "(draft_pasted=true, submitted=false); approve the dialog directly in Rex."
+                    ),
                 }
             if on_submitted is not None:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
@@ -4935,7 +5348,8 @@ class RexBackend:
                 report_file=report_file,
                 ignore_updated_at=before_updated,
                 runner=runner,
-                ignore_initial_idle=bool(report_file and before_ps is None),
+                ignore_initial_idle=(before_ps is None),
+                ignore_report_sig=initial_report_sig,
             )
             st = str(res["state"])
             return {
@@ -4944,6 +5358,8 @@ class RexBackend:
                 "status": "blocked" if st == "blocked" else "settled",
                 "state": st,
                 "submitted": True,
+                "delivery_stage": "after_submit",
+                "draft_pasted": False,
             }
         finally:
             stream.close()
@@ -5018,6 +5434,7 @@ class RexBackend:
         settle_debounce_s: float = 0.0,
         runner: str = "",
         ignore_initial_idle: bool = False,
+        ignore_report_sig: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         valid = ("settled", "working", "idle", "done", "blocked", "working-then-settled")
         if until not in valid:
@@ -5034,15 +5451,28 @@ class RexBackend:
         paste_seen_at: float | None = None
         report_path = Path(report_file) if report_file else None
 
+        def _fresh_report_sig() -> tuple[int, int] | None:
+            if report_path is None or not report_path.is_file():
+                return None
+            try:
+                st_info = report_path.stat()
+            except OSError:
+                return None
+            if st_info.st_size <= 0:
+                return None
+            sig = (st_info.st_size, st_info.st_mtime_ns)
+            if ignore_report_sig is not None and sig == ignore_report_sig:
+                return None
+            return sig
+
         def _should_ignore_startup_idle(st_val: str) -> bool:
             if st_val != "idle":
                 return False
-            no_report = report_path is None or not report_path.is_file() or report_path.stat().st_size == 0
-            if not no_report:
+            if report_path is not None and _fresh_report_sig() is not None:
                 return False
             if ignore_initial_idle and not saw_working_event:
                 return True
-            if report_path is not None:
+            if ignore_initial_idle or report_path is not None:
                 live_ps = self._block_program_status(block_id, session_id)
                 if live_ps and str(live_ps.get("state") or "") == "working":
                     return True
@@ -5053,12 +5483,12 @@ class RexBackend:
         if cur_snap:
             cur_state = str(cur_snap.get("state") or "")
             cur_upd = str(cur_snap.get("updated_at") or "")
-            if cur_state:
-                last_osc_state = cur_state
-                if cur_state == "working":
-                    saw_working = True
             is_fresh = (not ignore_updated_at) or (cur_upd and cur_upd != ignore_updated_at)
             if is_fresh:
+                if cur_state:
+                    last_osc_state = cur_state
+                    if cur_state == "working":
+                        saw_working = True
                 if phase == "working":
                     if cur_state == "working":
                         if until == "working":
@@ -5208,8 +5638,7 @@ class RexBackend:
                     report_path
                     and phase in ("settled", "done")
                     and last_osc_state != "working"
-                    and report_path.is_file()
-                    and report_path.stat().st_size > 0
+                    and _fresh_report_sig() is not None
                 ):
                     if last_osc_state is None and self._block_process(block_id, session_id).get("last_exit") is not None:
                         return {"host": "rex", "target": block_id, "state": "exited"}
@@ -5268,23 +5697,21 @@ class RexBackend:
 
             # Report-file fallback ONLY when block has never emitted OSC 7501 or is not actively working
             if report_path and phase in ("settled", "done") and last_osc_state != "working":
-                if report_path.is_file():
-                    st_info = report_path.stat()
-                    if st_info.st_size > 0:
-                        sig = (st_info.st_size, st_info.st_mtime_ns)
-                        if sig == last_report_sig:
-                            if (
-                                report_stable_since is not None
-                                and (time.monotonic() - report_stable_since) >= self.report_settle_s
-                            ):
-                                if last_osc_state is None and self._block_process(block_id, session_id).get("last_exit") is not None:
-                                    return {"host": "rex", "target": block_id, "state": "exited"}
-                                if self._has_trust_dialog(block_id, session_id):
-                                    return {"host": "rex", "target": block_id, "state": "blocked"}
-                                return {"host": "rex", "target": block_id, "state": "done"}
-                        else:
-                            last_report_sig = sig
-                            report_stable_since = time.monotonic()
+                sig = _fresh_report_sig()
+                if sig is not None:
+                    if sig == last_report_sig:
+                        if (
+                            report_stable_since is not None
+                            and (time.monotonic() - report_stable_since) >= self.report_settle_s
+                        ):
+                            if last_osc_state is None and self._block_process(block_id, session_id).get("last_exit") is not None:
+                                return {"host": "rex", "target": block_id, "state": "exited"}
+                            if self._has_trust_dialog(block_id, session_id):
+                                return {"host": "rex", "target": block_id, "state": "blocked"}
+                            return {"host": "rex", "target": block_id, "state": "done"}
+                    else:
+                        last_report_sig = sig
+                        report_stable_since = time.monotonic()
 
     def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
         del mode

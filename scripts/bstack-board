@@ -1657,6 +1657,7 @@ def _find_project_ctrl_session(
     pe: ProjectEntry,
     p_status: StatusDoc,
     live_sessions: list[dict[str, str]],
+    catalog_project_names: list[str] | tuple[str, ...] | set[str] = (),
 ) -> dict[str, str] | None:
     raw_status_txt = ""
     if pe.workspace and (pe.workspace / "control" / "status.md").is_file():
@@ -1665,8 +1666,21 @@ def _find_project_ctrl_session(
         except OSError:
             pass
     proj_low = pe.name.strip().lower()
+    proj_slug = re.sub(r"[^a-z0-9_-]+", "-", proj_low).strip("-")
     clean_label = lib.format_tab_label(pe.name, "ctrl").lower()
     clean_name = lib.sanitize_agent_name(clean_label, f"ctrl-{proj_low}").lower()
+
+    reserved_other_labels: set[str] = set()
+    reserved_other_names: set[str] = set()
+    for other in catalog_project_names:
+        o_low = str(other or "").strip().lower()
+        if not o_low or o_low == proj_low:
+            continue
+        o_lbl = lib.format_tab_label(other, "ctrl").lower()
+        reserved_other_labels.add(o_lbl)
+        o_nm = lib.sanitize_agent_name(o_lbl, f"ctrl-{o_low}").lower()
+        if o_nm != clean_name:
+            reserved_other_names.add(o_nm)
 
     def _effective_tab_label(sess: dict[str, str]) -> str:
         tl = sess.get("tab_label", "").strip().lower()
@@ -1711,6 +1725,9 @@ def _find_project_ctrl_session(
             continue
         if lib.is_non_ctrl_typed_name(full_label, sname):
             continue
+        # Reserve clean labels/names owned by other catalogued projects (e.g. service-2026 vs service)
+        if full_label in reserved_other_labels:
+            continue
 
         has_ctrl_tab = full_label.startswith("ctrl:")
         exact_tab = full_label == clean_label
@@ -1721,6 +1738,8 @@ def _find_project_ctrl_session(
         )
         # A conflicting lossless ctrl:<other-project> tab label disqualifies sanitized-name collisions
         if has_ctrl_tab and not exact_tab and not legacy_tab:
+            continue
+        if (not has_ctrl_tab) and sname in reserved_other_names:
             continue
 
         host = s.get("host", "").strip().lower()
@@ -1733,6 +1752,20 @@ def _find_project_ctrl_session(
         else:
             sole_occupant = True
 
+        exact_ctrl_legacy_name = bool(
+            (
+                sname.startswith("ctrl-")
+                and lib.normalize_coordinator_base(sname, strip_legacy_suffixes=True).lower() in (proj_low, proj_slug)
+            )
+            or (
+                proj_slug
+                and re.match(
+                    rf"^(?:control-{re.escape(proj_slug)}|{re.escape(proj_slug)}-(?:ctrl|control))(?:-[1-9]\d*)?$",
+                    sname,
+                )
+            )
+        )
+
         rank: int | None = None
         if exact_tab and sname == clean_name:
             rank = 0
@@ -1740,11 +1773,11 @@ def _find_project_ctrl_session(
             rank = 1
         elif exact_tab and sole_occupant:
             rank = 2
-        elif legacy_tab and (sname.startswith("ctrl-") or sname == full_label or sole_occupant):
-            rank = 3
         elif (not has_ctrl_tab) and sname == clean_name:
+            rank = 3
+        elif legacy_tab and (sname.startswith("ctrl-") or sname == full_label or sole_occupant):
             rank = 4
-        elif (not has_ctrl_tab) and proj_low in sname and ("ctrl" in sname or "control" in sname):
+        elif (not has_ctrl_tab) and exact_ctrl_legacy_name:
             rank = 5
         elif not has_ctrl_tab:
             pid = s.get("pane_id")
@@ -2333,10 +2366,11 @@ def _build_chief_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSection
         groups.append(SectionGroup(f"chief ({len(cards)})", cards))
 
     # 2. Per-project Needs You grouped cleanly by project
+    catalog_names = [p.name for p, _, _, _ in snap.projects]
     for pe, p_status, _, _ in snap.projects:
         if not p_status.needs_you:
             continue
-        ctrl_sess = _find_project_ctrl_session(pe, p_status, snap.live_sessions)
+        ctrl_sess = _find_project_ctrl_session(pe, p_status, snap.live_sessions, catalog_project_names=catalog_names)
         seen_texts.extend(p_status.needs_you)
         cards = [_make_card(pe.name, n, None, ctrl_sess) for n in p_status.needs_you]
         groups.append(SectionGroup(f"{pe.name} ({len(cards)})", cards))
@@ -2374,8 +2408,9 @@ def _build_chief_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSection
 def _build_chief_projects_section(snap: BoardSnapshot, col_w: int) -> ColumnSection:
     w = max(12, col_w - 2)
     cards: list[Card] = []
+    catalog_names = [p.name for p, _, _, _ in snap.projects]
     for pe, p_status, p_repos, p_wts in snap.projects:
-        ctrl_sess = _find_project_ctrl_session(pe, p_status, snap.live_sessions)
+        ctrl_sess = _find_project_ctrl_session(pe, p_status, snap.live_sessions, catalog_project_names=catalog_names)
         stale_warn = False
         age_tag = ""
         if p_status.mtime > 0:

@@ -94,23 +94,39 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
    - **Directory trust dialogs & failure safety:** never bypass a trust or approval prompt.
      If `bstack-host handoff` exits `2` (`status=blocked`), the rename succeeded and the fresh
      `ctrl:<base>` tab is waiting for owner approval — tell the owner to approve it directly
-     in `ctrl:<base>` (do not roll back or send keys). Approving the dialog alone does **not**
-     deliver a withheld boot prompt when `submitted=false`: after owner approval, inspect the
-     fresh pane via `bstack-host read <returned-pane-id> --lines 25` and send
-     `/bstack-control <role>` (or `/skill:bstack-control <role>` for `pi`) only if it did not
-     appear; never replay when `submitted=true`. If spawn fails before creating the fresh tab
-     and live inventory confirms the original names are still free, `bstack-host handoff`
-     rolls the retiring tab/pane back to its original name; otherwise it preserves the retired
-     names and reports both IDs for recovery.
+     in `ctrl:<base>` (do not roll back or send keys). Check `submitted`, `draft_pasted`, and
+     `prompt_stage` for recovery after owner approval:
+     - `submitted=false, draft_pasted=false`: approving the dialog alone does **not** deliver
+       the withheld prompt(s); inspect `<returned-pane-id>` via `bstack-host read` and send
+       any withheld `--first-prompt` and `/bstack-control <role>` (or `/skill:bstack-control
+       <role>` for `pi`) only if missing.
+     - `draft_pasted=true, submitted=false`: text was pasted into the input box right before
+       Enter was withheld; inspect `<returned-pane-id>` after approval and submit the pending
+       draft (or send only what is missing) without duplicating text.
+     - `submitted=true` (including if `--wait` later timed out after confirmed Enter): never
+       replay the boot prompt or close the fresh tab solely because settlement timed out —
+       inspect `<returned-pane-id>` with `bstack-host read` first.
+     If spawn fails before creating the fresh tab and live inventory confirms the original
+     names are still free, `bstack-host handoff` rolls the retiring tab/pane back to its
+     original name; otherwise it preserves the retired names and reports both IDs for recovery.
 3. Confirm the fresh tab booted and read `status.md` using the returned `pane_id`
    (`bstack-host read <returned-pane-id> --lines 25`).
 4. Stop starting new wait loops in the old session and tell the owner the fresh tab (`label` /
    `pane_id`) and the **exact returned** retired tab (`retired_label` / `retired_name`, which
    may carry `-old-2`, `-old-3`, or a truncated pane name). Leave closing the retired tab to
-   the owner; if the owner explicitly asks you to close it, verify the occupants of the
-   returned `retired_tab_id` first (`bstack-host list --workspace <workspace_id>`) and close
-   only that exact ID scoped to its workspace/session (`bstack-host close <retired_tab_id>
-   --tab --workspace <workspace_id>`), never a reconstructed `ctrl-<base>-old` name.
+   the owner; if the owner explicitly asks you to close it, inspect **all** panes in the
+   returned `retired_tab_id` first (never rely on a default table listing, which hides unnamed
+   shells on Rex and non-agent panes on Herdr):
+   - **Rex:** `bstack-host list --host rex --workspace <workspace_id> --all-panes --json`,
+     filtering entries with `tab_id == <retired_tab_id>`.
+   - **Herdr:** `herdr pane list --workspace <workspace_id>`, filtering entries with
+     `tab_id == <retired_tab_id>`.
+   Confirm the returned `retired_pane_id` is present and account for every sibling pane (stop
+   and ask the owner on missing inventory or any unexpected non-board sibling; if another live
+   pane shares the tab, close only `--pane <retired_pane_id>` instead of `--tab`). Only when
+   every occupant is accounted for, close that exact ID scoped to its workspace/session
+   (`bstack-host close <retired_tab_id> --tab --workspace <workspace_id>`), never a
+   reconstructed `ctrl-<base>-old` name.
 
 For ad-hoc tab/pane label fixes outside handoff, use `bstack-host rename [target] --tab-label
 <label> --name <pane-name>`.

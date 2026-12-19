@@ -4040,6 +4040,582 @@ sys.exit(9)
             self.assertEqual(r_s05r.returncode, 1)
             self.assertIn("bstack-board", r_s05r.stderr)
 
+    def test_r2_b07a_b07b_b04s_b08_herdr_inventory_cross_aliases_field_presence_and_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "herdr_r2.json"
+            lf = tmp_path / "herdr_r2.log"
+            mock_h = tmp_path / "mock-herdr-r2"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['workspace', 'list']:\n"
+                "    print(json.dumps({'result': {'workspaces': [{'workspace_id': 'w1', 'label': 'demo'}]}}))\n"
+                "elif args[:2] == ['tab', 'list']:\n"
+                "    print(json.dumps({'result': {'tabs': st['tabs']}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    n = st.get('pane_list_calls', 0) + 1\n"
+                "    st['pane_list_calls'] = n\n"
+                "    save()\n"
+                "    if st.get('fail_first_pane_list') and n == 1:\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'result': {'panes': st['panes']}}))\n"
+                "elif args[:2] == ['agent', 'list']:\n"
+                "    print(json.dumps({'result': {'agents': st['agents']}}))\n"
+                "elif args[:2] == ['agent', 'get']:\n"
+                "    a = next((x for x in st['agents'] if x['name'] == args[2] or x['pane_id'] == args[2]), None)\n"
+                "    if not a: sys.exit(1)\n"
+                "    print(json.dumps({'result': {'agent': a}}))\n"
+                "elif args[:2] == ['tab', 'rename']:\n"
+                "    for t in st['tabs']:\n"
+                "        if t['tab_id'] == args[2]: t['label'] = args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['agent', 'rename']:\n"
+                "    for a in st['agents']:\n"
+                "        if a['pane_id'] == args[2]: a['name'] = '' if args[3] == '--clear' else args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['pane', 'rename']:\n"
+                "    pid, lbl = (args[3], '') if '--clear' in args else (args[2], args[3])\n"
+                "    for p in st['panes']:\n"
+                "        if p['pane_id'] == pid: p['label'] = lbl\n"
+                "    save()\n"
+                "elif args[:2] == ['tab', 'create']:\n"
+                "    if st.get('fail_tab_create'):\n"
+                "        if st.get('inject_tab_on_create_fail'):\n"
+                "            st['tabs'].append(st['inject_tab_on_create_fail'])\n"
+                "            save()\n"
+                "        print('tab create failed', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    lbl = args[args.index('--label') + 1]\n"
+                "    st['tabs'].append({'tab_id': 'w1:t9', 'workspace_id': 'w1', 'label': lbl})\n"
+                "    st['panes'].append({'pane_id': 'w1:p9', 'tab_id': 'w1:t9', 'workspace_id': 'w1', 'label': ''})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'tab': {'tab_id': 'w1:t9'}, 'root_pane': {'pane_id': 'w1:p9'}}}))\n"
+                "elif args[:2] == ['agent', 'start']:\n"
+                "    st['agents'].append({'name': args[2], 'kind': 'claude', 'agent_status': 'idle', 'pane_id': 'w1:p9', 'tab_id': 'w1:t9', 'workspace_id': 'w1'})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['agent', 'prompt']:\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['pane', 'close']:\n"
+                "    st['panes'] = [p for p in st['panes'] if p['pane_id'] != args[2]]\n"
+                "    st['agents'] = [a for a in st['agents'] if a['pane_id'] != args[2]]\n"
+                "    save()\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+            env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1", "HERDR_BIN": str(mock_h)}
+
+            # B07a: transient first pane list failure refuses to resolve ambiguous text 'legacy'
+            sf.write_text(json.dumps({
+                "fail_first_pane_list": True,
+                "tabs": [
+                    {"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo-2"},
+                    {"tab_id": "w1:t2", "workspace_id": "w1", "label": "other"},
+                ],
+                "panes": [
+                    {"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1", "label": "legacy"},
+                ],
+                "agents": [
+                    {"name": "legacy", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"},
+                ],
+            }), encoding="utf-8")
+            r_b07a = self.run_host(["handoff", "--from", "legacy", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_b07a.returncode, 1)
+            self.assertIn("incomplete inventory", r_b07a.stderr)
+            self.assertNotIn('"rename"', lf.read_text(encoding="utf-8"))
+
+            # B07b: Herdr rejects cross-type clean collision (unrelated tab labelled ctrl-demo),
+            # advances retired pair together past unrelated tab labelled ctrl-demo-old,
+            # rejects standalone tab-label matching another agent, and blocks rollback on cross-type tab collision
+            sf.write_text(json.dumps({
+                "tabs": [
+                    {"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo-5"},
+                    {"tab_id": "w1:t2", "workspace_id": "w1", "label": "ctrl-demo"},
+                ],
+                "panes": [
+                    {"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1", "label": ""},
+                ],
+                "agents": [
+                    {"name": "ctrl-demo-5", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"},
+                ],
+            }), encoding="utf-8")
+            for extra in (["--dry-run"], []):
+                r_xclean = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", *extra, "--json"], env)
+                self.assertEqual(r_xclean.returncode, 1)
+                self.assertIn("already exists", r_xclean.stderr)
+
+            # Retired name colliding with unrelated tab 'ctrl-demo-old' advances BOTH to -old-2
+            sf.write_text(json.dumps({
+                "tabs": [
+                    {"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"},
+                    {"tab_id": "w1:t2", "workspace_id": "w1", "label": "ctrl-demo-old"},
+                ],
+                "panes": [
+                    {"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1", "label": ""},
+                ],
+                "agents": [
+                    {"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"},
+                ],
+            }), encoding="utf-8")
+            r_xret = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_xret.returncode, 0, r_xret.stdout + r_xret.stderr)
+            d_xret = json.loads(r_xret.stdout)
+            self.assertEqual(d_xret["retired_label"], "ctrl:demo-old-2")
+            self.assertEqual(d_xret["retired_name"], "ctrl-demo-old-2")
+
+            # Standalone rename rejects tab-label colliding with another agent name AND rejects reserved 'shell'
+            r_xren = self.run_host(["rename", "w1:t2", "--tab-label", "ctrl-demo", "--json"], env)
+            self.assertEqual(r_xren.returncode, 1)
+            self.assertIn("already owned", r_xren.stderr)
+            r_sh = self.run_host(["rename", "w1:p1", "--name", "shell", "--json"], env)
+            self.assertEqual(r_sh.returncode, 1)
+            self.assertIn("reserved", r_sh.stderr)
+
+            # Failed-create reconciliation skips rollback when competing tab takes 'ctrl-demo'
+            sf.write_text(json.dumps({
+                "fail_tab_create": True,
+                "inject_tab_on_create_fail": {"tab_id": "w1:t8", "workspace_id": "w1", "label": "ctrl-demo"},
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            r_xrb = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_xrb.returncode, 1)
+            self.assertIn("skipped rollback", r_xrb.stderr)
+            self.assertEqual(json.loads(sf.read_text(encoding="utf-8"))["agents"][0]["name"], "ctrl-demo-old")
+
+            # B04s: malformed pane missing tab_id rejected; pane omitting label field never calls --clear on rollback
+            sf.write_text(json.dumps({
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            r_notid = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_notid.returncode, 1)
+            self.assertIn("missing required tab_id", r_notid.stderr)
+
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "fail_tab_create": True,
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            r_nolbl = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_nolbl.returncode, 1)
+            self.assertIn("rollback was incomplete", r_nolbl.stderr)
+            self.assertNotIn("--clear", lf.read_text(encoding="utf-8"))
+
+            # B08 Herdr non-agent sibling check: pane list reveals unregistered sibling while default list hides it;
+            # closing --pane preserves sibling
+            sf.write_text(json.dumps({
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo-old"}],
+                "panes": [
+                    {"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl-demo-old"},
+                    {"pane_id": "w1:p_extra", "tab_id": "w1:t1", "workspace_id": "w1", "label": "notes-shell"},
+                ],
+                "agents": [{"name": "ctrl-demo-old", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            raw_pl = subprocess.run([str(mock_h), "pane", "list", "--workspace", "w1"], capture_output=True, text=True, check=True)
+            tab_panes = [p for p in json.loads(raw_pl.stdout)["result"]["panes"] if p["tab_id"] == "w1:t1"]
+            self.assertEqual(len(tab_panes), 2)
+            cl_p = self.run_host(["close", "w1:p1", "--pane", "--workspace", "w1", "--json"], env)
+            self.assertEqual(cl_p.returncode, 0, cl_p.stdout + cl_p.stderr)
+            self.assertEqual([p["pane_id"] for p in json.loads(sf.read_text(encoding="utf-8"))["panes"]], ["w1:p_extra"])
+
+    def test_r2_b02_b08_inner_rollback_pre_create_rechecks_null_block_and_rex_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Herdr inner partial rollback guarded + pre-create competing tab check
+            hsf = tmp_path / "herdr_b02_r2.json"
+            hlf = tmp_path / "herdr_b02_r2.log"
+            mock_h = tmp_path / "mock-herdr-b02-r2"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(hsf)!r})\n"
+                f"lf = Path({str(hlf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['workspace', 'list']: print(json.dumps({'result': {'workspaces': [{'workspace_id': 'w1', 'label': 'demo'}]}}))\n"
+                "elif args[:2] == ['tab', 'list']: print(json.dumps({'result': {'tabs': st['tabs']}}))\n"
+                "elif args[:2] == ['pane', 'list']: print(json.dumps({'result': {'panes': st['panes']}}))\n"
+                "elif args[:2] == ['agent', 'list']: print(json.dumps({'result': {'agents': st['agents']}}))\n"
+                "elif args[:2] == ['tab', 'rename']:\n"
+                "    for t in st['tabs']:\n"
+                "        if t['tab_id'] == args[2]: t['label'] = args[3]\n"
+                "    if st.get('inject_after_tab_rename') and not st.get('injected'):\n"
+                "        st['injected'] = True\n"
+                "        st['tabs'].append({'tab_id': 'w1:t_comp', 'workspace_id': 'w1', 'label': 'ctrl:demo'})\n"
+                "        st['panes'].append({'pane_id': 'w1:p_comp', 'tab_id': 'w1:t_comp', 'workspace_id': 'w1', 'label': ''})\n"
+                "    save()\n"
+                "elif args[:2] == ['agent', 'rename']:\n"
+                "    if st.get('fail_agent_rename'):\n"
+                "        print('agent rename err', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    for a in st['agents']:\n"
+                "        if a['pane_id'] == args[2]: a['name'] = args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['pane', 'rename']:\n"
+                "    pid, lbl = (args[3], '') if '--clear' in args else (args[2], args[3])\n"
+                "    for p in st['panes']:\n"
+                "        if p['pane_id'] == pid: p['label'] = lbl\n"
+                "    if st.get('inject_after_pane_rename') and not st.get('injected'):\n"
+                "        st['injected'] = True\n"
+                "        st['tabs'].append({'tab_id': 'w1:t_comp', 'workspace_id': 'w1', 'label': 'ctrl:demo'})\n"
+                "        st['panes'].append({'pane_id': 'w1:p_comp', 'tab_id': 'w1:t_comp', 'workspace_id': 'w1', 'label': ''})\n"
+                "    save()\n"
+                "elif args[:2] == ['tab', 'create']:\n"
+                "    print('SHOULD NOT CREATE', file=sys.stderr)\n"
+                "    sys.exit(99)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+            henv = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1", "HERDR_BIN": str(mock_h)}
+
+            # B02 Herdr inner partial rollback skipped when competing tab grabs ctrl:demo
+            hsf.write_text(json.dumps({
+                "inject_after_tab_rename": True,
+                "fail_agent_rename": True,
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            r_hi = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], henv)
+            self.assertEqual(r_hi.returncode, 1)
+            self.assertIn("skipped tab rollback", r_hi.stderr)
+            self.assertEqual([t["label"] for t in json.loads(hsf.read_text(encoding="utf-8"))["tabs"]], ["ctrl:demo-old", "ctrl:demo"])
+
+            # B02 Herdr pre-create recheck withholds tab create when competing tab appears after retirement
+            hlf.write_text("", encoding="utf-8")
+            hsf.write_text(json.dumps({
+                "inject_after_pane_rename": True,
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            r_hp = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], henv)
+            self.assertEqual(r_hp.returncode, 1)
+            self.assertIn("Competing Herdr target", r_hp.stderr)
+            self.assertNotIn('"create"', hlf.read_text(encoding="utf-8"))
+            self.assertEqual([t["label"] for t in json.loads(hsf.read_text(encoding="utf-8"))["tabs"]], ["ctrl:demo-old", "ctrl:demo"])
+
+            # 2. Rex inner partial rollback guarded + strict pre-create cross-type/failure check + null block_ids + shell sentinel + B08 siblings
+            rsf = tmp_path / "rex_b02_r2.json"
+            rlf = tmp_path / "rex_b02_r2.log"
+            mock_r = tmp_path / "mock-rex-b02-r2"
+            mock_r.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(rsf)!r})\n"
+                f"lf = Path({str(rlf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    n = st.get('ls_calls', 0) + 1\n"
+                "    st['ls_calls'] = n\n"
+                "    save()\n"
+                "    if st.get('fail_ls_at') == n:\n"
+                "        print('ls failed', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == args[-2]: w['label'] = args[-1]\n"
+                "    if st.get('inject_after_win_rename') and not st.get('injected'):\n"
+                "        st['injected'] = True\n"
+                "        st['windows'].append(st['inject_after_win_rename'])\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    if st.get('fail_block_rename'):\n"
+                "        print('blk rename err', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == args[-2]: b['label'] = args[-1]\n"
+                "    if st.get('inject_after_blk_rename') and not st.get('injected'):\n"
+                "        st['injected'] = True\n"
+                "        st['windows'].append(st['inject_after_blk_rename'])\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    if st.get('null_block_id'):\n"
+                "        print(json.dumps({'window_id': 'window:w_null', 'block_ids': [None]}))\n"
+                "        sys.exit(0)\n"
+                "    print('SHOULD NOT CREATE', file=sys.stderr)\n"
+                "    sys.exit(99)\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    if args[-1] == 'program_status': print(json.dumps({'records': []}))\n"
+                "    else: print(json.dumps({'last_exit': None, 'foreground': {'name': 'zsh', 'pid': 9}}))\n"
+                "elif args[:1] == ['capture']: print('shell')\n"
+                "elif args[:2] == ['block', 'close']:\n"
+                "    for w in st['windows']:\n"
+                "        w['layers'][0]['blocks'] = [b for b in w['layers'][0]['blocks'] if b['block_id'] != args[-1]]\n"
+                "    save()\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_r.chmod(mock_r.stat().st_mode | stat.S_IXUSR)
+            renv = {"REX_BLOCK": "block:b1", "REX_BIN": str(mock_r)}
+
+            # B02 Rex inner partial rollback skipped when competing window takes ctrl:demo
+            rsf.write_text(json.dumps({
+                "inject_after_win_rename": {"window_id": "window:w_comp", "label": "ctrl:demo", "focused_block_id": "block:b_c",
+                                            "layers": [{"blocks": [{"block_id": "block:b_c", "label": "ctrl-demo"}]}]},
+                "fail_block_rename": True,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }), encoding="utf-8")
+            r_ri = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], renv)
+            self.assertEqual(r_ri.returncode, 1)
+            self.assertIn("skipped window rollback", r_ri.stderr)
+            self.assertEqual([w["label"] for w in json.loads(rsf.read_text(encoding="utf-8"))["windows"]], ["ctrl:demo-old", "ctrl:demo"])
+
+            # B02 Rex pre-create cross-type competing window ('ctrl-demo') withholds window new
+            rlf.write_text("", encoding="utf-8")
+            rsf.write_text(json.dumps({
+                "inject_after_blk_rename": {"window_id": "window:w_comp", "label": "ctrl-demo", "focused_block_id": "block:b_c",
+                                            "layers": [{"blocks": [{"block_id": "block:b_c", "label": "other"}]}]},
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }), encoding="utf-8")
+            r_rp = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], renv)
+            self.assertEqual(r_rp.returncode, 1)
+            self.assertIn("Competing Rex window", r_rp.stderr)
+            self.assertNotIn('"new"', rlf.read_text(encoding="utf-8"))
+
+            # B02 Rex pre-create listing failure fails closed (withholds window new)
+            rlf.write_text("", encoding="utf-8")
+            rsf.write_text(json.dumps({
+                "fail_ls_at": 2,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }), encoding="utf-8")
+            r_rls = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], renv)
+            self.assertEqual(r_rls.returncode, 1)
+            self.assertNotIn('"new"', rlf.read_text(encoding="utf-8"))
+
+            # B02/B07s: [null] block_ids rejected without renaming literal "None" + reserved 'shell' rejected
+            rlf.write_text("", encoding="utf-8")
+            rsf.write_text(json.dumps({
+                "null_block_id": True,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }), encoding="utf-8")
+            r_null = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], renv)
+            self.assertEqual(r_null.returncode, 1)
+            self.assertIn("window:w_null", r_null.stderr)
+            self.assertNotIn('"None"', rlf.read_text(encoding="utf-8"))
+
+            r_rsh = self.run_host(["rename", "block:b1", "--name", "shell", "--json"], renv)
+            self.assertEqual(r_rsh.returncode, 1)
+            self.assertIn("reserved", r_rsh.stderr)
+
+            # B08 Rex non-agent sibling check: --all-panes --json reveals unnamed shell in retired tab,
+            # while default list hides it; closing --pane preserves the sibling shell
+            rsf.write_text(json.dumps({
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo-old", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [
+                                 {"block_id": "block:b1", "label": "ctrl-demo-old"},
+                                 {"block_id": "block:b_sh", "label": "shell"},
+                             ]}]}],
+            }), encoding="utf-8")
+            r_def = self.run_host(["list", "--host", "rex", "--workspace", "session:s1", "--json"], renv)
+            self.assertEqual(len(json.loads(r_def.stdout)), 1)
+            r_all = self.run_host(["list", "--host", "rex", "--workspace", "session:s1", "--all-panes", "--json"], renv)
+            all_in_tab = [x for x in json.loads(r_all.stdout) if x["tab_id"] == "window:w1"]
+            self.assertEqual(len(all_in_tab), 2)
+            cl_rp = self.run_host(["close", "block:b1", "--pane", "--workspace", "session:s1", "--json"], renv)
+            self.assertEqual(cl_rp.returncode, 0, cl_rp.stdout + cl_rp.stderr)
+            self.assertEqual(
+                [b["block_id"] for b in json.loads(rsf.read_text(encoding="utf-8"))["windows"][0]["layers"][0]["blocks"]],
+                ["block:b_sh"],
+            )
+
+    def test_r2_b05_s06_rex_startup_idle_queue_stale_report_and_delivery_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_b05_r2.json"
+            lf = tmp_path / "rex_b05_r2.log"
+            mock_r = tmp_path / "mock-rex-b05-r2"
+            mock_r.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == args[-2]: w['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == args[-2]: b['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': 'ctrl:demo', 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'shell'}]}]})\n"
+                "    save()\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "elif args[:2] == ['window', 'move']: sys.exit(0)\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    mode = st['mode']\n"
+                "    if m == 'program_status':\n"
+                "        if mode == 'queue_order':\n"
+                "            recs = [{'state': 'working', 'updated_at': 'w1'}] if st.get('entered') else []\n"
+                "            print(json.dumps({'records': recs}))\n"
+                "        elif mode == 'unchanged_idle':\n"
+                "            print(json.dumps({'records': [{'state': 'idle', 'updated_at': 't0'}]}))\n"
+                "        else:\n"
+                "            print(json.dumps({'records': []}))\n"
+                "    elif m == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'codex', 'pid': 55}}))\n"
+                "    elif m == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    mode = st['mode']\n"
+                "    if mode == 'unchanged_idle' and st.get('entered'):\n"
+                "        print('Approve action?\\nYes, proceed')\n"
+                "    elif mode == 'pasted_dialog' and st.get('pasted'):\n"
+                "        print('Approve command?\\nYes, proceed')\n"
+                "    else:\n"
+                "        print('codex ready')\n"
+                "elif args[:1] == ['send']:\n"
+                "    st['pasted'] = True\n"
+                "    save()\n"
+                "elif args[:1] == ['send-key']:\n"
+                "    st['entered'] = True\n"
+                "    save()\n"
+                "elif args[:1] == ['events']:\n"
+                "    mode = st['mode']\n"
+                "    if mode == 'queue_order':\n"
+                "        def emit(s_val, upd):\n"
+                "            sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "                'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed',\n"
+                "                'payload': {'record': {'state': s_val, 'updated_at': upd}}}}}}) + '\\n')\n"
+                "            sys.stdout.flush()\n"
+                "        for _ in range(50):\n"
+                "            if json.loads(sf.read_text(encoding='utf-8')).get('entered'): break\n"
+                "            time.sleep(0.01)\n"
+                "        if json.loads(sf.read_text(encoding='utf-8')).get('entered'):\n"
+                "            emit('idle', 't_old')\n"
+                "            time.sleep(0.03)\n"
+                "            emit('working', 'w1')\n"
+                "            time.sleep(0.03)\n"
+                "            emit('blocked', 'b1')\n"
+                "            time.sleep(1.0)\n"
+                "    elif mode == 'stale_report_eof':\n"
+                "        time.sleep(0.05)\n"
+                "    else:\n"
+                "        time.sleep(2.0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_r.chmod(mock_r.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b1",
+                "REX_BIN": str(mock_r),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+                "BSTACK_REPORT_SETTLE_SEC": "0",
+            }
+            base = lambda mode: {
+                "mode": mode,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }
+
+            # B05a: queued startup idle -> working -> blocked WITHOUT report file -> exit 2, submitted=True, single Enter
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base("queue_order")), encoding="utf-8")
+            r_q = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r_q.returncode, 2, r_q.stdout + r_q.stderr)
+            d_q = json.loads(r_q.stdout)
+            self.assertEqual(d_q["status"], "blocked")
+            self.assertTrue(d_q["submitted"])
+            q_calls = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in q_calls if c[:1] == ["send-key"]), 1)
+
+            # B05b: unchanged pre-submit idle record does NOT suppress post-Enter approval screen polling
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base("unchanged_idle")), encoding="utf-8")
+            r_u = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r_u.returncode, 2, r_u.stdout + r_u.stderr)
+            d_u = json.loads(r_u.stdout)
+            self.assertEqual(d_u["status"], "blocked")
+            self.assertTrue(d_u["submitted"])
+
+            # B05s: unchanged pre-existing non-empty report file ignored (does NOT falsely report completed on poll or EOF)
+            stale_rep = tmp_path / "old-report.md"
+            stale_rep.write_text("stale content from prior run\n", encoding="utf-8")
+            sf.write_text(json.dumps(base("stale_report_eof")), encoding="utf-8")
+            r_sr = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--report-file", str(stale_rep), "--timeout", "400", "--json"],
+                env,
+            )
+            self.assertEqual(r_sr.returncode, 1)
+            self.assertIn("ALREADY SUBMITTED", r_sr.stderr)
+
+            # S06a: dialog appearing after paste before Enter reports draft_pasted=True & submitted=False
+            sf.write_text(json.dumps(base("pasted_dialog")), encoding="utf-8")
+            r_pd = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--json"],
+                env,
+            )
+            self.assertEqual(r_pd.returncode, 2, r_pd.stdout + r_pd.stderr)
+            d_pd = json.loads(r_pd.stdout)
+            self.assertFalse(d_pd["submitted"])
+            self.assertTrue(d_pd["draft_pasted"])
+            self.assertEqual(d_pd["delivery_stage"], "pasted_before_enter")
+            self.assertIn("pending draft", d_pd["note"])
+
+            # S06b: wait timeout AFTER confirmed Enter warns NOT to replay or close solely due to timeout
+            sf.write_text(json.dumps(base("timeout_after_submit")), encoding="utf-8")
+            r_to = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "200", "--json"],
+                env,
+            )
+            self.assertEqual(r_to.returncode, 1)
+            self.assertIn("ALREADY SUBMITTED", r_to.stderr)
+            self.assertIn("do not replay", r_to.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
