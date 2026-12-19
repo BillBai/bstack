@@ -83,22 +83,34 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
    - **Collision & legacy normalization:** if an unclosed `ctrl:<base>-old` already exists,
      only the retiring tab/pane increments (`-old-2`, `-old-3`, ...); legacy numbered
      coordinator names (such as `ctrl:tater-5` / `ctrl-tater-5`) normalize back to clean
-     `ctrl:tater` / `ctrl-tater` automatically. Pass `--label <base>` to override auto-derivation,
-     or `--dry-run` to preview planned renames and launch commands.
+     `ctrl:tater` / `ctrl-tater` automatically. Note that trailing `-<N>` suffixes are
+     stripped during auto-derivation (for example, `ctrl:service-2026` normalizes to
+     `service` even inside `service-2026_workspace`), so pass `--label service-2026`
+     explicitly when a project name intentionally ends with `-<N>`. Pass `--dry-run` to
+     preview planned renames and launch commands.
    - **Companion `bstack-board` pane:** only the coordinator pane is renamed; any companion
      `bstack-board` pane in the retiring tab is left untouched, and `bstack-board` ignores
      retired `-old` tabs when resolving active project coordinators.
    - **Directory trust dialogs & failure safety:** never bypass a trust or approval prompt.
      If `bstack-host handoff` exits `2` (`status=blocked`), the rename succeeded and the fresh
      `ctrl:<base>` tab is waiting for owner approval — tell the owner to approve it directly
-     in `ctrl:<base>` (do not roll back or send keys). If spawn fails before creating the fresh
-     tab, `bstack-host handoff` automatically rolls the retiring tab/pane back to its original
-     name.
-3. Confirm the fresh tab booted and read `status.md` (`bstack-host read ctrl-<base> --lines 25`,
-   or use the returned `pane_id`).
-4. Stop starting new wait loops in the old session and tell the owner both the fresh tab
-   (`ctrl:<base>`) and the retired tab (`ctrl:<base>-old`); leave closing the `-old` tab to
-   the owner (or close only on their explicit word, e.g., `bstack-host close ctrl-<base>-old`).
+     in `ctrl:<base>` (do not roll back or send keys). Approving the dialog alone does **not**
+     deliver a withheld boot prompt when `submitted=false`: after owner approval, inspect the
+     fresh pane via `bstack-host read <returned-pane-id> --lines 25` and send
+     `/bstack-control <role>` (or `/skill:bstack-control <role>` for `pi`) only if it did not
+     appear; never replay when `submitted=true`. If spawn fails before creating the fresh tab
+     and live inventory confirms the original names are still free, `bstack-host handoff`
+     rolls the retiring tab/pane back to its original name; otherwise it preserves the retired
+     names and reports both IDs for recovery.
+3. Confirm the fresh tab booted and read `status.md` using the returned `pane_id`
+   (`bstack-host read <returned-pane-id> --lines 25`).
+4. Stop starting new wait loops in the old session and tell the owner the fresh tab (`label` /
+   `pane_id`) and the **exact returned** retired tab (`retired_label` / `retired_name`, which
+   may carry `-old-2`, `-old-3`, or a truncated pane name). Leave closing the retired tab to
+   the owner; if the owner explicitly asks you to close it, verify the occupants of the
+   returned `retired_tab_id` first (`bstack-host list --workspace <workspace_id>`) and close
+   only that exact ID scoped to its workspace/session (`bstack-host close <retired_tab_id>
+   --tab --workspace <workspace_id>`), never a reconstructed `ctrl-<base>-old` name.
 
 For ad-hoc tab/pane label fixes outside handoff, use `bstack-host rename [target] --tab-label
 <label> --name <pane-name>`.

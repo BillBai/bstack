@@ -3538,6 +3538,508 @@ sys.exit(9)
             self.assertFalse(off_d["live_discovery"])
             self.assertIn("agent rename", "\n".join(off_d["planned_commands"]))
 
+    def test_r1_b01_b03_b05_rex_capture_failure_fresh_rename_and_post_submit_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_r1.json"
+            lf = tmp_path / "rex_r1.log"
+            mock_rex = tmp_path / "mock-rex-r1"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    wid, lbl = args[-2], args[-1]\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == wid: w['label'] = lbl\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    bid, lbl = args[-2], args[-1]\n"
+                "    if st.get('fail_fresh_block_rename') and bid == 'block:b2':\n"
+                "        print('fresh block rename failed', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == bid: b['label'] = lbl\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    win_lbl = next(a for i, a in enumerate(args[2:], 2) if not a.startswith('-') and args[i-1] not in ('-s', '-c'))\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': win_lbl, 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'shell'}]}]})\n"
+                "    save()\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "elif args[:2] == ['window', 'move']:\n"
+                "    sys.exit(0)\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    if m == 'program_status':\n"
+                "        print(json.dumps({'records': []}))\n"
+                "    elif m == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'codex', 'pid': 77}}))\n"
+                "    elif m == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    st['cap_calls'] = st.get('cap_calls', 0) + 1\n"
+                "    n = st['cap_calls']\n"
+                "    save()\n"
+                "    fail_at = st.get('fail_capture_after')\n"
+                "    if fail_at is not None and n >= fail_at:\n"
+                "        print('capture ipc error', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    if st.get('dialog_after_enter') and st.get('entered'):\n"
+                "        print('Approve this action?\\nYes, proceed')\n"
+                "    else:\n"
+                "        print('codex ready prompt')\n"
+                "elif args[:1] == ['send']:\n"
+                "    st['sent'] = True\n"
+                "    save()\n"
+                "elif args[:1] == ['send-key']:\n"
+                "    st['entered'] = True\n"
+                "    save()\n"
+                "elif args[:1] == ['events']:\n"
+                "    time.sleep(2.0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b1",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+            }
+            base_state = lambda **kw: {
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+                **kw,
+            }
+
+            # B01a: capture fails right before paste (call 3: startup=1,2 -> pre-paste=3) -> zero send & zero send-key
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base_state(fail_capture_after=3)), encoding="utf-8")
+            r_b01a = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--json"], env)
+            self.assertEqual(r_b01a.returncode, 1)
+            self.assertIn("window:w2", r_b01a.stderr)
+            self.assertIn("Cannot verify approval screen", r_b01a.stderr)
+            calls_a = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(c[:1] in (["send"], ["send-key"]) for c in calls_a))
+
+            # B01b: capture fails right after paste before Enter (call 4) -> send called once, Enter withheld!
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base_state(fail_capture_after=4)), encoding="utf-8")
+            r_b01b = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--json"], env)
+            self.assertEqual(r_b01b.returncode, 1)
+            self.assertIn("Enter withheld", r_b01b.stderr)
+            self.assertIn("window:w2", r_b01b.stderr)
+            calls_b = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in calls_b if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in calls_b if c[:1] == ["send-key"]), 0)
+
+            # B03: fresh block rename fails -> post-create failure with both IDs, no prompt sent, no colliding rollback
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base_state(fail_fresh_block_rename=True)), encoding="utf-8")
+            r_b03 = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--json"], env)
+            self.assertEqual(r_b03.returncode, 1)
+            self.assertIn("window:w2", r_b03.stderr)
+            self.assertIn("ctrl:demo-old", r_b03.stderr)
+            calls_b03 = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(c[:1] in (["send"], ["send-key"]) for c in calls_b03))
+            self.assertEqual(json.loads(sf.read_text(encoding="utf-8"))["windows"][0]["label"], "ctrl:demo-old")
+
+            # B05a: unbounded --wait on non-OSC runner without report file rejected pre-flight (zero renames)
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base_state()), encoding="utf-8")
+            r_b05a = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--json"], env)
+            self.assertEqual(r_b05a.returncode, 1)
+            self.assertIn("lacks a completion signal", r_b05a.stderr)
+            self.assertEqual(lf.read_text(encoding="utf-8"), "")
+
+            # B05b: bounded --wait on non-OSC runner catches post-submit approval prompt -> exit 2, submitted=True, single send
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base_state(dialog_after_enter=True)), encoding="utf-8")
+            r_b05b = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1500", "--json"],
+                env,
+            )
+            self.assertEqual(r_b05b.returncode, 2, r_b05b.stdout + r_b05b.stderr)
+            d_b05b = json.loads(r_b05b.stdout)
+            self.assertEqual(d_b05b["status"], "blocked")
+            self.assertTrue(d_b05b["submitted"])
+            self.assertIn("do not replay", d_b05b.get("note", ""))
+            calls_b05b = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in calls_b05b if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in calls_b05b if c[:1] == ["send-key"]), 1)
+
+    def test_r1_b02_s03_s04_reconciled_rollback_lost_create_competing_empty_label_and_move(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_b02.json"
+            lf = tmp_path / "rex_b02.log"
+            mock_rex = tmp_path / "mock-rex-b02"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    if st.get('inject_competing_on_ls') and st.get('retired_done') and not st.get('competing_added'):\n"
+                "        st['competing_added'] = True\n"
+                "        st['windows'].append({'window_id': 'window:w_comp', 'label': 'ctrl:demo', 'focused_block_id': 'block:b_comp',\n"
+                "                              'layers': [{'blocks': [{'block_id': 'block:b_comp', 'label': 'ctrl-demo'}]}]})\n"
+                "        save()\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    wid, lbl = args[-2], args[-1]\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == wid: w['label'] = lbl\n"
+                "    st['retired_done'] = True\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    bid, lbl = args[-2], args[-1]\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == bid: b['label'] = lbl\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    mode = st.get('create_mode', 'ok')\n"
+                "    win_lbl = next(a for i, a in enumerate(args[2:], 2) if not a.startswith('-') and args[i-1] not in ('-s', '-c'))\n"
+                "    if mode == 'fail_before':\n"
+                "        print('server refused', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': win_lbl, 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': ''}]}]})\n"
+                "    save()\n"
+                "    if mode == 'lost_response':\n"
+                "        print('connection reset', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    if mode == 'missing_block_ids':\n"
+                "        print(json.dumps({'window_id': 'window:w2', 'block_ids': []}))\n"
+                "        sys.exit(0)\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "elif args[:2] == ['window', 'move']:\n"
+                "    if st.get('fail_move'):\n"
+                "        print('move unsupported', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    src = args[args.index('--before') - 1]\n"
+                "    dst = args[args.index('--before') + 1]\n"
+                "    wins = st['windows']\n"
+                "    item = next(w for w in wins if w['window_id'] == src)\n"
+                "    wins = [w for w in wins if w['window_id'] != src]\n"
+                "    idx = next(i for i, w in enumerate(wins) if w['window_id'] == dst)\n"
+                "    wins.insert(idx, item)\n"
+                "    st['windows'] = wins\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    if m == 'program_status': print(json.dumps({'records': [{'state': 'idle', 'app': 'claude', 'updated_at': 't0'}]}))\n"
+                "    elif m == 'process': print(json.dumps({'last_exit': None, 'foreground': {'name': 'claude', 'pid': 1}}))\n"
+                "    elif m == 'modes': print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "elif args[:1] == ['capture']: print('ready')\n"
+                "elif args[:1] in (['send'], ['send-key']): sys.exit(0)\n"
+                "elif args[:1] == ['events']: time.sleep(0.05)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {"REX_BLOCK": "block:b1", "REX_BIN": str(mock_rex), "BSTACK_REX_SEND_DELAY": "0"}
+            init_win = lambda b_lbl="ctrl-demo", **kw: {
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": b_lbl}]}]}],
+                **kw,
+            }
+
+            # B02a: Lost create response on Rex -> reconciliation sees window:w2 owns ctrl:demo -> NO rollback
+            sf.write_text(json.dumps(init_win(create_mode="lost_response")), encoding="utf-8")
+            r_lost = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_lost.returncode, 1)
+            self.assertIn("skipped rollback", r_lost.stderr)
+            wins_lost = json.loads(sf.read_text(encoding="utf-8"))["windows"]
+            self.assertEqual([w["label"] for w in wins_lost], ["ctrl:demo-old", "ctrl:demo"])
+
+            # B02b: Missing block_ids in window new -> on_spawned already recorded window:w2 -> NO rollback
+            sf.write_text(json.dumps(init_win(create_mode="missing_block_ids")), encoding="utf-8")
+            r_mb = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_mb.returncode, 1)
+            self.assertIn("window:w2", r_mb.stderr)
+            self.assertEqual(json.loads(sf.read_text(encoding="utf-8"))["windows"][0]["label"], "ctrl:demo-old")
+
+            # B02c: Competing launch steals ctrl:demo before duplicate check -> NO rollback (no duplicate ctrl:demo)
+            sf.write_text(json.dumps(init_win(inject_competing_on_ls=True)), encoding="utf-8")
+            r_comp = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_comp.returncode, 1)
+            self.assertIn("skipped rollback", r_comp.stderr)
+            wins_comp = json.loads(sf.read_text(encoding="utf-8"))["windows"]
+            self.assertEqual([w["label"] for w in wins_comp], ["ctrl:demo-old", "ctrl:demo"])
+
+            # S03: Empty prior block label restored via empty-label reset on confirmed pre-create failure
+            sf.write_text(json.dumps(init_win(b_lbl="", create_mode="fail_before")), encoding="utf-8")
+            r_emp = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_emp.returncode, 1)
+            self.assertIn("rolled back", r_emp.stderr)
+            st_emp = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(st_emp["windows"][0]["label"], "ctrl:demo")
+            self.assertEqual(st_emp["windows"][0]["layers"][0]["blocks"][0]["label"], "")
+
+            # S04a: Successful move actually reorders fresh window before retiring window
+            sf.write_text(json.dumps(init_win(create_mode="ok")), encoding="utf-8")
+            r_mv = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_mv.returncode, 0, r_mv.stdout + r_mv.stderr)
+            self.assertEqual(json.loads(r_mv.stdout)["moved_before"], "window:w1")
+            self.assertEqual([w["window_id"] for w in json.loads(sf.read_text(encoding="utf-8"))["windows"]], ["window:w2", "window:w1"])
+
+            # S04b: Failed move preserves launched result and surfaces move_warning
+            sf.write_text(json.dumps(init_win(create_mode="ok", fail_move=True)), encoding="utf-8")
+            r_mvf = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_mvf.returncode, 0, r_mvf.stdout + r_mvf.stderr)
+            d_mvf = json.loads(r_mvf.stdout)
+            self.assertEqual(d_mvf["status"], "launched")
+            self.assertIn("move_warning", d_mvf)
+            self.assertNotIn("moved_before", d_mvf)
+
+            # B02d: Lost create response on Herdr -> reconciliation sees new ctrl:demo tab -> NO rollback
+            hsf = tmp_path / "herdr_b02.json"
+            mock_herdr = tmp_path / "mock-herdr-b02"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(hsf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['workspace', 'list']: print(json.dumps({'result': {'workspaces': [{'workspace_id': 'w1', 'label': 'demo'}]}}))\n"
+                "elif args[:2] == ['tab', 'list']: print(json.dumps({'result': {'tabs': st['tabs']}}))\n"
+                "elif args[:2] == ['pane', 'list']: print(json.dumps({'result': {'panes': st['panes']}}))\n"
+                "elif args[:2] == ['agent', 'list']: print(json.dumps({'result': {'agents': st['agents']}}))\n"
+                "elif args[:2] == ['tab', 'rename']:\n"
+                "    for t in st['tabs']:\n"
+                "        if t['tab_id'] == args[2]: t['label'] = args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['agent', 'rename']:\n"
+                "    for a in st['agents']:\n"
+                "        if a['pane_id'] == args[2]: a['name'] = args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['pane', 'rename']:\n"
+                "    pid, lbl = (args[3], '') if '--clear' in args else (args[2], args[3])\n"
+                "    for p in st['panes']:\n"
+                "        if p['pane_id'] == pid: p['label'] = lbl\n"
+                "    save()\n"
+                "elif args[:2] == ['tab', 'create']:\n"
+                "    lbl = args[args.index('--label') + 1]\n"
+                "    st['tabs'].append({'tab_id': 'w1:t2', 'workspace_id': 'w1', 'label': lbl})\n"
+                "    st['panes'].append({'pane_id': 'w1:p2', 'tab_id': 'w1:t2', 'workspace_id': 'w1', 'label': ''})\n"
+                "    save()\n"
+                "    print('socket dropped after create', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            hsf.write_text(json.dumps({
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            henv = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1", "HERDR_BIN": str(mock_herdr)}
+            r_hlost = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], henv)
+            self.assertEqual(r_hlost.returncode, 1)
+            self.assertIn("skipped rollback", r_hlost.stderr)
+            hst = json.loads(hsf.read_text(encoding="utf-8"))
+            self.assertEqual([t["label"] for t in hst["tabs"]], ["ctrl:demo-old", "ctrl:demo"])
+
+    def test_r1_b04_b07_s01_s05_herdr_inventory_cross_aliases_dry_run_and_reserved_board(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # B04: Herdr pane list failure, missing pane row, and conflicting agent/pane identities
+            hsf = tmp_path / "herdr_b04.json"
+            hlf = tmp_path / "herdr_b04.log"
+            mock_h = tmp_path / "mock-herdr-b04"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(hsf)!r})\n"
+                f"lf = Path({str(hlf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "if args[:2] == ['workspace', 'list']: print(json.dumps({'result': {'workspaces': [{'workspace_id': 'w1', 'label': 'demo'}]}}))\n"
+                "elif args[:2] == ['tab', 'list']: print(json.dumps({'result': {'tabs': st['tabs']}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    if st.get('fail_pane_list'): sys.exit(1)\n"
+                "    print(json.dumps({'result': {'panes': st['panes']}}))\n"
+                "elif args[:2] == ['agent', 'list']: print(json.dumps({'result': {'agents': st['agents']}}))\n"
+                "elif args[:2] == ['agent', 'get']:\n"
+                "    a = next((x for x in st['agents'] if x['name'] == args[2] or x['pane_id'] == args[2]), None)\n"
+                "    if not a: sys.exit(1)\n"
+                "    print(json.dumps({'result': {'agent': a}}))\n"
+                "elif args[:2] == ['tab', 'rename']:\n"
+                "    for t in st['tabs']:\n"
+                "        if t['tab_id'] == args[2]: t['label'] = args[3]\n"
+                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+            henv = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t1", "HERDR_PANE_ID": "w1:p1", "HERDR_BIN": str(mock_h)}
+
+            # B04a: Failed pane list refuses BOTH live dry-run and live handoff (never --clear real label)
+            hsf.write_text(json.dumps({
+                "fail_pane_list": True,
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            for extra in (["--dry-run"], []):
+                r_pf = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", *extra, "--json"], henv)
+                self.assertEqual(r_pf.returncode, 1)
+                self.assertIn("unverified inventory", r_pf.stderr)
+            self.assertNotIn("--clear", hlf.read_text(encoding="utf-8"))
+
+            # B04b: Missing target pane row fails closed
+            hsf.write_text(json.dumps({
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"}],
+                "panes": [{"pane_id": "w1:p9", "tab_id": "w1:t1", "workspace_id": "w1", "label": "bstack-board"}],
+                "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            r_miss = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], henv)
+            self.assertEqual(r_miss.returncode, 1)
+            self.assertIn("not found in workspace", r_miss.stderr)
+
+            # B04c: Conflicting identities (agent='builder', pane label='work-api') caught independently
+            hsf.write_text(json.dumps({
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "Window 2"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": "work-api"}],
+                "agents": [{"name": "builder", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+            }), encoding="utf-8")
+            r_cid = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], henv)
+            self.assertEqual(r_cid.returncode, 1)
+            self.assertIn("work-api", r_cid.stderr)
+
+            # B07 Herdr: agent ctrl-demo on w1:t1 AND tab label ctrl-demo on w1:t2 -> ambiguous for BOTH tab-only and --name
+            hsf.write_text(json.dumps({
+                "tabs": [
+                    {"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:demo"},
+                    {"tab_id": "w1:t2", "workspace_id": "w1", "label": "ctrl-demo"},
+                    {"tab_id": "w1:t3", "workspace_id": "w1", "label": "work:shared"},
+                ],
+                "panes": [
+                    {"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p3a", "tab_id": "w1:t3", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p3b", "tab_id": "w1:t3", "workspace_id": "w1", "label": ""},
+                ],
+                "agents": [
+                    {"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"},
+                    {"name": "work-a", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p3a", "tab_id": "w1:t3", "workspace_id": "w1"},
+                    {"name": "work-b", "kind": "codex", "agent_status": "idle", "pane_id": "w1:p3b", "tab_id": "w1:t3", "workspace_id": "w1"},
+                ],
+            }), encoding="utf-8")
+            for extra in (["--tab-label", "ctrl:new"], ["--tab-label", "ctrl:new", "--name", "ctrl-new"]):
+                r_amb = self.run_host(["rename", "ctrl-demo", *extra, "--dry-run", "--json"], henv)
+                self.assertEqual(r_amb.returncode, 1)
+                self.assertIn("Ambiguous Herdr target", r_amb.stderr)
+            # Unambiguous multi-pane split tab still allows --tab-label-only rename
+            r_sp = self.run_host(["rename", "work:shared", "--tab-label", "work:renamed", "--json"], henv)
+            self.assertEqual(r_sp.returncode, 0, r_sp.stdout + r_sp.stderr)
+            self.assertEqual(json.loads(r_sp.stdout)["tab_id"], "w1:t3")
+
+            # S05 Herdr: reject assigning reserved bstack-board name
+            r_s05h = self.run_host(["rename", "w1:p1", "--name", "bstack-board", "--json"], henv)
+            self.assertEqual(r_s05h.returncode, 1)
+            self.assertIn("bstack-board", r_s05h.stderr)
+
+            # S01 Herdr offline dry-run: explicit --from w2:p2 must NEVER use caller's w1:t1 or w1:p1
+            r_s01h = self.run_host(
+                ["handoff", "--from", "w2:p2", "--workspace", "w2", "--role", "control", "--label", "demo", "--runner", "claude", "--dry-run", "--json"],
+                {**henv, "HERDR_BIN": "/nonexistent/herdr"},
+            )
+            self.assertEqual(r_s01h.returncode, 0, r_s01h.stdout + r_s01h.stderr)
+            d_s01h = json.loads(r_s01h.stdout)
+            self.assertEqual(d_s01h["retired_tab_id"], "<tab-of:w2:p2>")
+            self.assertEqual(d_s01h["retired_pane_id"], "w2:p2")
+            self.assertNotIn("w1:t1", "\n".join(d_s01h["planned_commands"]))
+            self.assertNotIn("w1:p1", "\n".join(d_s01h["planned_commands"]))
+
+            # B07 + S01 + S05 Rex
+            rsf = tmp_path / "rex_b07.json"
+            rlf = tmp_path / "rex_b07.log"
+            mock_r = self._write_stateful_mock_rex(tmp_path / "mock-rex-b07", rsf, rlf)
+            renv = {"REX_BLOCK": "block:b1", "REX_BIN": str(mock_r)}
+            rsf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b1",
+                "windows": [
+                    {"window_id": "window:w1", "label": "ctrl:demo-2", "focused_block_id": "block:b1",
+                     "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo-2"}]}]},
+                    # Existing window named ctrl-demo (cross-type alias!)
+                    {"window_id": "window:w2", "label": "ctrl-demo", "focused_block_id": "block:b2",
+                     "layers": [{"blocks": [{"block_id": "block:b2", "label": "other"}]}]},
+                    {"window_id": "window:w3", "label": "work:shared", "focused_block_id": "block:b3a",
+                     "layers": [{"blocks": [{"block_id": "block:b3a", "label": "work-a"}, {"block_id": "block:b3b", "label": "work-b"}]}]},
+                ],
+            }), encoding="utf-8")
+
+            # B07 Rex handoff rejects cross-type alias collision (window named ctrl-demo blocks block name ctrl-demo)
+            r_xtype = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--dry-run", "--json"], renv)
+            self.assertEqual(r_xtype.returncode, 1)
+            self.assertIn("already exists", r_xtype.stderr)
+
+            # B07 Rex standalone rename: ctrl-demo names BOTH window w2 AND block b4 in w4 -> rejected as ambiguous
+            st_r = json.loads(rsf.read_text(encoding="utf-8"))
+            st_r["windows"].append({
+                "window_id": "window:w4", "label": "ctrl:four", "focused_block_id": "block:b4",
+                "layers": [{"blocks": [{"block_id": "block:b4", "label": "ctrl-demo"}]}],
+            })
+            rsf.write_text(json.dumps(st_r), encoding="utf-8")
+            r_ramb = self.run_host(["rename", "ctrl-demo", "--tab-label", "ctrl:new", "--dry-run", "--json"], renv)
+            self.assertEqual(r_ramb.returncode, 1)
+            self.assertIn("Ambiguous Rex target", r_ramb.stderr)
+            # Unambiguous multi-pane split window still supports --tab-label-only rename
+            r_rsp = self.run_host(["rename", "work:shared", "--tab-label", "work:renamed", "--json"], renv)
+            self.assertEqual(r_rsp.returncode, 0, r_rsp.stdout + r_rsp.stderr)
+            self.assertEqual(json.loads(r_rsp.stdout)["tab_id"], "window:w3")
+
+            # S01 Rex live dry-run rejects nonexistent block:missing (parity with execution)
+            r_miss_blk = self.run_host(["rename", "block:missing", "--tab-label", "ctrl:x", "--name", "ctrl-x", "--dry-run", "--json"], renv)
+            self.assertEqual(r_miss_blk.returncode, 1)
+            self.assertIn("not found", r_miss_blk.stderr)
+
+            # S01 Rex offline dry-run: explicit window:explicit must NEVER use caller's REX_BLOCK
+            r_s01r = self.run_host(
+                ["rename", "window:explicit", "--name", "saved", "--dry-run", "--json"],
+                {"REX_BLOCK": "block:caller", "REX_BIN": "/nonexistent/rex"},
+            )
+            self.assertEqual(r_s01r.returncode, 0, r_s01r.stdout + r_s01r.stderr)
+            d_s01r = json.loads(r_s01r.stdout)
+            self.assertEqual(d_s01r["tab_id"], "window:explicit")
+            self.assertEqual(d_s01r["pane_id"], "<block-of:window:explicit>")
+            self.assertNotIn("block:caller", d_s01r["pane_id"])
+
+            # S05 Rex: reject assigning reserved bstack-board name
+            r_s05r = self.run_host(["rename", "block:b1", "--name", "bstack-board", "--json"], renv)
+            self.assertEqual(r_s05r.returncode, 1)
+            self.assertIn("bstack-board", r_s05r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

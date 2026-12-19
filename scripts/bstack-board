@@ -1664,35 +1664,105 @@ def _find_project_ctrl_session(
             raw_status_txt = (pe.workspace / "control" / "status.md").read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
-    proj_low = pe.name.lower()
+    proj_low = pe.name.strip().lower()
     clean_label = lib.format_tab_label(pe.name, "ctrl").lower()
     clean_name = lib.sanitize_agent_name(clean_label, f"ctrl-{proj_low}").lower()
 
-    named_match: dict[str, str] | None = None
-    pid_match: dict[str, str] | None = None
+    def _effective_tab_label(sess: dict[str, str]) -> str:
+        tl = sess.get("tab_label", "").strip().lower()
+        return tl if tl else sess.get("label", "").strip().lower()
+
+    def _is_companion_or_exited(sess: dict[str, str]) -> bool:
+        nm = sess.get("name", "").strip().lower()
+        fl = _effective_tab_label(sess)
+        st = sess.get("state", "").strip().lower()
+        return (
+            st == "exited"
+            or nm == lib.BOARD_PANE_LABEL
+            or lib.is_pair_agent_name(nm)
+            or lib.is_pair_tab_label(fl)
+        )
+
+    tab_occ_counts: dict[tuple[str, str, str], int] = {}
+    label_occ_counts: dict[tuple[str, str, str], int] = {}
     for s in live_sessions:
-        sname = s.get("name", "").lower()
-        slabel = s.get("label", "").lower()
-        stab_label = s.get("tab_label", "").lower()
-        if lib.is_retired_ctrl_name(sname, slabel) or lib.is_retired_ctrl_name(sname, stab_label):
+        if _is_companion_or_exited(s):
             continue
-        if sname == clean_name or slabel == clean_label or stab_label == clean_label:
-            return s
-        if named_match is None and proj_low in sname and (
-            "ctrl" in sname or "control" in sname or slabel.startswith("ctrl:") or stab_label.startswith("ctrl:")
-        ):
-            named_match = s
+        host = s.get("host", "").strip().lower()
+        ws = s.get("workspace_id", "").strip()
+        tid = s.get("tab_id", "").strip()
+        fl = _effective_tab_label(s)
+        if tid:
+            key = (host, ws, tid)
+            tab_occ_counts[key] = tab_occ_counts.get(key, 0) + 1
+        elif fl:
+            lkey = (host, ws, fl)
+            label_occ_counts[lkey] = label_occ_counts.get(lkey, 0) + 1
+
+    best_rank: int | None = None
+    best_sess: dict[str, str] | None = None
+
+    for s in live_sessions:
+        if _is_companion_or_exited(s):
             continue
-        pid = s.get("pane_id")
-        if (
-            pid_match is None
-            and pid
-            and bool(re.search(rf"(?<![A-Za-z0-9_:-]){re.escape(pid)}(?![A-Za-z0-9_:-])", raw_status_txt))
-            and ("coordinator" in raw_status_txt.lower() or "ctrl" in sname)
-            and not any(pid in (r.session or "") for r in p_status.active_work)
-        ):
-            pid_match = s
-    return named_match or pid_match
+        sname = s.get("name", "").strip().lower()
+        full_label = _effective_tab_label(s)
+        if lib.is_retired_ctrl_name(sname, full_label):
+            continue
+        if lib.is_non_ctrl_typed_name(full_label, sname):
+            continue
+
+        has_ctrl_tab = full_label.startswith("ctrl:")
+        exact_tab = full_label == clean_label
+        legacy_tab = (
+            has_ctrl_tab
+            and not exact_tab
+            and lib.normalize_coordinator_base(full_label, strip_legacy_suffixes=True).lower() == proj_low
+        )
+        # A conflicting lossless ctrl:<other-project> tab label disqualifies sanitized-name collisions
+        if has_ctrl_tab and not exact_tab and not legacy_tab:
+            continue
+
+        host = s.get("host", "").strip().lower()
+        ws = s.get("workspace_id", "").strip()
+        tid = s.get("tab_id", "").strip()
+        if tid:
+            sole_occupant = tab_occ_counts.get((host, ws, tid), 0) == 1
+        elif full_label:
+            sole_occupant = label_occ_counts.get((host, ws, full_label), 0) == 1
+        else:
+            sole_occupant = True
+
+        rank: int | None = None
+        if exact_tab and sname == clean_name:
+            rank = 0
+        elif exact_tab and (sname == clean_label or sname.startswith("ctrl-")):
+            rank = 1
+        elif exact_tab and sole_occupant:
+            rank = 2
+        elif legacy_tab and (sname.startswith("ctrl-") or sname == full_label or sole_occupant):
+            rank = 3
+        elif (not has_ctrl_tab) and sname == clean_name:
+            rank = 4
+        elif (not has_ctrl_tab) and proj_low in sname and ("ctrl" in sname or "control" in sname):
+            rank = 5
+        elif not has_ctrl_tab:
+            pid = s.get("pane_id")
+            if (
+                pid
+                and bool(re.search(rf"(?<![A-Za-z0-9_:-]){re.escape(pid)}(?![A-Za-z0-9_:-])", raw_status_txt))
+                and ("coordinator" in raw_status_txt.lower() or "ctrl" in sname)
+                and not any(pid in (r.session or "") for r in p_status.active_work)
+            ):
+                rank = 6
+
+        if rank is not None and (best_rank is None or rank < best_rank):
+            best_rank = rank
+            best_sess = s
+            if best_rank == 0:
+                break
+
+    return best_sess
 
 
 # ---------------------------------------------------------------------------

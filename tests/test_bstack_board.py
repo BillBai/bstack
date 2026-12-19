@@ -1210,6 +1210,59 @@ class TestBstackBoard(unittest.TestCase):
             # Only retired -old tabs left -> returns None (offline, not falsely active)
             self.assertIsNone(board._find_project_ctrl_session(pe, p_status, [retired_1, retired_2]))
 
+    def test_r1_b06_s02_project_ctrl_ranking_companions_collisions_exited_and_clean_old_labels(self) -> None:
+        p_status = board.StatusDoc(title="Status")
+
+        # B06a: pair companion listed before coordinator in ctrl:demo must NEVER win (Rex & Herdr)
+        pe_demo = board.ProjectEntry(name="demo", workspace=None, checkout=None)
+        for host in ("rex", "herdr"):
+            pair_first = {"host": host, "name": "pair-demo", "label": "ctrl:demo", "tab_label": "ctrl:demo", "state": "idle", "pane_id": "p_pair", "tab_id": "t1", "workspace_id": "s1"}
+            ctrl_second = {"host": host, "name": "ctrl-demo", "label": "ctrl:demo", "tab_label": "ctrl:demo", "state": "idle", "pane_id": "p_ctrl", "tab_id": "t1", "workspace_id": "s1"}
+            m = board._find_project_ctrl_session(pe_demo, p_status, [pair_first, ctrl_second])
+            self.assertIsNotNone(m)
+            self.assertEqual(m["pane_id"], "p_ctrl")
+            # Pair companion alone -> None
+            self.assertIsNone(board._find_project_ctrl_session(pe_demo, p_status, [pair_first]))
+
+        # B06b: api-v2 listed before api.v2 (same sanitized ctrl-api-v2) -> api.v2 picks api.v2, never api-v2
+        pe_dot = board.ProjectEntry(name="api.v2", workspace=None, checkout=None)
+        s_dash = {"host": "rex", "name": "ctrl-api-v2", "label": "ctrl:api-v2", "state": "idle", "pane_id": "b_dash", "tab_id": "w1", "workspace_id": "s1"}
+        s_dot = {"host": "rex", "name": "ctrl-api-v2", "label": "ctrl:api.v2", "state": "idle", "pane_id": "b_dot", "tab_id": "w2", "workspace_id": "s2"}
+        self.assertEqual(board._find_project_ctrl_session(pe_dot, p_status, [s_dash, s_dot])["pane_id"], "b_dot")
+        self.assertIsNone(board._find_project_ctrl_session(pe_dot, p_status, [s_dash]))
+
+        # B06c: 32-char prefix collision on long names -> conflicting full label disqualified
+        pe_long = board.ProjectEntry(name="super-long-project-name-01234-beta", workspace=None, checkout=None)
+        s_alpha = {"host": "rex", "name": "ctrl-super-long-project-name-012", "label": "ctrl:super-long-project-name-01234-alpha", "state": "idle", "pane_id": "b_a", "tab_id": "wa", "workspace_id": "sa"}
+        s_beta = {"host": "rex", "name": "ctrl-super-long-project-name-012", "label": "ctrl:super-long-project-name-01234-beta", "state": "idle", "pane_id": "b_b", "tab_id": "wb", "workspace_id": "sb"}
+        self.assertEqual(board._find_project_ctrl_session(pe_long, p_status, [s_alpha, s_beta])["pane_id"], "b_b")
+        self.assertIsNone(board._find_project_ctrl_session(pe_long, p_status, [s_alpha]))
+
+        # B06d: exited --keep-open coordinator excluded even when listed first
+        s_dead = {"host": "rex", "name": "ctrl-demo", "label": "ctrl:demo", "state": "exited", "pane_id": "b_dead", "tab_id": "w1", "workspace_id": "s1"}
+        s_live = {"host": "rex", "name": "ctrl-demo", "label": "ctrl:demo", "state": "idle", "pane_id": "b_live", "tab_id": "w2", "workspace_id": "s1"}
+        self.assertEqual(board._find_project_ctrl_session(pe_demo, p_status, [s_dead, s_live])["pane_id"], "b_live")
+        self.assertIsNone(board._find_project_ctrl_session(pe_demo, p_status, [s_dead]))
+
+        # B06e: ambiguous unnamed occupants sharing ctrl:demo rejected unless explicit ctrl-* present
+        u1 = {"host": "rex", "name": "shell", "label": "ctrl:demo", "state": "running", "pane_id": "b_u1", "tab_id": "w1", "workspace_id": "s1"}
+        u2 = {"host": "rex", "name": "builder", "label": "ctrl:demo", "state": "idle", "pane_id": "b_u2", "tab_id": "w1", "workspace_id": "s1"}
+        self.assertIsNone(board._find_project_ctrl_session(pe_demo, p_status, [u1, u2]))
+
+        # S02: clean ctrl:project.old & truncated ctrl:abcdefghijklmnopqrstuvw-old-release NOT falsely retired
+        pe_pold = board.ProjectEntry(name="project.old", workspace=None, checkout=None)
+        s_pold = {"host": "rex", "name": "ctrl-project-old", "label": "ctrl:project.old", "state": "idle", "pane_id": "b_pold", "tab_id": "w1", "workspace_id": "s1"}
+        self.assertEqual(board._find_project_ctrl_session(pe_pold, p_status, [s_pold])["pane_id"], "b_pold")
+
+        long_rel = "abcdefghijklmnopqrstuvw-old-release"
+        pe_rel = board.ProjectEntry(name=long_rel, workspace=None, checkout=None)
+        s_rel = {"host": "rex", "name": "ctrl-abcdefghijklmnopqrstuvw-old", "label": f"ctrl:{long_rel}", "state": "idle", "pane_id": "b_rel", "tab_id": "w1", "workspace_id": "s1"}
+        self.assertEqual(board._find_project_ctrl_session(pe_rel, p_status, [s_rel])["pane_id"], "b_rel")
+
+        # Retired tab label still vetoes ordinary sibling pane name
+        s_ret_ord = {"host": "rex", "name": "shell", "label": "ctrl:demo-old", "state": "idle", "pane_id": "b_ret", "tab_id": "w1", "workspace_id": "s1"}
+        self.assertIsNone(board._find_project_ctrl_session(pe_demo, p_status, [s_ret_ord]))
+
 
 if __name__ == "__main__":
     unittest.main()
