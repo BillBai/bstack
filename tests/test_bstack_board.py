@@ -1180,6 +1180,36 @@ class TestBstackBoard(unittest.TestCase):
             rendered = "\n".join(ln.text for ln in board.render_board_lines(snap, 100, view="board"))
             self.assertIn("1 subagent worktree", rendered)
 
+    def test_find_project_ctrl_session_ignores_retired_old_and_prefers_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "tater_workspace"
+            (ws / "control").mkdir(parents=True)
+            # Even if status.md still mentions the retired pane_id, retired -old must be ignored
+            (ws / "control" / "status.md").write_text(
+                "# Status: tater\n\nCoordinator pane: block:old1\n",
+                encoding="utf-8",
+            )
+            pe = board.ProjectEntry(name="tater", workspace=ws, checkout=None)
+            p_status = board.StatusDoc(title="Status: tater")
+
+            retired_1 = {"host": "rex", "name": "ctrl-tater-old", "label": "ctrl:tater-old", "pane_id": "block:old1"}
+            retired_2 = {"host": "rex", "name": "ctrl-tater-old-2", "label": "ctrl:tater-old-2", "pane_id": "block:old2"}
+            legacy = {"host": "rex", "name": "ctrl-tater-2", "label": "ctrl:tater-2", "pane_id": "block:leg2"}
+            clean = {"host": "rex", "name": "ctrl-tater", "label": "ctrl:tater", "pane_id": "block:new1"}
+
+            # Retired tab listed first must NOT beat active clean ctrl:tater
+            matched = board._find_project_ctrl_session(pe, p_status, [retired_1, retired_2, legacy, clean])
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched["pane_id"], "block:new1")
+
+            # Only legacy active coordinator -> still matched
+            matched_leg = board._find_project_ctrl_session(pe, p_status, [retired_1, legacy])
+            self.assertIsNotNone(matched_leg)
+            self.assertEqual(matched_leg["pane_id"], "block:leg2")
+
+            # Only retired -old tabs left -> returns None (offline, not falsely active)
+            self.assertIsNone(board._find_project_ctrl_session(pe, p_status, [retired_1, retired_2]))
+
 
 if __name__ == "__main__":
     unittest.main()

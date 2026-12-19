@@ -3,7 +3,7 @@
 
 Auto-detects the active terminal host (HERDR_ENV=1 -> Herdr, REX_BLOCK -> Rex)
 and exposes a single verb set for skills and scripts:
-  detect | spawn | open-coordinator | pair | list | send | wait | read | focus | close | board | models
+  detect | spawn | open-coordinator | handoff | rename | pair | list | send | wait | read | focus | close | board | models
 """
 
 from __future__ import annotations
@@ -94,6 +94,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_coord.add_argument("--first-prompt", default="", help="Optional first prompt before /bstack-control")
     p_coord.add_argument("--dry-run", action="store_true")
     p_coord.add_argument("--json", action="store_true")
+
+    p_handoff = sub.add_parser(
+        "handoff",
+        help="Retire current coordinator tab/pane to -old and spawn a fresh clean-name coordinator",
+    )
+    _add_host_arg(p_handoff)
+    _add_runner_args(p_handoff)
+    p_handoff.add_argument("--role", required=True, choices=("control", "chief"))
+    p_handoff.add_argument("--cwd", default=os.getcwd(), help="Coordinator workspace directory (default: cwd)")
+    p_handoff.add_argument(
+        "--label", "--base", dest="label", default="",
+        help="Optional base label override (default: auto-derived from current tab/pane/role/cwd)",
+    )
+    p_handoff.add_argument(
+        "--from", dest="from_target", default="",
+        help="Retiring coordinator agent name, tab label, or pane/block ID (default: current pane)",
+    )
+    p_handoff.add_argument("--workspace", "--session", dest="workspace", default="", help="Target workspace/session ID")
+    p_handoff.add_argument("--first-prompt", default="", help="Optional first prompt before /bstack-control")
+    p_handoff.add_argument("--prompt", default="", help="Override boot prompt (default: /bstack-control <role>)")
+    p_handoff.add_argument("--wait", action="store_true", help="Wait for boot prompt to settle")
+    p_handoff.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
+    p_handoff.add_argument("--report-file", default="", help="Fallback output file path for non-OSC-7501 Rex waits")
+    p_handoff.add_argument("--dry-run", action="store_true")
+    p_handoff.add_argument("--json", action="store_true")
+
+    p_rename = sub.add_parser("rename", help="Rename a tab/window and/or pane/agent across Herdr or Rex")
+    _add_host_arg(p_rename)
+    p_rename.add_argument(
+        "target",
+        nargs="?",
+        default="",
+        help="Target agent name, tab/window label, or pane/block/tab ID (default: current pane)",
+    )
+    p_rename.add_argument("--tab-label", default="", help="New tab/window label")
+    p_rename.add_argument("--name", default="", help="New pane/agent name")
+    p_rename.add_argument("--workspace", "--session", dest="workspace", default="", help="Target workspace/session ID")
+    p_rename.add_argument("--dry-run", action="store_true")
+    p_rename.add_argument("--json", action="store_true")
 
     p_list = sub.add_parser("list", help="List live sessions/tabs concisely")
     _add_host_arg(p_list)
@@ -328,6 +367,45 @@ def main(argv: list[str]) -> int:
             )
             _emit(res, args.json)
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
+
+        if args.cmd == "handoff":
+            cwd = os.path.abspath(args.cwd)
+            runner_args = lib.build_runner_args(
+                args.runner,
+                model=args.model or None,
+                effort=args.effort or None,
+                cwd=cwd,
+                add_dirs=args.add_dir,
+                extra_args=args.extra_arg,
+            )
+            res = backend.handoff(
+                cwd=cwd,
+                role=args.role,
+                runner=args.runner,
+                runner_args=runner_args,
+                label=args.label,
+                from_target=args.from_target,
+                workspace_id=args.workspace,
+                first_prompt=args.first_prompt,
+                prompt=args.prompt,
+                wait=args.wait,
+                timeout_ms=args.timeout,
+                report_file=args.report_file,
+                dry_run=args.dry_run,
+            )
+            _emit(res, args.json)
+            return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
+
+        if args.cmd == "rename":
+            res = backend.rename(
+                target=args.target,
+                tab_label=args.tab_label,
+                name=args.name,
+                workspace_id=args.workspace,
+                dry_run=args.dry_run,
+            )
+            _emit(res, args.json)
+            return 0
 
         if args.cmd == "list":
             items = backend.list_sessions(

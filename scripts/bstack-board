@@ -1664,20 +1664,35 @@ def _find_project_ctrl_session(
             raw_status_txt = (pe.workspace / "control" / "status.md").read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
+    proj_low = pe.name.lower()
+    clean_label = lib.format_tab_label(pe.name, "ctrl").lower()
+    clean_name = lib.sanitize_agent_name(clean_label, f"ctrl-{proj_low}").lower()
+
+    named_match: dict[str, str] | None = None
+    pid_match: dict[str, str] | None = None
     for s in live_sessions:
         sname = s.get("name", "").lower()
         slabel = s.get("label", "").lower()
-        if pe.name.lower() in sname and ("ctrl" in sname or "control" in sname or slabel.startswith("ctrl:")):
+        stab_label = s.get("tab_label", "").lower()
+        if lib.is_retired_ctrl_name(sname, slabel) or lib.is_retired_ctrl_name(sname, stab_label):
+            continue
+        if sname == clean_name or slabel == clean_label or stab_label == clean_label:
             return s
+        if named_match is None and proj_low in sname and (
+            "ctrl" in sname or "control" in sname or slabel.startswith("ctrl:") or stab_label.startswith("ctrl:")
+        ):
+            named_match = s
+            continue
         pid = s.get("pane_id")
         if (
-            pid
+            pid_match is None
+            and pid
             and bool(re.search(rf"(?<![A-Za-z0-9_:-]){re.escape(pid)}(?![A-Za-z0-9_:-])", raw_status_txt))
             and ("coordinator" in raw_status_txt.lower() or "ctrl" in sname)
             and not any(pid in (r.session or "") for r in p_status.active_work)
         ):
-            return s
-    return None
+            pid_match = s
+    return named_match or pid_match
 
 
 # ---------------------------------------------------------------------------

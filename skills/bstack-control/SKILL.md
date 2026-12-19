@@ -175,5 +175,7 @@ A coordinator runs in one of two modes, depending on the harness:
 Because `status.md` (including `## Policies`, `## Queue`, and the default work-session
 selection) and `briefs/` hold all durable coordinator state, a long-running coordinator can
 hand off to a fresh tab whenever context grows heavy or the owner asks for a `handoff` —
-follow "Handoff" in [references/host.md](references/host.md). Do not write bespoke
-`handoff-*.md` essays; put any durable rule in `status.md` under `## Policies`.
+follow "Handoff" in [references/host.md](references/host.md) (`bstack-host handoff` retires
+the current tab to `ctrl:<base>-old` and spawns the fresh coordinator under clean
+`ctrl:<base>`). Do not write bespoke `handoff-*.md` essays; put any durable rule in
+`status.md` under `## Policies`.

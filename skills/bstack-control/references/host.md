@@ -59,7 +59,7 @@ bstack-host open-coordinator \
 `bstack-host open-coordinator` refuses to open a duplicate if that workspace/session or
 agent name is already live. Tell the owner to switch to `<label>`; your part ends there.
 
-## Handoff (rollover inside the same workspace/session)
+## Handoff (clean-name rollover inside the same workspace/session)
 
 When this coordinator's context window gets heavy or the owner asks for a `handoff`:
 
@@ -67,20 +67,41 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
    old coordinator first (so the old session cannot overwrite `status.md` after transfer),
    then flush the latest state, to-dos, default work-session selection, and operating mode
    into `status.md` (`control/status.md` or chief `status.md`).
-2. Spawn a fresh coordinator tab in the **same** workspace/session (pick a fresh topic such
-   as `<project>-2` or `chief-2`, formatted as `ctrl:<topic>`):
+2. Run `bstack-host handoff` in the **same** workspace/session:
    ```bash
-   bstack-host spawn \
-     --type ctrl --label <project-2 or chief-2> \
+   bstack-host handoff \
+     --role <control|chief> \
      --cwd "$PWD" \
      --runner <coordinator-kind> --model <id> --effort <level> \
-     --first-prompt "<optional AGENTS.local.md first prompt>" \
-     --prompt "/bstack-control <role>"
+     --first-prompt "<optional AGENTS.local.md first prompt>"
    ```
-   (Use `/skill:bstack-control <role>` when `--runner pi`.)
-3. Confirm the new tab booted and read `status.md` (`bstack-host read <fresh-label> --lines 25`).
-4. Stop starting new wait loops in the old session and tell the owner the new tab label;
-   leave closing the old tab to the owner (or close only on their explicit word).
+   - **Retire-first clean naming:** `bstack-host handoff` automatically renames the retiring
+     coordinator tab and pane (and registered Herdr agent) to `ctrl:<base>-old` /
+     `ctrl-<base>-old`, then spawns the fresh coordinator under the clean name `ctrl:<base>`
+     / `ctrl-<base>` and boots it with `/bstack-control <role>` (or `/skill:bstack-control
+     <role>` for `pi`).
+   - **Collision & legacy normalization:** if an unclosed `ctrl:<base>-old` already exists,
+     only the retiring tab/pane increments (`-old-2`, `-old-3`, ...); legacy numbered
+     coordinator names (such as `ctrl:tater-5` / `ctrl-tater-5`) normalize back to clean
+     `ctrl:tater` / `ctrl-tater` automatically. Pass `--label <base>` to override auto-derivation,
+     or `--dry-run` to preview planned renames and launch commands.
+   - **Companion `bstack-board` pane:** only the coordinator pane is renamed; any companion
+     `bstack-board` pane in the retiring tab is left untouched, and `bstack-board` ignores
+     retired `-old` tabs when resolving active project coordinators.
+   - **Directory trust dialogs & failure safety:** never bypass a trust or approval prompt.
+     If `bstack-host handoff` exits `2` (`status=blocked`), the rename succeeded and the fresh
+     `ctrl:<base>` tab is waiting for owner approval — tell the owner to approve it directly
+     in `ctrl:<base>` (do not roll back or send keys). If spawn fails before creating the fresh
+     tab, `bstack-host handoff` automatically rolls the retiring tab/pane back to its original
+     name.
+3. Confirm the fresh tab booted and read `status.md` (`bstack-host read ctrl-<base> --lines 25`,
+   or use the returned `pane_id`).
+4. Stop starting new wait loops in the old session and tell the owner both the fresh tab
+   (`ctrl:<base>`) and the retired tab (`ctrl:<base>-old`); leave closing the `-old` tab to
+   the owner (or close only on their explicit word, e.g., `bstack-host close ctrl-<base>-old`).
+
+For ad-hoc tab/pane label fixes outside handoff, use `bstack-host rename [target] --tab-label
+<label> --name <pane-name>`.
 
 ## Companion pair pane (`bstack-host pair`)
 

@@ -6,12 +6,15 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOST_SCRIPT = REPO_ROOT / "scripts" / "bstack-host"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import _bstack_lib as lib  # noqa: E402
 
 
 def make_mock_rex(
@@ -2701,6 +2704,839 @@ class TestBstackHost(unittest.TestCase):
                     )
                     self.assertEqual(r_tr.returncode, 0, r_tr.stdout + r_tr.stderr)
                     self.assertEqual(json.loads(r_tr.stdout)["state"], "exited")
+
+    def test_coordinator_naming_normalization_and_old_collision_helpers(self) -> None:
+        self.assertTrue(lib.is_retired_ctrl_name("ctrl-tater-old", "ctrl:tater-old"))
+        self.assertTrue(lib.is_retired_ctrl_name("ctrl-tater-old-2", "ctrl:tater-old-2"))
+        self.assertTrue(lib.is_retired_ctrl_name("", "ctrl:chief-old-10"))
+        self.assertFalse(lib.is_retired_ctrl_name("ctrl-tater", "ctrl:tater"))
+        self.assertFalse(lib.is_retired_ctrl_name("ctrl-tater-5", "ctrl:tater-5"))
+        self.assertFalse(lib.is_retired_ctrl_name("ctrl-old", "ctrl:old"))
+        self.assertFalse(lib.is_retired_ctrl_name("work-foo-old", "work:foo-old"))
+
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:tater-5"), "tater")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl-tater-5"), "tater")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:chief-2"), "chief")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:tater-old"), "tater")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:tater-old-2"), "tater")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:tater-5-old"), "tater")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:my-app-3"), "my-app")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:app2"), "app2")
+        self.assertEqual(lib.normalize_coordinator_base("ctrl:old"), "old")
+
+        # Derivation priority: explicit > ctrl: tab > ctrl- pane > chief role > cwd > workspace_label
+        self.assertEqual(
+            lib.derive_coordinator_base(explicit_label="api-2", tab_label="ctrl:tater-5", role="control"),
+            "api-2",
+        )
+        self.assertEqual(
+            lib.derive_coordinator_base(explicit_label="ctrl:tater_workspace", role="control"),
+            "tater",
+        )
+        with self.assertRaises(lib.BstackError):
+            lib.derive_coordinator_base(explicit_label="tater-old", role="control")
+        self.assertEqual(
+            lib.derive_coordinator_base(tab_label="ctrl:chief", pane_name="ctrl-chief", workspace_label="unrelated", role="chief"),
+            "chief",
+        )
+        self.assertEqual(
+            lib.derive_coordinator_base(tab_label="Window 1", pane_name="ctrl-tater-4", role="control"),
+            "tater",
+        )
+        self.assertEqual(
+            lib.derive_coordinator_base(tab_label="Window 1", pane_name="shell", role="chief", cwd="/tmp/my_chief"),
+            "chief",
+        )
+        self.assertEqual(
+            lib.derive_coordinator_base(tab_label="Window 1", pane_name="shell", role="control", cwd="/tmp/tater_workspace"),
+            "tater",
+        )
+
+        # Paired -old / -old-N collision selection (skip both tab and pane collisions)
+        self.assertEqual(
+            lib.choose_retired_coordinator_names(
+                base="tater",
+                clean_tab_label="ctrl:tater",
+                clean_pane_name="ctrl-tater",
+                occupied_tab_labels=set(),
+                occupied_pane_names=set(),
+            ),
+            ("ctrl:tater-old", "ctrl-tater-old"),
+        )
+        self.assertEqual(
+            lib.choose_retired_coordinator_names(
+                base="tater",
+                clean_tab_label="ctrl:tater",
+                clean_pane_name="ctrl-tater",
+                occupied_tab_labels={"ctrl:tater-old"},
+                occupied_pane_names={"ctrl-tater-old-2"},
+            ),
+            ("ctrl:tater-old-3", "ctrl-tater-old-3"),
+        )
+
+        # Clean target occupied by another tab/pane fails fast
+        with self.assertRaises(lib.BstackError):
+            lib.choose_retired_coordinator_names(
+                base="tater",
+                clean_tab_label="ctrl:tater",
+                clean_pane_name="ctrl-tater",
+                occupied_tab_labels={"ctrl:tater"},
+                occupied_pane_names=set(),
+            )
+
+        # Long 32-char agent name truncates prefix before appending -old / -old-2
+        long_base = "super-long-project-name-test"
+        long_clean_tab = lib.format_tab_label(long_base, "ctrl")
+        long_clean_name = lib.sanitize_agent_name(long_clean_tab, "ctrl-control")
+        self.assertEqual(len(long_clean_name), 32)
+        rt1, rn1 = lib.choose_retired_coordinator_names(
+            base=long_base,
+            clean_tab_label=long_clean_tab,
+            clean_pane_name=long_clean_name,
+            occupied_tab_labels=set(),
+            occupied_pane_names=set(),
+        )
+        self.assertEqual(rt1, f"ctrl:{long_base}-old")
+        self.assertTrue(rn1.endswith("-old"))
+        self.assertLessEqual(len(rn1), 32)
+        self.assertNotEqual(rn1, long_clean_name)
+        rt2, rn2 = lib.choose_retired_coordinator_names(
+            base=long_base,
+            clean_tab_label=long_clean_tab,
+            clean_pane_name=long_clean_name,
+            occupied_tab_labels={rt1},
+            occupied_pane_names={rn1},
+        )
+        self.assertEqual(rt2, f"ctrl:{long_base}-old-2")
+        self.assertTrue(rn2.endswith("-old-2"))
+        self.assertLessEqual(len(rn2), 32)
+
+    def _write_stateful_mock_rex(
+        self,
+        path: Path,
+        state_file: Path,
+        log_file: Path,
+    ) -> Path:
+        script = f"""#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+sf = Path({str(state_file)!r})
+lf = Path({str(log_file)!r})
+args = sys.argv[1:]
+with lf.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+st = json.loads(sf.read_text(encoding="utf-8"))
+
+def save():
+    sf.write_text(json.dumps(st), encoding="utf-8")
+
+def flag_val(flag):
+    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else ""
+
+if args[:2] == ["whoami", "--json"]:
+    print(json.dumps({{
+        "session_id": st.get("session_id", "session:s1"),
+        "window_id": st.get("whoami_window", "window:w1"),
+        "block_id": st.get("whoami_block", "block:b1"),
+    }}))
+    sys.exit(0)
+
+if args[:2] == ["window", "ls"]:
+    print(json.dumps({{
+        "session_id": st.get("session_id", "session:s1"),
+        "label": st.get("session_label", "demo"),
+        "windows": st["windows"],
+    }}))
+    sys.exit(0)
+
+if args[:2] == ["window", "rename"]:
+    if st.get("fail_window_rename"):
+        print("window rename failed", file=sys.stderr)
+        sys.exit(1)
+    wid, new_lbl = args[-2], args[-1]
+    for w in st["windows"]:
+        if w["window_id"] == wid:
+            w["label"] = new_lbl
+            save()
+            sys.exit(0)
+    print(f"window not found: {{wid}}", file=sys.stderr)
+    sys.exit(1)
+
+if args[:2] == ["block", "rename"]:
+    if st.get("fail_block_rename"):
+        print("block rename failed", file=sys.stderr)
+        sys.exit(1)
+    bid, new_lbl = args[-2], args[-1]
+    for w in st["windows"]:
+        for ly in w.get("layers") or []:
+            for b in ly.get("blocks") or []:
+                if b["block_id"] == bid:
+                    b["label"] = new_lbl
+                    save()
+                    sys.exit(0)
+    print(f"block not found: {{bid}}", file=sys.stderr)
+    sys.exit(1)
+
+if args[:2] == ["window", "new"]:
+    if st.get("fail_window_new"):
+        print("window new failed", file=sys.stderr)
+        sys.exit(1)
+    win_label = ""
+    i = 2
+    while i < len(args):
+        if args[i] in ("-s", "-c"):
+            i += 2
+            continue
+        if args[i] == "--":
+            break
+        if not args[i].startswith("-"):
+            win_label = args[i]
+            break
+        i += 1
+    n = st.get("next_id", 10)
+    st["next_id"] = n + 1
+    wid = f"window:w{{n}}"
+    bid = f"block:b{{n}}"
+    st["windows"].append({{
+        "window_id": wid,
+        "label": win_label,
+        "focused_block_id": bid,
+        "layers": [{{"blocks": [{{"block_id": bid, "label": ""}}]}}],
+    }})
+    save()
+    print(json.dumps({{"window_id": wid, "block_ids": [bid]}}))
+    sys.exit(0)
+
+if args[:2] == ["window", "move"]:
+    sys.exit(0)
+
+if args[:2] == ["block", "call"]:
+    method = args[-1]
+    bid = flag_val("-b")
+    if method == "program_status":
+        mode = st.get("fresh_mode", "ready")
+        if mode == "blocked":
+            print(json.dumps({{"records": [{{"state": "blocked", "app": "claude", "updated_at": "t0"}}]}}))
+        elif mode == "exited":
+            print(json.dumps({{"records": []}}))
+        else:
+            print(json.dumps({{"records": [{{"state": "idle", "app": "claude", "updated_at": "t0"}}]}}))
+    elif method == "process":
+        if st.get("fresh_mode") == "exited":
+            print(json.dumps({{"last_exit": 1, "foreground": None}}))
+        else:
+            print(json.dumps({{"last_exit": None, "foreground": {{"name": "claude", "pid": 42}}}}))
+    elif method == "modes":
+        print(json.dumps({{"modes": [{{"name": "bracketed_paste", "set": True}}]}}))
+    sys.exit(0)
+
+if args[:1] == ["capture"]:
+    if st.get("fresh_mode") == "blocked":
+        print("Do you trust the files in this folder?\\nYes, proceed")
+    else:
+        print("ready prompt")
+    sys.exit(0)
+
+if args[:1] in (["send"], ["send-key"]):
+    sys.exit(0)
+
+if args[:1] == ["events"]:
+    time.sleep(0.05)
+    sys.exit(0)
+
+print(f"unexpected mock rex args: {{args}}", file=sys.stderr)
+sys.exit(9)
+"""
+        path.write_text(script, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def test_rex_handoff_clean_rename_collisions_legacy_board_and_move(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_state.json"
+            lf = tmp_path / "rex.log"
+            mock_rex = self._write_stateful_mock_rex(tmp_path / "mock-rex", sf, lf)
+
+            # 1. Standard handoff with companion bstack-board pane in retiring tab
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "session_label": "unrelated-session-name",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b1",
+                "next_id": 2,
+                "windows": [
+                    {
+                        "window_id": "window:w1",
+                        "label": "ctrl:chief",
+                        "focused_block_id": "block:b1",
+                        "layers": [{
+                            "blocks": [
+                                {"block_id": "block:b1", "label": "ctrl-chief"},
+                                {"block_id": "block:b_board", "label": "bstack-board"},
+                            ]
+                        }],
+                    }
+                ],
+            }), encoding="utf-8")
+            env = {
+                "REX_BLOCK": "block:b1",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+            }
+            r1 = self.run_host(
+                ["handoff", "--role", "chief", "--cwd", str(tmp_path), "--runner", "claude", "--model", "opus", "--effort", "high", "--json"],
+                env,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertEqual(d1["status"], "launched")
+            self.assertEqual(d1["label"], "ctrl:chief")
+            self.assertEqual(d1["name"], "ctrl-chief")
+            self.assertEqual(d1["retired_label"], "ctrl:chief-old")
+            self.assertEqual(d1["retired_name"], "ctrl-chief-old")
+            self.assertEqual(d1["moved_before"], "window:w1")
+
+            st_after_1 = json.loads(sf.read_text(encoding="utf-8"))
+            w1 = next(w for w in st_after_1["windows"] if w["window_id"] == "window:w1")
+            self.assertEqual(w1["label"], "ctrl:chief-old")
+            w1_blocks = {b["block_id"]: b["label"] for b in w1["layers"][0]["blocks"]}
+            self.assertEqual(w1_blocks["block:b1"], "ctrl-chief-old")
+            self.assertEqual(w1_blocks["block:b_board"], "bstack-board")
+            w2 = next(w for w in st_after_1["windows"] if w["window_id"] == "window:w2")
+            self.assertEqual(w2["label"], "ctrl:chief")
+            self.assertEqual(w2["layers"][0]["blocks"][0]["label"], "ctrl-chief")
+
+            calls1 = [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(c[:2] == ["window", "move"] and "window:w2" in c and "--before" in c and "window:w1" in c for c in calls1))
+            self.assertTrue(any(c[:1] == ["send"] and "/bstack-control chief" in c for c in calls1))
+
+            # 2. Second handoff from fresh ctrl:chief while ctrl:chief-old is still open -> -old-2
+            st_after_1["whoami_window"] = "window:w2"
+            st_after_1["whoami_block"] = "block:b2"
+            sf.write_text(json.dumps(st_after_1), encoding="utf-8")
+            env2 = {**env, "REX_BLOCK": "block:b2"}
+
+            # Live dry-run shows exact -old-2 collision without mutating state
+            dr_live = self.run_host(
+                ["handoff", "--role", "chief", "--cwd", str(tmp_path), "--runner", "claude", "--dry-run", "--json"],
+                env2,
+            )
+            self.assertEqual(dr_live.returncode, 0, dr_live.stdout + dr_live.stderr)
+            dr_d = json.loads(dr_live.stdout)
+            self.assertTrue(dr_d["live_discovery"])
+            self.assertEqual(dr_d["retired_label"], "ctrl:chief-old-2")
+            self.assertEqual(dr_d["retired_name"], "ctrl-chief-old-2")
+            self.assertEqual(dr_d["label"], "ctrl:chief")
+            self.assertEqual(dr_d["name"], "ctrl-chief")
+
+            r2 = self.run_host(
+                ["handoff", "--role", "chief", "--cwd", str(tmp_path), "--runner", "claude", "--json"],
+                env2,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            d2 = json.loads(r2.stdout)
+            self.assertEqual(d2["retired_label"], "ctrl:chief-old-2")
+            self.assertEqual(d2["retired_name"], "ctrl-chief-old-2")
+            self.assertEqual(d2["label"], "ctrl:chief")
+            self.assertEqual(d2["name"], "ctrl-chief")
+
+            # 3. Legacy numbered ctrl:tater-5 -> normalizes to clean ctrl:tater while retiring to ctrl:tater-old
+            sf.write_text(json.dumps({
+                "session_id": "session:s2",
+                "session_label": "tater",
+                "whoami_window": "window:wt1",
+                "whoami_block": "block:bt1",
+                "next_id": 20,
+                "windows": [
+                    {
+                        "window_id": "window:wt1",
+                        "label": "ctrl:tater-5",
+                        "focused_block_id": "block:bt1",
+                        "layers": [{"blocks": [{"block_id": "block:bt1", "label": "ctrl-tater-5"}]}],
+                    }
+                ],
+            }), encoding="utf-8")
+            r3 = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "pi", "--json"],
+                {**env, "REX_BLOCK": "block:bt1"},
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            d3 = json.loads(r3.stdout)
+            self.assertEqual(d3["base"], "tater")
+            self.assertEqual(d3["label"], "ctrl:tater")
+            self.assertEqual(d3["name"], "ctrl-tater")
+            self.assertEqual(d3["retired_label"], "ctrl:tater-old")
+            self.assertEqual(d3["retired_name"], "ctrl-tater-old")
+            calls_all = [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(c[:1] == ["send"] and "/skill:bstack-control control" in c for c in calls_all))
+
+            # 4. Standalone `bstack-host rename` on Rex + offline dry-run fallback
+            rn = self.run_host(
+                ["rename", "ctrl-tater-old", "--tab-label", "ctrl:tater-archive", "--name", "ctrl-tater-arch", "--json"],
+                {**env, "REX_BLOCK": "block:bt1"},
+            )
+            self.assertEqual(rn.returncode, 0, rn.stdout + rn.stderr)
+            rn_d = json.loads(rn.stdout)
+            self.assertEqual(rn_d["status"], "renamed")
+            self.assertEqual(rn_d["tab_label"], "ctrl:tater-archive")
+            self.assertEqual(rn_d["name"], "ctrl-tater-arch")
+
+            off_dr = self.run_host(
+                ["handoff", "--host", "rex", "--role", "control", "--label", "tater", "--runner", "claude", "--dry-run", "--json"],
+                {"REX_BIN": "/nonexistent/rex-bin"},
+            )
+            self.assertEqual(off_dr.returncode, 0, off_dr.stdout + off_dr.stderr)
+            off_d = json.loads(off_dr.stdout)
+            self.assertFalse(off_d["live_discovery"])
+            self.assertEqual(off_d["retired_label"], "ctrl:tater-old")
+            self.assertEqual(off_d["label"], "ctrl:tater")
+
+    def test_rex_handoff_error_paths_rollback_and_trust_dialog(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_state.json"
+            lf = tmp_path / "rex.log"
+            mock_rex = self._write_stateful_mock_rex(tmp_path / "mock-rex", sf, lf)
+            env = {
+                "REX_BLOCK": "block:b1",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+            }
+
+            # A. Pre-flight conflict: ctrl:chief already exists on another window -> zero mutations
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b1",
+                "windows": [
+                    {"window_id": "window:w1", "label": "ctrl:chief-5", "focused_block_id": "block:b1",
+                     "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-chief-5"}]}]},
+                    {"window_id": "window:w2", "label": "ctrl:chief", "focused_block_id": "block:b2",
+                     "layers": [{"blocks": [{"block_id": "block:b2", "label": "ctrl-chief"}]}]},
+                ],
+            }), encoding="utf-8")
+            r_conf = self.run_host(["handoff", "--role", "chief", "--runner", "claude", "--json"], env)
+            self.assertEqual(r_conf.returncode, 1)
+            self.assertIn("already exists", r_conf.stderr)
+            self.assertNotIn('"rename"', lf.read_text(encoding="utf-8"))
+
+            # B. Refuse handing off a bstack-board pane or a non-coordinator work:* tab
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b_board",
+                "windows": [
+                    {"window_id": "window:w1", "label": "ctrl:chief", "focused_block_id": "block:b1",
+                     "layers": [{"blocks": [
+                         {"block_id": "block:b1", "label": "ctrl-chief"},
+                         {"block_id": "block:b_board", "label": "bstack-board"},
+                     ]}]},
+                    {"window_id": "window:w_work", "label": "work:fix-login", "focused_block_id": "block:b_work",
+                     "layers": [{"blocks": [{"block_id": "block:b_work", "label": "work-fix-login"}]}]},
+                ],
+            }), encoding="utf-8")
+            r_brd = self.run_host(
+                ["handoff", "--role", "chief", "--runner", "claude", "--json"],
+                {**env, "REX_BLOCK": "block:b_board"},
+            )
+            self.assertEqual(r_brd.returncode, 1)
+            self.assertIn("bstack-board", r_brd.stderr)
+            r_wrk = self.run_host(
+                ["handoff", "--role", "control", "--from", "work-fix-login", "--runner", "claude", "--json"],
+                env,
+            )
+            self.assertEqual(r_wrk.returncode, 1)
+            self.assertIn("non-coordinator", r_wrk.stderr)
+
+            # Unnamed manual tab derives base from cwd (tater_workspace -> tater)
+            tater_dir = tmp_path / "tater_workspace"
+            tater_dir.mkdir()
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w_raw",
+                "whoami_block": "block:b_raw",
+                "next_id": 30,
+                "windows": [
+                    {"window_id": "window:w_raw", "label": "Window 1", "focused_block_id": "block:b_raw",
+                     "layers": [{"blocks": [{"block_id": "block:b_raw", "label": "shell"}]}]},
+                ],
+            }), encoding="utf-8")
+            r_raw = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tater_dir), "--runner", "claude", "--json"],
+                {**env, "REX_BLOCK": "block:b_raw"},
+            )
+            self.assertEqual(r_raw.returncode, 0, r_raw.stdout + r_raw.stderr)
+            raw_d = json.loads(r_raw.stdout)
+            self.assertEqual(raw_d["base"], "tater")
+            self.assertEqual(raw_d["label"], "ctrl:tater")
+            self.assertEqual(raw_d["retired_label"], "ctrl:tater-old")
+
+            # C. Partial rename failure (block rename fails) -> rolls back window rename
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b1",
+                "fail_block_rename": True,
+                "windows": [
+                    {"window_id": "window:w1", "label": "ctrl:chief", "focused_block_id": "block:b1",
+                     "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-chief"}]}]},
+                ],
+            }), encoding="utf-8")
+            r_prb = self.run_host(["handoff", "--role", "chief", "--runner", "claude", "--json"], env)
+            self.assertEqual(r_prb.returncode, 1)
+            self.assertIn("rolled back", r_prb.stderr)
+            st_c = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(st_c["windows"][0]["label"], "ctrl:chief")
+
+            # D. Spawn fails BEFORE creating fresh tab -> rolls back both window & block rename
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b1",
+                "fail_window_new": True,
+                "windows": [
+                    {"window_id": "window:w1", "label": "ctrl:chief", "focused_block_id": "block:b1",
+                     "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-chief"}]}]},
+                ],
+            }), encoding="utf-8")
+            r_pre = self.run_host(["handoff", "--role", "chief", "--runner", "claude", "--json"], env)
+            self.assertEqual(r_pre.returncode, 1)
+            self.assertIn("rolled back", r_pre.stderr)
+            st_d = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(st_d["windows"][0]["label"], "ctrl:chief")
+            self.assertEqual(st_d["windows"][0]["layers"][0]["blocks"][0]["label"], "ctrl-chief")
+
+            # E. Spawn creates fresh tab THEN fails startup -> keeps rename (no collision rollback), reports both IDs
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b1",
+                "fresh_mode": "exited",
+                "next_id": 5,
+                "windows": [
+                    {"window_id": "window:w1", "label": "ctrl:chief", "focused_block_id": "block:b1",
+                     "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-chief"}]}]},
+                ],
+            }), encoding="utf-8")
+            r_post = self.run_host(["handoff", "--role", "chief", "--runner", "claude", "--json"], env)
+            self.assertEqual(r_post.returncode, 1)
+            self.assertIn("ctrl:chief-old", r_post.stderr)
+            self.assertIn("window:w5", r_post.stderr)
+            st_e = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(st_e["windows"][0]["label"], "ctrl:chief-old")
+            self.assertEqual(st_e["windows"][1]["label"], "ctrl:chief")
+
+            # F. Trust dialog on fresh tab -> exit 2, status=blocked, zero sends, rename preserved
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "session_id": "session:s1",
+                "whoami_window": "window:w1",
+                "whoami_block": "block:b1",
+                "fresh_mode": "blocked",
+                "next_id": 8,
+                "windows": [
+                    {"window_id": "window:w1", "label": "ctrl:chief", "focused_block_id": "block:b1",
+                     "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-chief"}]}]},
+                ],
+            }), encoding="utf-8")
+            r_blk = self.run_host(["handoff", "--role", "chief", "--runner", "claude", "--json"], env)
+            self.assertEqual(r_blk.returncode, 2, r_blk.stdout + r_blk.stderr)
+            blk_d = json.loads(r_blk.stdout)
+            self.assertEqual(blk_d["status"], "blocked")
+            self.assertFalse(blk_d["submitted"])
+            self.assertEqual(blk_d["label"], "ctrl:chief")
+            self.assertEqual(blk_d["retired_label"], "ctrl:chief-old")
+            self.assertEqual(blk_d["moved_before"], "window:w1")
+            calls_blk = [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(c[:1] in (["send"], ["send-key"]) for c in calls_blk))
+
+    def test_herdr_handoff_rename_agent_and_pane_collisions_board_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "herdr_state.json"
+            lf = tmp_path / "herdr.log"
+            mock_herdr = tmp_path / "mock-herdr"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['workspace', 'list']:\n"
+                "    print(json.dumps({'result': {'workspaces': st.get('workspaces', [])}}))\n"
+                "elif args[:2] == ['tab', 'list']:\n"
+                "    ws = args[args.index('--workspace') + 1] if '--workspace' in args else ''\n"
+                "    tabs = [t for t in st['tabs'] if not ws or t.get('workspace_id') == ws]\n"
+                "    print(json.dumps({'result': {'tabs': tabs}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    ws = args[args.index('--workspace') + 1] if '--workspace' in args else ''\n"
+                "    panes = [p for p in st['panes'] if not ws or p.get('workspace_id') == ws]\n"
+                "    print(json.dumps({'result': {'panes': panes}}))\n"
+                "elif args[:2] == ['agent', 'list']:\n"
+                "    print(json.dumps({'result': {'agents': st['agents']}}))\n"
+                "elif args[:2] == ['agent', 'get']:\n"
+                "    tgt = args[2]\n"
+                "    found = next((a for a in st['agents'] if a.get('name') == tgt or a.get('pane_id') == tgt), None)\n"
+                "    if not found:\n"
+                "        print('not found', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'result': {'agent': found}}))\n"
+                "elif args[:2] == ['tab', 'rename']:\n"
+                "    tid, lbl = args[2], args[3]\n"
+                "    for t in st['tabs']:\n"
+                "        if t['tab_id'] == tid:\n"
+                "            t['label'] = lbl\n"
+                "            save()\n"
+                "            sys.exit(0)\n"
+                "    print('tab not found', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "elif args[:2] == ['agent', 'rename']:\n"
+                "    if st.get('fail_agent_rename'):\n"
+                "        print('agent rename failed', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    tgt, new_n = args[2], args[3]\n"
+                "    if new_n != '--clear' and any(a.get('name') == new_n and a.get('pane_id') != tgt for a in st['agents']):\n"
+                "        print('duplicate agent name', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    for a in st['agents']:\n"
+                "        if a.get('pane_id') == tgt or a.get('name') == tgt:\n"
+                "            a['name'] = '' if new_n == '--clear' else new_n\n"
+                "            save()\n"
+                "            sys.exit(0)\n"
+                "    print('agent not found', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "elif args[:2] == ['pane', 'rename']:\n"
+                "    if '--clear' in args:\n"
+                "        pid = args[3]\n"
+                "        new_l = ''\n"
+                "    else:\n"
+                "        pid, new_l = args[2], args[3]\n"
+                "    for p in st['panes']:\n"
+                "        if p['pane_id'] == pid:\n"
+                "            p['label'] = new_l\n"
+                "            save()\n"
+                "            sys.exit(0)\n"
+                "    print('pane not found', file=sys.stderr)\n"
+                "    sys.exit(1)\n"
+                "elif args[:2] == ['tab', 'create']:\n"
+                "    if st.get('fail_tab_create'):\n"
+                "        print('tab create failed', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    ws = args[args.index('--workspace') + 1]\n"
+                "    lbl = args[args.index('--label') + 1]\n"
+                "    n = st.get('next_id', 2)\n"
+                "    st['next_id'] = n + 1\n"
+                "    tid = f'{ws}:t{n}'\n"
+                "    pid = f'{ws}:p{n}'\n"
+                "    st['tabs'].append({'tab_id': tid, 'workspace_id': ws, 'label': lbl})\n"
+                "    st['panes'].append({'pane_id': pid, 'tab_id': tid, 'workspace_id': ws, 'label': ''})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'tab': {'tab_id': tid}, 'root_pane': {'pane_id': pid}}}))\n"
+                "elif args[:2] == ['agent', 'start']:\n"
+                "    aname = args[2]\n"
+                "    kind = args[args.index('--kind') + 1]\n"
+                "    pid = args[args.index('--pane') + 1]\n"
+                "    if any(a.get('name') == aname for a in st['agents']):\n"
+                "        print(f'agent_name_exists: {aname}', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    mode = st.get('start_mode', 'ok')\n"
+                "    if mode == 'blocked':\n"
+                "        print('agent_not_ready', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    if mode == 'error':\n"
+                "        print('spawn binary crashed', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    pane = next(p for p in st['panes'] if p['pane_id'] == pid)\n"
+                "    st['agents'].append({'name': aname, 'kind': kind, 'agent_status': 'idle', 'pane_id': pid, 'tab_id': pane['tab_id'], 'workspace_id': pane['workspace_id']})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['agent', 'prompt']:\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "else:\n"
+                "    print(f'unexpected mock herdr args: {args}', file=sys.stderr)\n"
+                "    sys.exit(9)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "HERDR_ENV": "1",
+                "HERDR_WORKSPACE_ID": "w1",
+                "HERDR_TAB_ID": "w1:t1",
+                "HERDR_PANE_ID": "w1:p1",
+                "HERDR_BIN": str(mock_herdr),
+            }
+
+            # A. Standard Herdr handoff with companion bstack-board pane + cross-workspace -old collision
+            sf.write_text(json.dumps({
+                "workspaces": [{"workspace_id": "w1", "label": "chief"}, {"workspace_id": "w2", "label": "other"}],
+                "tabs": [
+                    {"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:chief"},
+                    {"tab_id": "w2:t1", "workspace_id": "w2", "label": "ctrl:other"},
+                ],
+                "panes": [
+                    {"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p9", "tab_id": "w1:t1", "workspace_id": "w1", "label": "bstack-board"},
+                    {"pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2", "label": ""},
+                ],
+                "agents": [
+                    {"name": "ctrl-chief", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"},
+                    # Cross-workspace server-wide agent collision on ctrl-chief-old forces paired -old-2!
+                    {"name": "ctrl-chief-old", "kind": "claude", "agent_status": "idle", "pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2"},
+                ],
+                "next_id": 2,
+            }), encoding="utf-8")
+
+            # Live dry-run detects cross-workspace collision -> -old-2
+            dr = self.run_host(["handoff", "--role", "chief", "--cwd", str(tmp_path), "--runner", "claude", "--dry-run", "--json"], env)
+            self.assertEqual(dr.returncode, 0, dr.stdout + dr.stderr)
+            dr_d = json.loads(dr.stdout)
+            self.assertTrue(dr_d["live_discovery"])
+            self.assertEqual(dr_d["retired_label"], "ctrl:chief-old-2")
+            self.assertEqual(dr_d["retired_name"], "ctrl-chief-old-2")
+
+            r1 = self.run_host(["handoff", "--role", "chief", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertEqual(d1["status"], "launched")
+            self.assertEqual(d1["label"], "ctrl:chief")
+            self.assertEqual(d1["name"], "ctrl-chief")
+            self.assertEqual(d1["retired_label"], "ctrl:chief-old-2")
+            self.assertEqual(d1["retired_name"], "ctrl-chief-old-2")
+
+            st1 = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(next(t for t in st1["tabs"] if t["tab_id"] == "w1:t1")["label"], "ctrl:chief-old-2")
+            self.assertEqual(next(a for a in st1["agents"] if a["pane_id"] == "w1:p1")["name"], "ctrl-chief-old-2")
+            self.assertEqual(next(p for p in st1["panes"] if p["pane_id"] == "w1:p1")["label"], "ctrl-chief-old-2")
+            # Companion board pane untouched
+            self.assertEqual(next(p for p in st1["panes"] if p["pane_id"] == "w1:p9")["label"], "bstack-board")
+            # Fresh agent owns clean ctrl-chief
+            self.assertEqual(next(a for a in st1["agents"] if a["pane_id"] == "w1:p2")["name"], "ctrl-chief")
+
+            # B0. Pre-flight cross-workspace conflict + partial agent-rename rollback + non-coordinator refusal
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "workspaces": [{"workspace_id": "w1", "label": "tater"}, {"workspace_id": "w2", "label": "other"}],
+                "tabs": [
+                    {"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:tater-5"},
+                    {"tab_id": "w1:t9", "workspace_id": "w1", "label": "work:feat"},
+                    {"tab_id": "w2:t1", "workspace_id": "w2", "label": "ctrl:tater"},
+                ],
+                "panes": [
+                    {"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w1:p9", "tab_id": "w1:t9", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2", "label": ""},
+                ],
+                "agents": [
+                    {"name": "ctrl-tater-5", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"},
+                    {"name": "work-feat", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p9", "tab_id": "w1:t9", "workspace_id": "w1"},
+                    {"name": "ctrl-tater", "kind": "claude", "agent_status": "idle", "pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2"},
+                ],
+            }), encoding="utf-8")
+            r_hconf = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_hconf.returncode, 1)
+            self.assertIn("already exists", r_hconf.stderr)
+            self.assertNotIn('"rename"', lf.read_text(encoding="utf-8"))
+
+            r_hwrk = self.run_host(
+                ["handoff", "--role", "control", "--from", "work-feat", "--cwd", str(tmp_path), "--runner", "claude", "--json"],
+                env,
+            )
+            self.assertEqual(r_hwrk.returncode, 1)
+            self.assertIn("non-coordinator", r_hwrk.stderr)
+
+            sf.write_text(json.dumps({
+                "workspaces": [{"workspace_id": "w1", "label": "tater"}],
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:tater-5"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-tater-5", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+                "fail_agent_rename": True,
+            }), encoding="utf-8")
+            r_hrb = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_hrb.returncode, 1)
+            self.assertIn("rolled back", r_hrb.stderr)
+            self.assertEqual(json.loads(sf.read_text(encoding="utf-8"))["tabs"][0]["label"], "ctrl:tater-5")
+
+            # B. Legacy ctrl:tater-5 normalization + pre-create tab create failure -> full rollback (including pane --clear)
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "workspaces": [{"workspace_id": "w1", "label": "tater"}],
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:tater-5"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-tater-5", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+                "fail_tab_create": True,
+                "next_id": 3,
+            }), encoding="utf-8")
+            r_rb = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_rb.returncode, 1)
+            self.assertIn("rolled back", r_rb.stderr)
+            st_rb = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(st_rb["tabs"][0]["label"], "ctrl:tater-5")
+            self.assertEqual(st_rb["agents"][0]["name"], "ctrl-tater-5")
+            self.assertEqual(st_rb["panes"][0]["label"], "")
+
+            # C. Trust dialog (agent_not_ready) -> exit 2, blocked, zero prompts, rename preserved
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "workspaces": [{"workspace_id": "w1", "label": "tater"}],
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:tater-5"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-tater-5", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+                "start_mode": "blocked",
+                "next_id": 4,
+            }), encoding="utf-8")
+            r_blk = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_blk.returncode, 2, r_blk.stdout + r_blk.stderr)
+            blk_d = json.loads(r_blk.stdout)
+            self.assertEqual(blk_d["status"], "blocked")
+            self.assertEqual(blk_d["label"], "ctrl:tater")
+            self.assertEqual(blk_d["retired_label"], "ctrl:tater-old")
+            self.assertNotIn('"prompt"', lf.read_text(encoding="utf-8"))
+
+            # D. Post-create startup error -> no colliding rollback, reports both retired & fresh IDs
+            sf.write_text(json.dumps({
+                "workspaces": [{"workspace_id": "w1", "label": "tater"}],
+                "tabs": [{"tab_id": "w1:t1", "workspace_id": "w1", "label": "ctrl:tater"}],
+                "panes": [{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "label": ""}],
+                "agents": [{"name": "ctrl-tater", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1"}],
+                "start_mode": "error",
+                "next_id": 6,
+            }), encoding="utf-8")
+            r_err = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env)
+            self.assertEqual(r_err.returncode, 1)
+            self.assertIn("ctrl:tater-old", r_err.stderr)
+            self.assertIn("w1:t6", r_err.stderr)
+            st_err = json.loads(sf.read_text(encoding="utf-8"))
+            self.assertEqual(st_err["tabs"][0]["label"], "ctrl:tater-old")
+
+            # E. Standalone `bstack-host rename` on Herdr + offline dry-run
+            r_ren = self.run_host(
+                ["rename", "w1:t1", "--tab-label", "ctrl:tater-saved", "--json"],
+                env,
+            )
+            self.assertEqual(r_ren.returncode, 0, r_ren.stdout + r_ren.stderr)
+            self.assertEqual(json.loads(r_ren.stdout)["tab_label"], "ctrl:tater-saved")
+
+            r_off = self.run_host(
+                ["handoff", "--host", "herdr", "--role", "chief", "--runner", "claude", "--dry-run", "--json"],
+                {"HERDR_BIN": "/nonexistent/herdr-bin"},
+            )
+            self.assertEqual(r_off.returncode, 0, r_off.stdout + r_off.stderr)
+            off_d = json.loads(r_off.stdout)
+            self.assertFalse(off_d["live_discovery"])
+            self.assertIn("agent rename", "\n".join(off_d["planned_commands"]))
 
 
 if __name__ == "__main__":

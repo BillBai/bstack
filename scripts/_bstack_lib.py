@@ -38,6 +38,8 @@ KNOWN_MODEL_TOKENS = (
 AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 HERDR_TAB_ID_RE = re.compile(r"^w\d+:t\d+$")
 HERDR_PANE_ID_RE = re.compile(r"^w\d+:p\d+$")
+RETIRED_CTRL_SUFFIX_RE = re.compile(r"-old(?:-[1-9]\d*)?$", re.IGNORECASE)
+LEGACY_CTRL_SUFFIX_RE = re.compile(r"(?:-old(?:-[1-9]\d*)?|-[1-9]\d*)+$", re.IGNORECASE)
 TRUST_DIALOG_RE = re.compile(
     r"(trust this (workspace|directory|folder)"
     r"|do you trust the files"
@@ -71,6 +73,10 @@ Canonical runners and model identifiers (docs/agents/agent-environment.md):
 
 class BstackError(RuntimeError):
     """User-facing error raised by bstack host/runner operations."""
+
+
+class _HostUnavailableError(BstackError):
+    """Raised when a host binary or server cannot be reached for live discovery."""
 
 
 def _env_float(env: dict[str, str], key: str, default: float) -> float:
@@ -140,6 +146,157 @@ def is_pair_tab_label(label: str) -> bool:
 
 def is_pair_name(name: str) -> bool:
     return is_pair_agent_name(name) or is_pair_tab_label(name)
+
+
+def is_retired_ctrl_name(name: str = "", label: str = "") -> bool:
+    """Return True when a ctrl-* name or ctrl:* tab label carries a retired -old / -old-N suffix."""
+    for raw, prefix in ((name, "ctrl-"), (label, "ctrl:")):
+        s = raw.strip()
+        if s.lower().startswith(prefix):
+            topic = s[len(prefix) :].strip()
+            m = RETIRED_CTRL_SUFFIX_RE.search(topic)
+            if m and m.start() > 0:
+                return True
+    return False
+
+
+def is_non_ctrl_typed_name(tab_label: str = "", pane_name: str = "") -> bool:
+    """Return True when a tab or pane explicitly belongs to a non-coordinator bstack type (work/rev/crew/drive/pair)."""
+    tl = tab_label.strip().lower()
+    pn = pane_name.strip().lower()
+    for t in TAB_TYPES:
+        if t == "ctrl":
+            continue
+        if tl.startswith(f"{t}:") and len(tl) > len(t) + 1:
+            return True
+        if pn.startswith(f"{t}-") and len(pn) > len(t) + 1:
+            return True
+    return False
+
+
+def normalize_coordinator_base(raw: str, *, strip_legacy_suffixes: bool = True) -> str:
+    """Normalize a coordinator tab/pane/workspace identifier to its clean base topic."""
+    cleaned = raw.strip()
+    low = cleaned.lower()
+    if low.startswith("ctrl:"):
+        cleaned = cleaned[5:].strip()
+    elif strip_legacy_suffixes and low.startswith("ctrl-"):
+        cleaned = cleaned[5:].strip()
+    if cleaned:
+        cleaned = format_workspace_label(cleaned)
+    if strip_legacy_suffixes and cleaned:
+        m = LEGACY_CTRL_SUFFIX_RE.search(cleaned)
+        if m and m.start() > 0:
+            cleaned = cleaned[: m.start()].rstrip("-")
+    return cleaned
+
+
+def derive_coordinator_base(
+    *,
+    explicit_label: str = "",
+    tab_label: str = "",
+    pane_name: str = "",
+    role: str = "control",
+    cwd: str = "",
+    workspace_label: str = "",
+) -> str:
+    """Derive clean coordinator base name from explicit override or current context."""
+    if explicit_label.strip():
+        cleaned = explicit_label.strip()
+        if cleaned.lower().startswith("ctrl:"):
+            cleaned = cleaned[5:].strip()
+        cleaned = format_workspace_label(cleaned) if cleaned else ""
+        if not cleaned:
+            raise BstackError("Coordinator --label cannot be empty.")
+        m = RETIRED_CTRL_SUFFIX_RE.search(cleaned)
+        if m and m.start() > 0:
+            raise BstackError(
+                f"Coordinator --label '{explicit_label}' cannot end with a reserved '-old' suffix."
+            )
+        return cleaned
+
+    tl = tab_label.strip()
+    if tl.lower().startswith("ctrl:") and tl[5:].strip():
+        cand = normalize_coordinator_base(tl, strip_legacy_suffixes=True)
+        if cand:
+            return cand
+
+    pn = pane_name.strip()
+    if pn.lower().startswith("ctrl-") and pn[5:].strip():
+        cand = normalize_coordinator_base(pn, strip_legacy_suffixes=True)
+        if cand:
+            return cand
+
+    if role == "chief":
+        return "chief"
+
+    if cwd:
+        cwd_name = Path(cwd).name.strip()
+        if cwd_name:
+            cand = format_workspace_label(cwd_name)
+            m = RETIRED_CTRL_SUFFIX_RE.search(cand)
+            if cand and not (m and m.start() > 0):
+                return cand
+
+    if workspace_label.strip():
+        cand = normalize_coordinator_base(workspace_label.strip(), strip_legacy_suffixes=True)
+        if cand:
+            return cand
+
+    return role or "control"
+
+
+def choose_retired_coordinator_names(
+    *,
+    base: str,
+    clean_tab_label: str,
+    clean_pane_name: str,
+    occupied_tab_labels: set[str],
+    occupied_pane_names: set[str],
+) -> tuple[str, str]:
+    """Validate clean target availability and choose paired non-colliding -old / -old-N names."""
+    occ_tabs = {s.strip().lower() for s in occupied_tab_labels if s and s.strip()}
+    occ_panes = {s.strip().lower() for s in occupied_pane_names if s and s.strip()}
+
+    if clean_tab_label.lower() in occ_tabs:
+        raise BstackError(
+            f"Target coordinator tab '{clean_tab_label}' already exists; close it or hand off from it instead."
+        )
+    if clean_pane_name.lower() in occ_panes:
+        raise BstackError(
+            f"Target coordinator pane/agent '{clean_pane_name}' already exists; close it or hand off from it instead."
+        )
+
+    for idx in range(1, 1000):
+        suf = "-old" if idx == 1 else f"-old-{idx}"
+        cand_tab = format_tab_label(f"{base}{suf}", "ctrl")
+        max_prefix = 32 - len(suf)
+        pane_prefix = clean_pane_name[:max_prefix].rstrip("-")
+        if not pane_prefix or not pane_prefix[0].isalpha():
+            pane_prefix = "ctrl"
+        cand_pane = f"{pane_prefix}{suf}"
+        if (
+            AGENT_NAME_RE.match(cand_pane)
+            and cand_tab.lower() != clean_tab_label.lower()
+            and cand_pane.lower() != clean_pane_name.lower()
+            and cand_tab.lower() not in occ_tabs
+            and cand_pane.lower() not in occ_panes
+        ):
+            return cand_tab, cand_pane
+
+    raise BstackError(
+        f"Could not find an available '-old' suffix for coordinator '{base}' (too many unclosed retired tabs)."
+    )
+
+
+def _run_rollback(rollback_cmds: list[list[str]]) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    for cmd in reversed(rollback_cmds):
+        res = _run(cmd, check=False)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            errors.append(f"{shlex.join(cmd)} (rc={res.returncode}: {detail})")
+    return (len(errors) == 0), errors
 
 
 def extract_topic(tab_label: str = "", agent_name: str = "") -> str:
@@ -818,6 +975,604 @@ class HerdrBackend:
             "name": name,
             "role": role,
         }
+
+    def _herdr_panes(self, workspace_id: str = "", timeout_s: float | None = 5.0) -> list[dict[str, Any]] | None:
+        cmd = [self.bin, "pane", "list", *(["--workspace", workspace_id] if workspace_id else [])]
+        res = _run(cmd, check=False, timeout_s=timeout_s)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return None
+        panes = (data.get("result") or {}).get("panes") if isinstance(data, dict) else None
+        if panes is None and isinstance(data, dict):
+            panes = data.get("panes")
+        if not isinstance(panes, list):
+            return None
+        return [p for p in panes if isinstance(p, dict)]
+
+    @staticmethod
+    def _herdr_pane_label(pane: dict[str, Any]) -> str:
+        return str(pane.get("label") or pane.get("pane_label") or "").strip()
+
+    def _herdr_workspace_label(self, workspace_id: str, timeout_s: float | None = 5.0) -> str:
+        if not workspace_id:
+            return ""
+        res = _run([self.bin, "workspace", "list"], check=False, timeout_s=timeout_s)
+        if res.returncode != 0 or not res.stdout.strip():
+            return ""
+        try:
+            data = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return ""
+        workspaces = (data.get("result") or {}).get("workspaces") if isinstance(data, dict) else None
+        if workspaces is None and isinstance(data, dict):
+            workspaces = data.get("workspaces")
+        if not isinstance(workspaces, list):
+            return ""
+        for w in workspaces:
+            if isinstance(w, dict) and str(w.get("workspace_id") or "") == workspace_id:
+                return str(w.get("label") or "").strip()
+        return ""
+
+    def _resolve_herdr_rename_context(
+        self,
+        *,
+        target: str = "",
+        workspace_id: str = "",
+        require_pane: bool = True,
+        for_handoff: bool = False,
+    ) -> dict[str, Any]:
+        if not shutil.which(self.bin) and not Path(self.bin).is_file():
+            raise _HostUnavailableError(f"Herdr binary not found: {self.bin}")
+        if not target and not self.env.get("HERDR_PANE_ID") and not (not require_pane and self.env.get("HERDR_TAB_ID")):
+            raise _HostUnavailableError(
+                "HERDR_PANE_ID is not set; pass a target agent/pane or run inside Herdr."
+            )
+
+        all_agents = self._try_list_sessions(all_workspaces=True, include_tab_labels=False)
+        if all_agents is None:
+            raise _HostUnavailableError("Failed to list Herdr agents (Herdr server unavailable).")
+
+        ws_hint = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
+        ws = ws_hint
+        tab_id = ""
+        pane_id = ""
+        anchor_tab_label = ""
+
+        if not require_pane and target:
+            if HERDR_TAB_ID_RE.match(target):
+                tab_ws = target.split(":", 1)[0]
+                if workspace_id and tab_ws != workspace_id:
+                    raise BstackError(f"Herdr tab '{target}' does not belong to workspace '{workspace_id}'.")
+                ws = tab_ws or ws_hint
+                tab_id = target
+            else:
+                tab_matches = self._find_herdr_tabs_by_label(target, workspace_id=ws_hint)
+                if len(tab_matches) > 1:
+                    ids = ", ".join(m["tab_id"] for m in tab_matches)
+                    raise BstackError(f"Ambiguous Herdr tab label '{target}' matches multiple tabs ({ids}).")
+                if len(tab_matches) == 1:
+                    tab_id = tab_matches[0]["tab_id"]
+                    ws = tab_matches[0].get("workspace_id") or ws_hint
+                    anchor_tab_label = tab_matches[0].get("label", "")
+
+        if not tab_id and (require_pane or target or self.env.get("HERDR_PANE_ID")):
+            anchor = self._resolve_herdr_anchor(target, workspace_id=workspace_id)
+            ws = anchor.get("workspace_id") or ws_hint
+            tab_id = anchor.get("tab_id", "")
+            pane_id = anchor.get("pane_id", "")
+            anchor_tab_label = anchor.get("tab_label", "")
+        elif not tab_id:
+            tab_id = self.env.get("HERDR_TAB_ID", "")
+
+        if not ws and tab_id and HERDR_TAB_ID_RE.match(tab_id):
+            ws = tab_id.split(":", 1)[0]
+
+        tabs = self._herdr_tabs(workspace_id=ws)
+        if tabs is None:
+            raise _HostUnavailableError("Failed to list Herdr tabs (Herdr server unavailable).")
+        panes = self._herdr_panes(workspace_id=ws)
+
+        if tab_id and not any(str(t.get("tab_id") or "") == tab_id for t in tabs):
+            if not require_pane and HERDR_TAB_ID_RE.match(target):
+                raise BstackError(f"Herdr tab not found: '{target}'")
+
+        tab_obj = next((t for t in tabs if str(t.get("tab_id") or "") == tab_id), None)
+        old_tab_label = str((tab_obj or {}).get("label") or anchor_tab_label or "").strip()
+
+        pane_obj = (
+            next((p for p in (panes or []) if str(p.get("pane_id") or "") == pane_id), None)
+            if pane_id
+            else None
+        )
+        old_pane_label = self._herdr_pane_label(pane_obj) if pane_obj else ""
+
+        agent_obj = (
+            next((a for a in all_agents if a.get("pane_id") == pane_id), None)
+            if pane_id
+            else None
+        )
+        has_registered_agent = agent_obj is not None
+        raw_aname = str((agent_obj or {}).get("name") or "").strip()
+        old_agent_name = "" if (not raw_aname or raw_aname == pane_id) else raw_aname
+
+        if for_handoff:
+            if not tab_id:
+                raise BstackError("Could not resolve Herdr tab_id for retiring coordinator.")
+            if not pane_id:
+                raise BstackError("Could not resolve Herdr pane_id for retiring coordinator.")
+            if (
+                (pane_obj is not None and self._is_herdr_board_pane(pane_obj))
+                or old_agent_name.lower() == BOARD_PANE_LABEL
+                or old_pane_label.lower() == BOARD_PANE_LABEL
+            ):
+                raise BstackError("Refusing to hand off a bstack-board pane; target the coordinator pane instead.")
+            if is_pair_agent_name(old_agent_name) or is_pair_agent_name(old_pane_label):
+                raise BstackError(
+                    f"Refusing to hand off pair companion pane '{old_agent_name or old_pane_label}'; "
+                    "target the coordinator pane instead."
+                )
+            if is_non_ctrl_typed_name(old_tab_label, old_agent_name or old_pane_label):
+                raise BstackError(
+                    f"Refusing to hand off non-coordinator tab/pane '{old_tab_label or old_agent_name or old_pane_label}'; "
+                    "run handoff from the coordinator tab or pass --from ctrl:<base>."
+                )
+
+        other_tab_labels = {
+            str(t.get("label") or "").strip().lower()
+            for t in tabs
+            if str(t.get("tab_id") or "") != tab_id and str(t.get("label") or "").strip()
+        }
+        other_agent_names = {
+            str(a.get("name") or "").strip().lower()
+            for a in all_agents
+            if a.get("pane_id") != pane_id
+            and str(a.get("name") or "").strip()
+            and str(a.get("name") or "").strip() != str(a.get("pane_id") or "")
+        }
+        other_pane_labels = {
+            self._herdr_pane_label(p).lower()
+            for p in (panes or [])
+            if str(p.get("pane_id") or "") != pane_id and self._herdr_pane_label(p)
+        }
+
+        return {
+            "workspace_id": ws,
+            "tab_id": tab_id,
+            "pane_id": pane_id,
+            "old_tab_label": old_tab_label,
+            "old_agent_name": old_agent_name,
+            "old_pane_label": old_pane_label,
+            "has_registered_agent": has_registered_agent,
+            "other_tab_labels": other_tab_labels,
+            "other_pane_names": other_agent_names | other_pane_labels,
+        }
+
+    def _plan_herdr_rename_cmds(
+        self,
+        *,
+        tab_id: str,
+        pane_id: str,
+        new_tab_label: str = "",
+        new_pane_name: str = "",
+        old_tab_label: str = "",
+        has_registered_agent: bool = False,
+        old_agent_name: str = "",
+        old_pane_label: str = "",
+    ) -> list[list[str]]:
+        cmds: list[list[str]] = []
+        if new_tab_label and tab_id and new_tab_label != old_tab_label:
+            cmds.append([self.bin, "tab", "rename", tab_id, new_tab_label])
+        if new_pane_name and pane_id:
+            if has_registered_agent and new_pane_name != old_agent_name:
+                cmds.append([self.bin, "agent", "rename", pane_id, new_pane_name])
+            if new_pane_name != old_pane_label:
+                cmds.append([self.bin, "pane", "rename", pane_id, new_pane_name])
+        return cmds
+
+    def _apply_herdr_rename(
+        self,
+        *,
+        tab_id: str,
+        pane_id: str,
+        new_tab_label: str = "",
+        new_pane_name: str = "",
+        old_tab_label: str = "",
+        has_registered_agent: bool = False,
+        old_agent_name: str = "",
+        old_pane_label: str = "",
+    ) -> list[list[str]]:
+        rollback_cmds: list[list[str]] = []
+
+        def _exec(cmd: list[str], rb: list[str] | None) -> None:
+            res = _run(cmd, check=False)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                rb_ok, rb_errs = _run_rollback(rollback_cmds)
+                rb_note = ""
+                if rollback_cmds:
+                    rb_note = (
+                        " (rolled back prior rename steps)"
+                        if rb_ok
+                        else f" (rollback failed: {'; '.join(rb_errs)})"
+                    )
+                raise BstackError(f"Herdr rename failed ({res.returncode}): {shlex.join(cmd)}\n{detail}{rb_note}")
+            if rb:
+                rollback_cmds.append(rb)
+
+        if new_tab_label and new_tab_label != old_tab_label:
+            _exec(
+                [self.bin, "tab", "rename", tab_id, new_tab_label],
+                [self.bin, "tab", "rename", tab_id, old_tab_label] if old_tab_label else None,
+            )
+        if new_pane_name and has_registered_agent and new_pane_name != old_agent_name:
+            _exec(
+                [self.bin, "agent", "rename", pane_id, new_pane_name],
+                (
+                    [self.bin, "agent", "rename", pane_id, old_agent_name]
+                    if old_agent_name
+                    else [self.bin, "agent", "rename", pane_id, "--clear"]
+                ),
+            )
+        if new_pane_name and new_pane_name != old_pane_label:
+            _exec(
+                [self.bin, "pane", "rename", pane_id, new_pane_name],
+                (
+                    [self.bin, "pane", "rename", pane_id, old_pane_label]
+                    if old_pane_label
+                    else [self.bin, "pane", "rename", "--clear", pane_id]
+                ),
+            )
+        return rollback_cmds
+
+    def rename(
+        self,
+        *,
+        target: str = "",
+        tab_label: str = "",
+        name: str = "",
+        workspace_id: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        new_tab = tab_label.strip()
+        new_name = validate_agent_name(name.strip()) if name.strip() else ""
+        if not new_tab and not new_name:
+            raise BstackError("Specify at least one of --tab-label or --name.")
+
+        if dry_run:
+            try:
+                ctx = self._resolve_herdr_rename_context(
+                    target=target,
+                    workspace_id=workspace_id,
+                    require_pane=bool(new_name),
+                    for_handoff=False,
+                )
+            except _HostUnavailableError:
+                tab_ref = target if HERDR_TAB_ID_RE.match(target) else (self.env.get("HERDR_TAB_ID") or "<current-tab>")
+                pane_ref = (
+                    target
+                    if HERDR_PANE_ID_RE.match(target)
+                    else (self.env.get("HERDR_PANE_ID") or (f"<pane-of:{target}>" if target else "<current-pane>"))
+                )
+                planned: list[list[str]] = []
+                if new_tab:
+                    planned.append([self.bin, "tab", "rename", tab_ref, new_tab])
+                if new_name:
+                    planned.append([self.bin, "agent", "rename", pane_ref, new_name])
+                    planned.append([self.bin, "pane", "rename", pane_ref, new_name])
+                return {
+                    "host": "herdr",
+                    "status": "dry-run",
+                    "live_discovery": False,
+                    "tab_id": tab_ref,
+                    "pane_id": pane_ref if new_name else "",
+                    "tab_label": new_tab,
+                    "name": new_name,
+                    "planned_commands": [shlex.join(c) for c in planned],
+                }
+
+            if new_tab and new_tab.lower() in ctx["other_tab_labels"]:
+                raise BstackError(f"Herdr tab '{new_tab}' already exists in workspace '{ctx['workspace_id']}'.")
+            if new_name and new_name.lower() in ctx["other_pane_names"]:
+                raise BstackError(f"Herdr pane/agent '{new_name}' already exists.")
+            planned = self._plan_herdr_rename_cmds(
+                tab_id=ctx["tab_id"],
+                pane_id=ctx["pane_id"],
+                new_tab_label=new_tab,
+                new_pane_name=new_name,
+                old_tab_label=ctx["old_tab_label"],
+                has_registered_agent=ctx["has_registered_agent"],
+                old_agent_name=ctx["old_agent_name"],
+                old_pane_label=ctx["old_pane_label"],
+            )
+            return {
+                "host": "herdr",
+                "status": "dry-run",
+                "live_discovery": True,
+                "workspace_id": ctx["workspace_id"],
+                "tab_id": ctx["tab_id"],
+                "pane_id": ctx["pane_id"],
+                "old_tab_label": ctx["old_tab_label"],
+                "tab_label": new_tab or ctx["old_tab_label"],
+                "old_name": ctx["old_agent_name"] or ctx["old_pane_label"],
+                "name": new_name or ctx["old_agent_name"] or ctx["old_pane_label"],
+                "planned_commands": [shlex.join(c) for c in planned],
+            }
+
+        self.ensure_available()
+        ctx = self._resolve_herdr_rename_context(
+            target=target,
+            workspace_id=workspace_id,
+            require_pane=bool(new_name),
+            for_handoff=False,
+        )
+        if new_tab and not ctx["tab_id"]:
+            raise BstackError(f"Could not resolve Herdr tab_id for '{target or 'current'}'.")
+        if new_name and not ctx["pane_id"]:
+            raise BstackError(f"Could not resolve Herdr pane_id for '{target or 'current'}'.")
+        if new_tab and new_tab.lower() in ctx["other_tab_labels"]:
+            raise BstackError(f"Herdr tab '{new_tab}' already exists in workspace '{ctx['workspace_id']}'.")
+        if new_name and new_name.lower() in ctx["other_pane_names"]:
+            raise BstackError(f"Herdr pane/agent '{new_name}' already exists.")
+
+        self._apply_herdr_rename(
+            tab_id=ctx["tab_id"],
+            pane_id=ctx["pane_id"],
+            new_tab_label=new_tab,
+            new_pane_name=new_name,
+            old_tab_label=ctx["old_tab_label"],
+            has_registered_agent=ctx["has_registered_agent"],
+            old_agent_name=ctx["old_agent_name"],
+            old_pane_label=ctx["old_pane_label"],
+        )
+        return {
+            "host": "herdr",
+            "status": "renamed",
+            "workspace_id": ctx["workspace_id"],
+            "tab_id": ctx["tab_id"],
+            "pane_id": ctx["pane_id"],
+            "old_tab_label": ctx["old_tab_label"],
+            "tab_label": new_tab or ctx["old_tab_label"],
+            "old_name": ctx["old_agent_name"] or ctx["old_pane_label"],
+            "name": new_name or ctx["old_agent_name"] or ctx["old_pane_label"],
+        }
+
+    def handoff(
+        self,
+        *,
+        cwd: str,
+        role: str,
+        runner: str,
+        runner_args: list[str],
+        label: str = "",
+        from_target: str = "",
+        workspace_id: str = "",
+        first_prompt: str = "",
+        prompt: str = "",
+        wait: bool = False,
+        timeout_ms: int | None = None,
+        report_file: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        boot_prompt = prompt or skill_invocation(runner, "bstack-control", role)
+
+        if dry_run:
+            try:
+                ctx = self._resolve_herdr_rename_context(
+                    target=from_target,
+                    workspace_id=workspace_id,
+                    require_pane=True,
+                    for_handoff=True,
+                )
+            except _HostUnavailableError:
+                base = derive_coordinator_base(explicit_label=label, role=role, cwd=cwd)
+                clean_tab = format_tab_label(base, "ctrl")
+                clean_name = sanitize_agent_name(clean_tab, f"ctrl-{role}")
+                retired_tab, retired_name = choose_retired_coordinator_names(
+                    base=base,
+                    clean_tab_label=clean_tab,
+                    clean_pane_name=clean_name,
+                    occupied_tab_labels=set(),
+                    occupied_pane_names=set(),
+                )
+                ws_hint = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
+                tab_ref = self.env.get("HERDR_TAB_ID") or "<current-tab>"
+                pane_ref = (
+                    from_target
+                    if HERDR_PANE_ID_RE.match(from_target)
+                    else (self.env.get("HERDR_PANE_ID") or (f"<pane-of:{from_target}>" if from_target else "<current-pane>"))
+                )
+                rename_cmds = [
+                    [self.bin, "tab", "rename", tab_ref, retired_tab],
+                    [self.bin, "agent", "rename", pane_ref, retired_name],
+                    [self.bin, "pane", "rename", pane_ref, retired_name],
+                ]
+                sp_plan = self.spawn(
+                    cwd=cwd,
+                    label=clean_tab,
+                    name=clean_name,
+                    runner=runner,
+                    runner_args=runner_args,
+                    workspace_id=ws_hint,
+                    first_prompt=first_prompt,
+                    prompt=boot_prompt,
+                    wait=wait,
+                    timeout_ms=timeout_ms,
+                    report_file=report_file,
+                    dry_run=True,
+                )
+                return {
+                    "host": "herdr",
+                    "status": "dry-run",
+                    "live_discovery": False,
+                    "role": role,
+                    "base": base,
+                    "workspace_id": ws_hint,
+                    "label": clean_tab,
+                    "name": clean_name,
+                    "runner": runner,
+                    "retired_tab_id": tab_ref,
+                    "retired_pane_id": pane_ref,
+                    "retired_label": retired_tab,
+                    "retired_name": retired_name,
+                    "planned_commands": [shlex.join(c) for c in rename_cmds] + list(sp_plan.get("planned_commands") or []),
+                }
+
+            ws_label = self._herdr_workspace_label(ctx["workspace_id"])
+            base = derive_coordinator_base(
+                explicit_label=label,
+                tab_label=ctx["old_tab_label"],
+                pane_name=ctx["old_agent_name"] or ctx["old_pane_label"],
+                role=role,
+                cwd=cwd,
+                workspace_label=ws_label,
+            )
+            clean_tab = format_tab_label(base, "ctrl")
+            clean_name = sanitize_agent_name(clean_tab, f"ctrl-{role}")
+            retired_tab, retired_name = choose_retired_coordinator_names(
+                base=base,
+                clean_tab_label=clean_tab,
+                clean_pane_name=clean_name,
+                occupied_tab_labels=ctx["other_tab_labels"],
+                occupied_pane_names=ctx["other_pane_names"],
+            )
+            rename_cmds = self._plan_herdr_rename_cmds(
+                tab_id=ctx["tab_id"],
+                pane_id=ctx["pane_id"],
+                new_tab_label=retired_tab,
+                new_pane_name=retired_name,
+                old_tab_label=ctx["old_tab_label"],
+                has_registered_agent=ctx["has_registered_agent"],
+                old_agent_name=ctx["old_agent_name"],
+                old_pane_label=ctx["old_pane_label"],
+            )
+            sp_plan = self.spawn(
+                cwd=cwd,
+                label=clean_tab,
+                name=clean_name,
+                runner=runner,
+                runner_args=runner_args,
+                workspace_id=ctx["workspace_id"],
+                first_prompt=first_prompt,
+                prompt=boot_prompt,
+                wait=wait,
+                timeout_ms=timeout_ms,
+                report_file=report_file,
+                dry_run=True,
+            )
+            return {
+                "host": "herdr",
+                "status": "dry-run",
+                "live_discovery": True,
+                "role": role,
+                "base": base,
+                "workspace_id": ctx["workspace_id"],
+                "label": clean_tab,
+                "name": clean_name,
+                "runner": runner,
+                "retired_tab_id": ctx["tab_id"],
+                "retired_pane_id": ctx["pane_id"],
+                "retired_from_label": ctx["old_tab_label"],
+                "retired_from_name": ctx["old_agent_name"] or ctx["old_pane_label"],
+                "retired_label": retired_tab,
+                "retired_name": retired_name,
+                "planned_commands": [shlex.join(c) for c in rename_cmds] + list(sp_plan.get("planned_commands") or []),
+            }
+
+        self.ensure_available()
+        ctx = self._resolve_herdr_rename_context(
+            target=from_target,
+            workspace_id=workspace_id,
+            require_pane=True,
+            for_handoff=True,
+        )
+        ws = ctx["workspace_id"]
+        tab_id = ctx["tab_id"]
+        pane_id = ctx["pane_id"]
+        ws_label = self._herdr_workspace_label(ws)
+        base = derive_coordinator_base(
+            explicit_label=label,
+            tab_label=ctx["old_tab_label"],
+            pane_name=ctx["old_agent_name"] or ctx["old_pane_label"],
+            role=role,
+            cwd=cwd,
+            workspace_label=ws_label,
+        )
+        clean_tab = format_tab_label(base, "ctrl")
+        clean_name = sanitize_agent_name(clean_tab, f"ctrl-{role}")
+        retired_tab, retired_name = choose_retired_coordinator_names(
+            base=base,
+            clean_tab_label=clean_tab,
+            clean_pane_name=clean_name,
+            occupied_tab_labels=ctx["other_tab_labels"],
+            occupied_pane_names=ctx["other_pane_names"],
+        )
+
+        rollback_cmds = self._apply_herdr_rename(
+            tab_id=tab_id,
+            pane_id=pane_id,
+            new_tab_label=retired_tab,
+            new_pane_name=retired_name,
+            old_tab_label=ctx["old_tab_label"],
+            has_registered_agent=ctx["has_registered_agent"],
+            old_agent_name=ctx["old_agent_name"],
+            old_pane_label=ctx["old_pane_label"],
+        )
+
+        fresh_spawned: dict[str, Any] = {}
+        try:
+            res = self.spawn(
+                cwd=cwd,
+                label=clean_tab,
+                name=clean_name,
+                runner=runner,
+                runner_args=runner_args,
+                workspace_id=ws,
+                first_prompt=first_prompt,
+                prompt=boot_prompt,
+                wait=wait,
+                timeout_ms=timeout_ms,
+                report_file=report_file,
+                dry_run=False,
+                on_spawned=lambda info: fresh_spawned.update(info),
+            )
+        except BstackError as exc:
+            if not fresh_spawned:
+                rb_ok, rb_errs = _run_rollback(rollback_cmds)
+                orig_desc = ctx["old_tab_label"] or ctx["old_agent_name"] or pane_id
+                if rb_ok:
+                    raise BstackError(
+                        f"Handoff spawn failed before creating fresh tab; rolled back retiring coordinator "
+                        f"to '{orig_desc}': {exc}"
+                    ) from exc
+                raise BstackError(
+                    f"Handoff spawn failed before creating fresh tab AND rollback failed ({'; '.join(rb_errs)}); "
+                    f"retiring coordinator may remain '{retired_tab}' / '{retired_name}': {exc}"
+                ) from exc
+            raise BstackError(
+                f"Handoff renamed retiring coordinator ({tab_id}/{pane_id}) to '{retired_tab}' / '{retired_name}', "
+                f"and created fresh tab '{clean_tab}' ({fresh_spawned.get('tab_id', '')}/{fresh_spawned.get('pane_id', '')}), "
+                f"which then failed during startup: {exc}. Inspect or close the failed fresh tab before retrying."
+            ) from exc
+
+        res.update({
+            "role": role,
+            "base": base,
+            "retired_tab_id": tab_id,
+            "retired_pane_id": pane_id,
+            "retired_from_label": ctx["old_tab_label"],
+            "retired_from_name": ctx["old_agent_name"] or ctx["old_pane_label"],
+            "retired_label": retired_tab,
+            "retired_name": retired_name,
+        })
+        if res.get("status") == "blocked" or res.get("state") == "blocked":
+            res["note"] = (
+                f"Retiring coordinator was renamed to '{retired_tab}'; fresh coordinator '{clean_tab}' "
+                "paused on a trust/approval prompt. Approve it directly in the Herdr tab."
+            )
+        return res
 
     def _herdr_tabs(self, workspace_id: str = "", timeout_s: float | None = 5.0) -> list[dict[str, Any]] | None:
         cmd = [self.bin, "tab", "list", *(["--workspace", workspace_id] if workspace_id else [])]
@@ -2955,6 +3710,581 @@ class RexBackend:
             "name": name,
             "role": role,
         }
+
+    def _resolve_rex_rename_context(
+        self,
+        *,
+        target: str = "",
+        workspace_id: str = "",
+        require_pane: bool = True,
+        for_handoff: bool = False,
+    ) -> dict[str, Any]:
+        if not shutil.which(self.bin) and not Path(self.bin).is_file():
+            raise _HostUnavailableError(f"Rex binary not found: {self.bin}")
+
+        sid = ""
+        win_id = ""
+        blk_id = ""
+        old_tab_label = ""
+        old_pane_name = ""
+
+        if target:
+            try:
+                view_data = self._window_ls(workspace_id)
+            except BstackError as exc:
+                raise _HostUnavailableError(str(exc)) from exc
+            sid = str(view_data.get("session_id") or workspace_id or self.env.get("REX_BLOCK", ""))
+            if not require_pane:
+                win_matches = [
+                    w for w in (view_data.get("windows") or [])
+                    if isinstance(w, dict)
+                    and (
+                        str(w.get("window_id") or "") == target
+                        or (str(w.get("label") or "") and str(w.get("label") or "").lower() == target.lower())
+                    )
+                ]
+                if len(win_matches) > 1:
+                    ids = ", ".join(str(w.get("window_id") or "") for w in win_matches)
+                    raise BstackError(f"Ambiguous Rex window '{target}' matches multiple windows ({ids}).")
+                if len(win_matches) == 1:
+                    w = win_matches[0]
+                    win_id = str(w.get("window_id") or "")
+                    old_tab_label = str(w.get("label") or "")
+
+            if not win_id:
+                resolved, view_data = self._resolve_target_with_view(
+                    target, workspace_id, allow_window_match=True
+                )
+                sid = resolved["session_id"]
+                win_id = resolved["window_id"]
+                blk_id = resolved["block_id"]
+                old_tab_label = resolved["label"]
+                old_pane_name = resolved.get("block_label", "")
+                if resolved.get("match_kind") == "window":
+                    target_win = next(
+                        (
+                            w for w in (view_data.get("windows") or [])
+                            if isinstance(w, dict) and str(w.get("window_id") or "") == win_id
+                        ),
+                        None,
+                    )
+                    blocks = [
+                        b for b in (self._iter_window_blocks(target_win) if target_win else [])
+                        if str(b.get("block_id") or "")
+                    ]
+                    non_board = [
+                        b for b in blocks
+                        if not self._is_board_block_label(str(b.get("label") or ""))
+                    ]
+                    if len(non_board) == 1:
+                        blk_id = str(non_board[0].get("block_id") or "")
+                        old_pane_name = str(non_board[0].get("label") or "")
+                    elif len(non_board) > 1:
+                        desc = ", ".join(
+                            f"{b.get('label')} ({b.get('block_id')})"
+                            if self._is_named_block_label(str(b.get("label") or ""))
+                            else str(b.get("block_id") or "")
+                            for b in non_board
+                        )
+                        raise BstackError(
+                            f"Rex window '{old_tab_label or win_id}' has multiple non-board panes ({desc}); "
+                            "pass an explicit pane name or block ID."
+                        )
+                    elif require_pane:
+                        raise BstackError(f"Rex window '{old_tab_label or win_id}' has no targetable pane.")
+        else:
+            ctx = self.detect()
+            cur_blk = ctx.pane_id or self.env.get("REX_BLOCK", "")
+            if not cur_blk:
+                raise _HostUnavailableError("REX_BLOCK is not set; pass a target or run inside Rex.")
+            sid_hint = workspace_id or ctx.workspace_id or cur_blk
+            try:
+                view_data = self._window_ls(sid_hint)
+            except BstackError as exc:
+                raise _HostUnavailableError(str(exc)) from exc
+            sid = str(view_data.get("session_id") or sid_hint)
+            for w in view_data.get("windows") or []:
+                if not isinstance(w, dict):
+                    continue
+                for b in self._iter_window_blocks(w):
+                    if str(b.get("block_id") or "") == cur_blk:
+                        win_id = str(w.get("window_id") or "")
+                        old_tab_label = str(w.get("label") or "")
+                        blk_id = cur_blk
+                        old_pane_name = str(b.get("label") or "")
+                        break
+                if win_id:
+                    break
+            if not win_id:
+                raise BstackError(f"Rex block '{cur_blk}' not found in session '{sid}'.")
+
+        if for_handoff:
+            if not win_id or not blk_id:
+                raise BstackError(f"Could not resolve Rex window/block for '{target or 'current'}'.")
+            if self._is_board_block_label(old_pane_name):
+                raise BstackError("Refusing to hand off a bstack-board pane; target the coordinator pane instead.")
+            if is_pair_agent_name(old_pane_name):
+                raise BstackError(
+                    f"Refusing to hand off pair companion pane '{old_pane_name}'; target the coordinator pane instead."
+                )
+            if is_non_ctrl_typed_name(old_tab_label, old_pane_name):
+                raise BstackError(
+                    f"Refusing to hand off non-coordinator tab/pane '{old_tab_label or old_pane_name}'; "
+                    "run handoff from the coordinator tab or pass --from ctrl:<base>."
+                )
+
+        other_tab_labels: set[str] = set()
+        other_pane_names: set[str] = set()
+        for w in view_data.get("windows") or []:
+            if not isinstance(w, dict):
+                continue
+            w_id = str(w.get("window_id") or "")
+            w_lbl = str(w.get("label") or "").strip()
+            if w_id != win_id and w_lbl:
+                other_tab_labels.add(w_lbl.lower())
+            for b in self._iter_window_blocks(w):
+                b_id = str(b.get("block_id") or "")
+                b_lbl = str(b.get("label") or "").strip()
+                if b_id != blk_id and self._is_named_block_label(b_lbl):
+                    other_pane_names.add(b_lbl.lower())
+
+        return {
+            "session_id": sid,
+            "session_label": str(view_data.get("label") or "").strip(),
+            "window_id": win_id,
+            "block_id": blk_id,
+            "old_tab_label": old_tab_label,
+            "old_pane_name": old_pane_name,
+            "other_tab_labels": other_tab_labels,
+            "other_pane_names": other_pane_names,
+        }
+
+    def _plan_rex_rename_cmds(
+        self,
+        *,
+        session_id: str,
+        window_id: str,
+        block_id: str,
+        new_tab_label: str = "",
+        new_pane_name: str = "",
+        old_tab_label: str = "",
+        old_pane_name: str = "",
+    ) -> list[list[str]]:
+        s_args = self._session_arg(session_id)
+        cmds: list[list[str]] = []
+        if new_tab_label and window_id and new_tab_label != old_tab_label:
+            cmds.append([self.bin, "window", "rename", *s_args, window_id, new_tab_label])
+        if new_pane_name and block_id and new_pane_name != old_pane_name:
+            cmds.append([self.bin, "block", "rename", *s_args, block_id, new_pane_name])
+        return cmds
+
+    def _apply_rex_rename(
+        self,
+        *,
+        session_id: str,
+        window_id: str,
+        block_id: str,
+        new_tab_label: str = "",
+        new_pane_name: str = "",
+        old_tab_label: str = "",
+        old_pane_name: str = "",
+    ) -> list[list[str]]:
+        s_args = self._session_arg(session_id)
+        rollback_cmds: list[list[str]] = []
+
+        def _exec(cmd: list[str], rb: list[str] | None) -> None:
+            res = _run(cmd, check=False)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                rb_ok, rb_errs = _run_rollback(rollback_cmds)
+                rb_note = ""
+                if rollback_cmds:
+                    rb_note = (
+                        " (rolled back prior rename steps)"
+                        if rb_ok
+                        else f" (rollback failed: {'; '.join(rb_errs)})"
+                    )
+                raise BstackError(f"Rex rename failed ({res.returncode}): {shlex.join(cmd)}\n{detail}{rb_note}")
+            if rb:
+                rollback_cmds.append(rb)
+
+        if new_tab_label and new_tab_label != old_tab_label:
+            _exec(
+                [self.bin, "window", "rename", *s_args, window_id, new_tab_label],
+                [self.bin, "window", "rename", *s_args, window_id, old_tab_label] if old_tab_label else None,
+            )
+        if new_pane_name and new_pane_name != old_pane_name:
+            _exec(
+                [self.bin, "block", "rename", *s_args, block_id, new_pane_name],
+                [self.bin, "block", "rename", *s_args, block_id, old_pane_name] if old_pane_name else None,
+            )
+        return rollback_cmds
+
+    def rename(
+        self,
+        *,
+        target: str = "",
+        tab_label: str = "",
+        name: str = "",
+        workspace_id: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        new_tab = tab_label.strip()
+        new_name = validate_agent_name(name.strip()) if name.strip() else ""
+        if not new_tab and not new_name:
+            raise BstackError("Specify at least one of --tab-label or --name.")
+
+        if dry_run:
+            try:
+                ctx = self._resolve_rex_rename_context(
+                    target=target,
+                    workspace_id=workspace_id,
+                    require_pane=bool(new_name),
+                    for_handoff=False,
+                )
+            except _HostUnavailableError:
+                sid_hint = workspace_id or self.env.get("REX_BLOCK", "")
+                s_args = self._session_arg(sid_hint)
+                win_ref = target if target.startswith("window:") else "<current-window>"
+                blk_ref = (
+                    target
+                    if target.startswith("block:")
+                    else (self.env.get("REX_BLOCK") or (f"<block-of:{target}>" if target else "<current-block>"))
+                )
+                planned: list[list[str]] = []
+                if new_tab:
+                    planned.append([self.bin, "window", "rename", *s_args, win_ref, new_tab])
+                if new_name:
+                    planned.append([self.bin, "block", "rename", *s_args, blk_ref, new_name])
+                return {
+                    "host": "rex",
+                    "status": "dry-run",
+                    "live_discovery": False,
+                    "workspace_id": sid_hint,
+                    "tab_id": win_ref,
+                    "pane_id": blk_ref if new_name else "",
+                    "tab_label": new_tab,
+                    "name": new_name,
+                    "planned_commands": [shlex.join(c) for c in planned],
+                }
+
+            if new_tab and new_tab.lower() in ctx["other_tab_labels"]:
+                raise BstackError(f"Rex window '{new_tab}' already exists in this session.")
+            if new_name and new_name.lower() in ctx["other_pane_names"]:
+                raise BstackError(f"Rex pane/agent '{new_name}' already exists in this session.")
+            planned = self._plan_rex_rename_cmds(
+                session_id=ctx["session_id"],
+                window_id=ctx["window_id"],
+                block_id=ctx["block_id"],
+                new_tab_label=new_tab,
+                new_pane_name=new_name,
+                old_tab_label=ctx["old_tab_label"],
+                old_pane_name=ctx["old_pane_name"],
+            )
+            return {
+                "host": "rex",
+                "status": "dry-run",
+                "live_discovery": True,
+                "workspace_id": ctx["session_id"],
+                "tab_id": ctx["window_id"],
+                "pane_id": ctx["block_id"],
+                "old_tab_label": ctx["old_tab_label"],
+                "tab_label": new_tab or ctx["old_tab_label"],
+                "old_name": ctx["old_pane_name"],
+                "name": new_name or ctx["old_pane_name"],
+                "planned_commands": [shlex.join(c) for c in planned],
+            }
+
+        self.ensure_available()
+        ctx = self._resolve_rex_rename_context(
+            target=target,
+            workspace_id=workspace_id,
+            require_pane=bool(new_name),
+            for_handoff=False,
+        )
+        if new_tab and not ctx["window_id"]:
+            raise BstackError(f"Could not resolve Rex window_id for '{target or 'current'}'.")
+        if new_name and not ctx["block_id"]:
+            raise BstackError(f"Could not resolve Rex block_id for '{target or 'current'}'.")
+        if new_tab and new_tab.lower() in ctx["other_tab_labels"]:
+            raise BstackError(f"Rex window '{new_tab}' already exists in this session.")
+        if new_name and new_name.lower() in ctx["other_pane_names"]:
+            raise BstackError(f"Rex pane/agent '{new_name}' already exists in this session.")
+
+        self._apply_rex_rename(
+            session_id=ctx["session_id"],
+            window_id=ctx["window_id"],
+            block_id=ctx["block_id"],
+            new_tab_label=new_tab,
+            new_pane_name=new_name,
+            old_tab_label=ctx["old_tab_label"],
+            old_pane_name=ctx["old_pane_name"],
+        )
+        return {
+            "host": "rex",
+            "status": "renamed",
+            "workspace_id": ctx["session_id"],
+            "tab_id": ctx["window_id"],
+            "pane_id": ctx["block_id"],
+            "old_tab_label": ctx["old_tab_label"],
+            "tab_label": new_tab or ctx["old_tab_label"],
+            "old_name": ctx["old_pane_name"],
+            "name": new_name or ctx["old_pane_name"],
+        }
+
+    def handoff(
+        self,
+        *,
+        cwd: str,
+        role: str,
+        runner: str,
+        runner_args: list[str],
+        label: str = "",
+        from_target: str = "",
+        workspace_id: str = "",
+        first_prompt: str = "",
+        prompt: str = "",
+        wait: bool = False,
+        timeout_ms: int | None = None,
+        report_file: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        boot_prompt = prompt or skill_invocation(runner, "bstack-control", role)
+
+        if dry_run:
+            try:
+                ctx = self._resolve_rex_rename_context(
+                    target=from_target,
+                    workspace_id=workspace_id,
+                    require_pane=True,
+                    for_handoff=True,
+                )
+            except _HostUnavailableError:
+                base = derive_coordinator_base(explicit_label=label, role=role, cwd=cwd)
+                clean_tab = format_tab_label(base, "ctrl")
+                clean_name = sanitize_agent_name(clean_tab, f"ctrl-{role}")
+                retired_tab, retired_name = choose_retired_coordinator_names(
+                    base=base,
+                    clean_tab_label=clean_tab,
+                    clean_pane_name=clean_name,
+                    occupied_tab_labels=set(),
+                    occupied_pane_names=set(),
+                )
+                sid_hint = workspace_id or self.env.get("REX_BLOCK", "")
+                s_args = self._session_arg(sid_hint)
+                win_ref = "<current-window>"
+                blk_ref = (
+                    from_target
+                    if from_target.startswith("block:")
+                    else (self.env.get("REX_BLOCK") or (f"<block-of:{from_target}>" if from_target else "<current-block>"))
+                )
+                rename_cmds = [
+                    [self.bin, "window", "rename", *s_args, win_ref, retired_tab],
+                    [self.bin, "block", "rename", *s_args, blk_ref, retired_name],
+                ]
+                sp_plan = self.spawn(
+                    cwd=cwd,
+                    label=clean_tab,
+                    name=clean_name,
+                    runner=runner,
+                    runner_args=runner_args,
+                    workspace_id=sid_hint,
+                    first_prompt=first_prompt,
+                    prompt=boot_prompt,
+                    wait=wait,
+                    timeout_ms=timeout_ms,
+                    report_file=report_file,
+                    dry_run=True,
+                )
+                move_cmd = [self.bin, "window", "move", *s_args, "<fresh-window>", "--before", win_ref]
+                return {
+                    "host": "rex",
+                    "status": "dry-run",
+                    "live_discovery": False,
+                    "role": role,
+                    "base": base,
+                    "workspace_id": sid_hint,
+                    "label": clean_tab,
+                    "name": clean_name,
+                    "runner": runner,
+                    "retired_tab_id": win_ref,
+                    "retired_pane_id": blk_ref,
+                    "retired_label": retired_tab,
+                    "retired_name": retired_name,
+                    "planned_commands": (
+                        [shlex.join(c) for c in rename_cmds]
+                        + list(sp_plan.get("planned_commands") or [])
+                        + [shlex.join(move_cmd)]
+                    ),
+                }
+
+            base = derive_coordinator_base(
+                explicit_label=label,
+                tab_label=ctx["old_tab_label"],
+                pane_name=ctx["old_pane_name"],
+                role=role,
+                cwd=cwd,
+                workspace_label=ctx["session_label"],
+            )
+            clean_tab = format_tab_label(base, "ctrl")
+            clean_name = sanitize_agent_name(clean_tab, f"ctrl-{role}")
+            retired_tab, retired_name = choose_retired_coordinator_names(
+                base=base,
+                clean_tab_label=clean_tab,
+                clean_pane_name=clean_name,
+                occupied_tab_labels=ctx["other_tab_labels"],
+                occupied_pane_names=ctx["other_pane_names"],
+            )
+            rename_cmds = self._plan_rex_rename_cmds(
+                session_id=ctx["session_id"],
+                window_id=ctx["window_id"],
+                block_id=ctx["block_id"],
+                new_tab_label=retired_tab,
+                new_pane_name=retired_name,
+                old_tab_label=ctx["old_tab_label"],
+                old_pane_name=ctx["old_pane_name"],
+            )
+            sp_plan = self.spawn(
+                cwd=cwd,
+                label=clean_tab,
+                name=clean_name,
+                runner=runner,
+                runner_args=runner_args,
+                workspace_id=ctx["session_id"],
+                first_prompt=first_prompt,
+                prompt=boot_prompt,
+                wait=wait,
+                timeout_ms=timeout_ms,
+                report_file=report_file,
+                dry_run=True,
+            )
+            move_cmd = [
+                self.bin, "window", "move",
+                *self._session_arg(ctx["session_id"]),
+                "<fresh-window>", "--before", ctx["window_id"],
+            ]
+            return {
+                "host": "rex",
+                "status": "dry-run",
+                "live_discovery": True,
+                "role": role,
+                "base": base,
+                "workspace_id": ctx["session_id"],
+                "label": clean_tab,
+                "name": clean_name,
+                "runner": runner,
+                "retired_tab_id": ctx["window_id"],
+                "retired_pane_id": ctx["block_id"],
+                "retired_from_label": ctx["old_tab_label"],
+                "retired_from_name": ctx["old_pane_name"],
+                "retired_label": retired_tab,
+                "retired_name": retired_name,
+                "planned_commands": (
+                    [shlex.join(c) for c in rename_cmds]
+                    + list(sp_plan.get("planned_commands") or [])
+                    + [shlex.join(move_cmd)]
+                ),
+            }
+
+        self.ensure_available()
+        ctx = self._resolve_rex_rename_context(
+            target=from_target,
+            workspace_id=workspace_id,
+            require_pane=True,
+            for_handoff=True,
+        )
+        sid = ctx["session_id"]
+        win_id = ctx["window_id"]
+        blk_id = ctx["block_id"]
+        base = derive_coordinator_base(
+            explicit_label=label,
+            tab_label=ctx["old_tab_label"],
+            pane_name=ctx["old_pane_name"],
+            role=role,
+            cwd=cwd,
+            workspace_label=ctx["session_label"],
+        )
+        clean_tab = format_tab_label(base, "ctrl")
+        clean_name = sanitize_agent_name(clean_tab, f"ctrl-{role}")
+        retired_tab, retired_name = choose_retired_coordinator_names(
+            base=base,
+            clean_tab_label=clean_tab,
+            clean_pane_name=clean_name,
+            occupied_tab_labels=ctx["other_tab_labels"],
+            occupied_pane_names=ctx["other_pane_names"],
+        )
+
+        rollback_cmds = self._apply_rex_rename(
+            session_id=sid,
+            window_id=win_id,
+            block_id=blk_id,
+            new_tab_label=retired_tab,
+            new_pane_name=retired_name,
+            old_tab_label=ctx["old_tab_label"],
+            old_pane_name=ctx["old_pane_name"],
+        )
+
+        fresh_spawned: dict[str, Any] = {}
+        try:
+            res = self.spawn(
+                cwd=cwd,
+                label=clean_tab,
+                name=clean_name,
+                runner=runner,
+                runner_args=runner_args,
+                workspace_id=sid,
+                first_prompt=first_prompt,
+                prompt=boot_prompt,
+                wait=wait,
+                timeout_ms=timeout_ms,
+                report_file=report_file,
+                dry_run=False,
+                on_spawned=lambda info: fresh_spawned.update(info),
+            )
+        except BstackError as exc:
+            if not fresh_spawned:
+                rb_ok, rb_errs = _run_rollback(rollback_cmds)
+                orig_desc = ctx["old_tab_label"] or ctx["old_pane_name"] or blk_id
+                if rb_ok:
+                    raise BstackError(
+                        f"Handoff spawn failed before creating fresh tab; rolled back retiring coordinator "
+                        f"to '{orig_desc}': {exc}"
+                    ) from exc
+                raise BstackError(
+                    f"Handoff spawn failed before creating fresh tab AND rollback failed ({'; '.join(rb_errs)}); "
+                    f"retiring coordinator may remain '{retired_tab}' / '{retired_name}': {exc}"
+                ) from exc
+            raise BstackError(
+                f"Handoff renamed retiring coordinator ({win_id}/{blk_id}) to '{retired_tab}' / '{retired_name}', "
+                f"and created fresh tab '{clean_tab}' ({fresh_spawned.get('tab_id', '')}/{fresh_spawned.get('pane_id', '')}), "
+                f"which then failed during startup: {exc}. Inspect or close the failed fresh tab before retrying."
+            ) from exc
+
+        fresh_wid = str(res.get("tab_id") or "")
+        if fresh_wid and win_id and fresh_wid != win_id:
+            mv = _run(
+                [self.bin, "window", "move", *self._session_arg(sid), fresh_wid, "--before", win_id],
+                check=False,
+            )
+            if mv.returncode == 0:
+                res["moved_before"] = win_id
+
+        res.update({
+            "role": role,
+            "base": base,
+            "retired_tab_id": win_id,
+            "retired_pane_id": blk_id,
+            "retired_from_label": ctx["old_tab_label"],
+            "retired_from_name": ctx["old_pane_name"],
+            "retired_label": retired_tab,
+            "retired_name": retired_name,
+        })
+        if res.get("status") == "blocked" or res.get("state") == "blocked":
+            res["note"] = (
+                f"Retiring coordinator was renamed to '{retired_tab}'; fresh coordinator '{clean_tab}' "
+                "paused on a trust/approval prompt. Approve it directly in the Rex tab."
+            )
+        return res
 
     def list_sessions(
         self,
