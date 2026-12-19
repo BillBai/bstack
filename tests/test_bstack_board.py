@@ -1500,6 +1500,64 @@ class TestBstackBoard(unittest.TestCase):
             self.assertEqual(needs_decl["api.v2"][0].focus_target["pane_id"], "block:b1")
             self.assertIsNone(needs_decl["api-v2"][0].focus_target)
 
+    def test_r5_b06_legacy_ctrl_aliases_and_shared_ctrl_tab_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_dot = board.ProjectEntry(name="api.v2", workspace=None, checkout=None)
+            pe_dash = board.ProjectEntry(name="api-v2", workspace=None, checkout=None)
+
+            # 1. Legacy coordinator aliases (api-v2-ctrl, control-api-v2) in generic tab withheld in BOTH Projects & Needs You
+            for host in ("rex", "herdr"):
+                for alias in ("api-v2-ctrl", "control-api-v2"):
+                    with self.subTest(host=host, alias=alias):
+                        s_leg = {
+                            "host": host, "name": alias, "label": "ops", "tab_label": "ops",
+                            "state": "idle", "pane_id": "p_leg", "tab_id": "t_ops", "workspace_id": "w1",
+                        }
+                        snap = board.BoardSnapshot(
+                            role="chief", cwd=tmp_path, collected_at="12:00", disk="100 GB",
+                            status=board.StatusDoc(title="Status: chief"), archive=[],
+                            live_sessions=[s_leg],
+                            projects=[
+                                (pe_dot, board.StatusDoc(title="Status: api.v2", needs_you=[f"1. {alias} (tab ops): approve release"]), [], []),
+                                (pe_dash, board.StatusDoc(title="Status: api-v2", needs_you=[f"1. {alias} (tab ops): approve release"]), [], []),
+                            ],
+                        )
+                        pc = {c.title: c for g in board._build_chief_projects_section(snap, 60).groups for c in g.cards}
+                        self.assertIsNone(pc["api.v2"].focus_target)
+                        self.assertIsNone(pc["api-v2"].focus_target)
+                        ng = {g.label.split(" (", 1)[0]: g.cards for g in board._build_chief_needs_section(snap, 60).groups}
+                        self.assertIsNone(ng["api.v2"][0].focus_target)
+                        self.assertIsNone(ng["api-v2"][0].focus_target)
+
+            # 2. Shared ctrl:demo tab: pair-demo and work-demo pointers MUST NOT be redirected to ctrl-demo
+            pe_demo = board.ProjectEntry(name="demo", workspace=None, checkout=None)
+            s_ctrl = {"host": "rex", "name": "ctrl-demo", "label": "ctrl:demo", "state": "idle", "pane_id": "block:bc", "tab_id": "w1", "workspace_id": "s1"}
+            s_pair = {"host": "rex", "name": "pair-demo", "label": "ctrl:demo", "state": "idle", "pane_id": "block:bp", "tab_id": "w1", "workspace_id": "s1"}
+            s_work = {"host": "rex", "name": "work-demo", "label": "ctrl:demo", "state": "idle", "pane_id": "block:bw", "tab_id": "w1", "workspace_id": "s1"}
+            snap_sh = board.BoardSnapshot(
+                role="chief", cwd=tmp_path, collected_at="12:00", disk="100 GB",
+                status=board.StatusDoc(title="Status: chief"), archive=[],
+                live_sessions=[s_ctrl, s_pair, s_work],
+                projects=[(
+                    pe_demo,
+                    board.StatusDoc(
+                        title="Status: demo",
+                        needs_you=[
+                            "pair-demo (tab ctrl:demo): check design",
+                            "work-demo (tab ctrl:demo): review PR",
+                            "ctrl-demo (tab ctrl:demo): approve plan",
+                        ],
+                    ),
+                    [],
+                    [],
+                )],
+            )
+            ng_sh = {g.label.split(" (", 1)[0]: g.cards for g in board._build_chief_needs_section(snap_sh, 60).groups}
+            self.assertEqual(ng_sh["demo"][0].focus_target["pane_id"], "block:bp")
+            self.assertEqual(ng_sh["demo"][1].focus_target["pane_id"], "block:bw")
+            self.assertEqual(ng_sh["demo"][2].focus_target["pane_id"], "block:bc")
+
 
 if __name__ == "__main__":
     unittest.main()

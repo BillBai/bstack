@@ -80,6 +80,14 @@ class _HostUnavailableError(BstackError):
     """Raised when a host binary or server cannot be reached for live discovery."""
 
 
+class _OwnershipLostError(BstackError):
+    """Raised when a concurrent handoff took ownership of clean coordinator aliases."""
+
+    def __init__(self, message: str, *, draft_pasted: bool = False) -> None:
+        super().__init__(message)
+        self.draft_pasted = draft_pasted
+
+
 def _env_float(env: dict[str, str], key: str, default: float) -> float:
     raw = env.get(key)
     if raw is None or raw == "":
@@ -584,6 +592,10 @@ class _RexEventStream:
         self._queue: list[str] = []
         self.eof = False
 
+    def prepend_events(self, events: list[dict[str, Any]]) -> None:
+        if events:
+            self._queue = [json.dumps(ev) for ev in events] + self._queue
+
     def next_event(self, timeout_s: float) -> dict[str, Any] | None:
         while True:
             if self._queue:
@@ -736,17 +748,17 @@ class HerdrBackend:
             )
         cur_tab = next((t for t in tabs if str(t.get("tab_id") or "") == tab_id), None)
         if cur_tab is None or str(cur_tab.get("label") or "").strip().lower() != clean_tab.lower():
-            raise BstackError(
+            raise _OwnershipLostError(
                 f"Fresh Herdr tab '{tab_id}' does not hold expected label '{clean_tab}'; withholding prompt delivery."
             )
         cur_pane = next((p for p in panes if str(p.get("pane_id") or "") == pane_id), None)
         if cur_pane is None or str(cur_pane.get("tab_id") or "") != tab_id:
-            raise BstackError(
+            raise _OwnershipLostError(
                 f"Fresh Herdr pane '{pane_id}' not found in tab '{tab_id}'; withholding prompt delivery."
             )
         cur_ag = next((a for a in all_agents if str(a.get("pane_id") or "") == pane_id), None)
         if cur_ag is None or str(cur_ag.get("name") or "").strip().lower() != clean_name.lower():
-            raise BstackError(
+            raise _OwnershipLostError(
                 f"Fresh Herdr agent on '{pane_id}' does not hold expected name '{clean_name}'; "
                 "withholding prompt delivery."
             )
@@ -760,7 +772,7 @@ class HerdrBackend:
         for cand in (clean_tab, clean_name):
             owner = other_owners.get(cand.lower())
             if owner:
-                raise BstackError(
+                raise _OwnershipLostError(
                     f"Competing Herdr target ({owner}) appeared owning '{cand}' after create; "
                     f"withholding prompt delivery for fresh tab '{tab_id}'/'{pane_id}'."
                 )
@@ -988,8 +1000,9 @@ class HerdrBackend:
             "--env", "DISABLE_AUTO_UPDATE=true",
             "--no-focus",
         ]
-        prompt_cmd = self._prompt_cmd(name, prompt, wait, timeout_ms) if prompt else None
-        first_cmd = self._prompt_cmd(name, first_prompt, True, timeout_ms) if first_prompt else None
+        preview_target = "<root-pane>" if strict_cross_type_check else name
+        prompt_cmd = self._prompt_cmd(preview_target, prompt, wait, timeout_ms) if prompt else None
+        first_cmd = self._prompt_cmd(preview_target, first_prompt, True, timeout_ms) if first_prompt else None
 
         if dry_run:
             planned = [
@@ -2034,6 +2047,7 @@ class HerdrBackend:
                     timeout_ms=timeout_ms,
                     report_file=report_file,
                     dry_run=True,
+                    strict_cross_type_check=True,
                 )
                 return {
                     "host": "herdr",
@@ -2093,6 +2107,7 @@ class HerdrBackend:
                 timeout_ms=timeout_ms,
                 report_file=report_file,
                 dry_run=True,
+                strict_cross_type_check=True,
             )
             return {
                 "host": "herdr",
@@ -2207,6 +2222,19 @@ class HerdrBackend:
             if fresh_spawned:
                 ft = fresh_spawned.get("tab_id", "")
                 fp = fresh_spawned.get("pane_id", "")
+                if isinstance(exc, _OwnershipLostError):
+                    flags = []
+                    if first_prompt_submitted:
+                        flags.append("first_prompt_submitted=true")
+                    if exc.draft_pasted:
+                        flags.append("draft_pasted=true")
+                    flags.append("submitted=false")
+                    raise BstackError(
+                        f"Handoff renamed retiring coordinator ({tab_id}/{pane_id}) to '{retired_tab}' / '{retired_name}' "
+                        f"and created fresh tab '{clean_tab}' ({ft}/{fp}), but lost coordinator ownership before delivery "
+                        f"({', '.join(flags)}): {exc}. "
+                        "Do not send the boot prompt to this displaced pane; inspect the active coordinator tab instead."
+                    ) from exc
                 if boot_submitted:
                     raise BstackError(
                         f"Handoff renamed retiring coordinator ({tab_id}/{pane_id}) to '{retired_tab}' / '{retired_name}' "
@@ -4301,28 +4329,89 @@ class RexBackend:
         session_id: str = "",
         *,
         require_settled: bool = False,
-    ) -> tuple[str, dict[str, Any] | None, str]:
-        """Send text and Enter unless blocked, capture fails, or resumed work intervenes; return (result, pre_enter_ps, detail)."""
+        ensure_owner: Callable[[], None] | None = None,
+        stream: _RexEventStream | None = None,
+        before_updated: str = "",
+    ) -> tuple[str, dict[str, Any] | None, str, set[str]]:
+        """Send text and Enter with pre-paste & pre-Enter ownership checks and event-stream boundary drain (B02 + B05-R)."""
         s_args = self._session_arg(session_id)
+        if ensure_owner is not None:
+            ensure_owner()
         _run([self.bin, "send", *s_args, "-b", block_id, "--", text])
         if self.send_delay_s > 0:
             time.sleep(self.send_delay_s)
         blk_state, blk_detail, pre_enter_ps = self._is_blocked_with_status(block_id, session_id)
         if blk_state == "blocked":
-            return "blocked", pre_enter_ps, blk_detail
+            return "blocked", pre_enter_ps, blk_detail, set()
         if blk_state == "unverified":
-            return "capture_failed", pre_enter_ps, blk_detail
+            return "capture_failed", pre_enter_ps, blk_detail, set()
         if require_settled:
             cur_ps = self._block_program_status(block_id, session_id)
             cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
             if cur_ps is not None:
                 pre_enter_ps = cur_ps
             if cur_st == "blocked":
-                return "blocked", pre_enter_ps, "program_status=blocked"
+                return "blocked", pre_enter_ps, "program_status=blocked", set()
             if cur_st not in ("idle", "done"):
-                return f"busy:{cur_st or 'none'}", pre_enter_ps, ""
+                return f"busy:{cur_st or 'none'}", pre_enter_ps, "", set()
+        if ensure_owner is not None:
+            try:
+                ensure_owner()
+            except _OwnershipLostError as exc:
+                raise _OwnershipLostError(
+                    f"{exc} (text pasted before Enter; draft_pasted=true, submitted=false)",
+                    draft_pasted=True,
+                ) from exc
+
+        drained_upds: set[str] = set()
+        if stream is not None:
+            pre_enter_upd = str(pre_enter_ps.get("updated_at") or "") if pre_enter_ps else ""
+            pre_events: list[dict[str, Any]] = []
+            while True:
+                ev = stream.next_event(0.0)
+                if ev is None:
+                    break
+                pre_events.append(ev)
+            if pre_events:
+                last_ps_state = ""
+                watermark_idx = -1
+                for idx, ev in enumerate(pre_events):
+                    parsed = self._parse_block_event(ev, block_id)
+                    if not parsed:
+                        continue
+                    ev_name, epay = parsed
+                    if ev_name == "child_exited":
+                        return "exited", pre_enter_ps, f"exit_code={epay.get('exit_code')}", drained_upds
+                    if ev_name == "program_status_changed":
+                        rec = epay.get("record") or {}
+                        st = str(rec.get("state") or "")
+                        upd = str(rec.get("updated_at") or "")
+                        if st:
+                            last_ps_state = st
+                        if pre_enter_upd and upd == pre_enter_upd:
+                            watermark_idx = idx
+                if last_ps_state == "blocked":
+                    return "blocked", pre_enter_ps, "program_status=blocked", drained_upds
+                drop_until = -1
+                if watermark_idx >= 0:
+                    drop_until = watermark_idx
+                elif pre_enter_upd and pre_enter_upd != before_updated:
+                    drop_until = len(pre_events) - 1
+                if drop_until >= 0:
+                    for ev in pre_events[: drop_until + 1]:
+                        parsed = self._parse_block_event(ev, block_id)
+                        if parsed and parsed[0] == "program_status_changed":
+                            upd = str((parsed[1].get("record") or {}).get("updated_at") or "")
+                            if upd:
+                                drained_upds.add(upd)
+                    remaining = pre_events[drop_until + 1 :]
+                    if remaining:
+                        stream.prepend_events(remaining)
+                else:
+                    stream.prepend_events(pre_events)
+
         _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
-        return "sent", pre_enter_ps, ""
+        return "sent", pre_enter_ps, "", drained_upds
 
     def _send_line(
         self,
@@ -4333,7 +4422,7 @@ class RexBackend:
         require_settled: bool = False,
     ) -> str:
         """Send text and Enter unless a trust/approval dialog, capture error, or resumed work intervenes before Enter."""
-        line_res, _, _ = self._send_line_with_status(
+        line_res, _, _, _ = self._send_line_with_status(
             block_id, text, session_id, require_settled=require_settled
         )
         return line_res
@@ -4467,10 +4556,17 @@ class RexBackend:
                 f"Runner '{runner}' failed to reach ready state in Rex tab '{label}': {ready_state}{suffix}"
             )
 
+        owner_check = (
+            (lambda: self._verify_rex_unique_owner_before_delivery(session_id, window_id, block_id, label, name))
+            if strict_cross_type_check
+            else None
+        )
+
         first_prompt_submitted = False
+        fp_wait = False
         if first_prompt:
-            if strict_cross_type_check:
-                self._verify_rex_unique_owner_before_delivery(session_id, window_id, block_id, label, name)
+            if owner_check is not None:
+                owner_check()
             fp_wait = (
                 strict_cross_type_check
                 or runner in OSC_READY_RUNNERS
@@ -4484,6 +4580,7 @@ class RexBackend:
                 timeout_ms=timeout_ms if timeout_ms is not None else 15000,
                 runner=runner,
                 on_submitted=on_first_prompt_submitted,
+                ensure_owner=owner_check,
             )
             first_prompt_submitted = bool(fp_res.get("submitted", False))
             if fp_res.get("status") == "blocked" or fp_res.get("state") == "blocked":
@@ -4506,6 +4603,13 @@ class RexBackend:
                 if first_prompt_submitted:
                     out_blk["first_prompt_submitted"] = True
                 return out_blk
+            if fp_res.get("status") == "error":
+                raise BstackError(
+                    f"Rex first prompt delivery failed ({fp_res.get('state')}) in fresh tab "
+                    f"'{label}' ({window_id}/{block_id}); "
+                    f"draft_pasted={str(bool(fp_res.get('draft_pasted'))).lower()}, "
+                    f"submitted=false: {fp_res.get('note', '')}"
+                )
             if fp_wait:
                 fp_state = str(fp_res.get("state") or "")
                 if fp_state not in ("idle", "done"):
@@ -4524,8 +4628,9 @@ class RexBackend:
         delivery_stage = ""
         draft_pasted = False
         if prompt:
-            if strict_cross_type_check:
-                self._verify_rex_unique_owner_before_delivery(session_id, window_id, block_id, label, name)
+            if owner_check is not None:
+                owner_check()
+            boot_require_settled = bool(strict_cross_type_check and first_prompt and fp_wait and first_prompt_submitted)
             res = self._send_to_block(
                 block_id=block_id,
                 session_id=session_id,
@@ -4535,6 +4640,8 @@ class RexBackend:
                 report_file=report_file,
                 runner=runner,
                 on_submitted=on_submitted,
+                require_settled=boot_require_settled,
+                ensure_owner=owner_check,
             )
             submitted = bool(res.get("submitted", False))
             delivery_stage = str(res.get("delivery_stage") or "")
@@ -4542,6 +4649,12 @@ class RexBackend:
             if res.get("status") == "blocked" or res.get("state") == "blocked":
                 final_status = "blocked"
                 end_state = "blocked"
+            elif res.get("status") == "error":
+                raise BstackError(
+                    f"Rex boot prompt delivery failed ({res.get('state')}) in fresh tab '{label}' "
+                    f"({window_id}/{block_id}); first_prompt_submitted={str(first_prompt_submitted).lower()}, "
+                    f"draft_pasted={str(draft_pasted).lower()}, submitted=false: {res.get('note', '')}"
+                )
             elif wait:
                 end_state = str(res.get("state") or "")
                 if end_state in ("idle", "done"):
@@ -4634,7 +4747,7 @@ class RexBackend:
         windows = [w for w in view_data["windows"] if isinstance(w, dict)]
         cur_win = next((w for w in windows if str(w.get("window_id") or "") == window_id), None)
         if cur_win is None or str(cur_win.get("label") or "").strip().lower() != label.lower():
-            raise BstackError(
+            raise _OwnershipLostError(
                 f"Fresh Rex window '{window_id}' does not hold expected label '{label}'; withholding prompt delivery."
             )
         cur_blk = next(
@@ -4642,7 +4755,7 @@ class RexBackend:
             None,
         )
         if cur_blk is None or str(cur_blk.get("label") or "").strip().lower() != name.lower():
-            raise BstackError(
+            raise _OwnershipLostError(
                 f"Fresh Rex block '{block_id}' in window '{window_id}' does not hold expected name '{name}'; "
                 "withholding prompt delivery."
             )
@@ -4651,7 +4764,7 @@ class RexBackend:
             wid = str(win.get("window_id") or "")
             wlabel = str(win.get("label") or "").strip()
             if wid != window_id and wlabel and wlabel.lower() in target_aliases:
-                raise BstackError(
+                raise _OwnershipLostError(
                     f"Competing Rex window '{wid}' appeared owning '{wlabel}' after create; "
                     f"withholding prompt delivery for fresh tab '{window_id}'/'{block_id}'."
                 )
@@ -4659,7 +4772,7 @@ class RexBackend:
                 bid = str(blk.get("block_id") or "")
                 blabel = str(blk.get("label") or "").strip()
                 if bid != block_id and self._is_named_block_label(blabel) and blabel.lower() in target_aliases:
-                    raise BstackError(
+                    raise _OwnershipLostError(
                         f"Competing Rex block '{bid}' (in window '{wid}') appeared owning '{blabel}' after create; "
                         f"withholding prompt delivery for fresh tab '{window_id}'/'{block_id}'."
                     )
@@ -5665,6 +5778,19 @@ class RexBackend:
             if fresh_spawned:
                 ft = fresh_spawned.get("tab_id", "")
                 fp = fresh_spawned.get("pane_id", "")
+                if isinstance(exc, _OwnershipLostError):
+                    flags = []
+                    if first_prompt_submitted:
+                        flags.append("first_prompt_submitted=true")
+                    if exc.draft_pasted:
+                        flags.append("draft_pasted=true")
+                    flags.append("submitted=false")
+                    raise BstackError(
+                        f"Handoff renamed retiring coordinator ({win_id}/{blk_id}) to '{retired_tab}' / '{retired_name}' "
+                        f"and created fresh tab '{clean_tab}' ({ft}/{fp}), but lost coordinator ownership before delivery "
+                        f"({', '.join(flags)}): {exc}. "
+                        "Do not send the boot prompt to this displaced pane; inspect the active coordinator tab instead."
+                    ) from exc
                 if boot_submitted:
                     raise BstackError(
                         f"Handoff renamed retiring coordinator ({win_id}/{blk_id}) to '{retired_tab}' / '{retired_name}' "
@@ -5905,6 +6031,7 @@ class RexBackend:
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
         require_idle: bool = False,
         require_settled: bool = False,
+        ensure_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         blk_state, blk_detail = self._is_blocked_checked(block_id, session_id)
         if blk_state == "blocked":
@@ -5947,8 +6074,8 @@ class RexBackend:
                     raise BstackError(
                         f"Refusing to send to Rex block '{block_id}': expected idle state, observed '{cur_st or 'none'}'."
                     )
-            line_res, _, line_detail = self._send_line_with_status(
-                block_id, text, session_id, require_settled=require_settled
+            line_res, _, line_detail, _ = self._send_line_with_status(
+                block_id, text, session_id, require_settled=require_settled, ensure_owner=ensure_owner
             )
             if line_res == "blocked":
                 return {
@@ -6047,9 +6174,19 @@ class RexBackend:
                     f"Refusing to send to Rex block '{block_id}': expected idle state before send, observed '{before_st or 'none'}'."
                 )
             before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
-            line_res, pre_enter_ps, line_detail = self._send_line_with_status(
-                block_id, text, session_id, require_settled=require_settled
+            line_res, pre_enter_ps, line_detail, drained_upds = self._send_line_with_status(
+                block_id,
+                text,
+                session_id,
+                require_settled=require_settled,
+                ensure_owner=ensure_owner,
+                stream=stream,
+                before_updated=before_updated,
             )
+            if line_res == "exited":
+                raise BstackError(
+                    f"Rex block '{block_id}' exited before Enter ({line_detail}); text pasted, Enter withheld."
+                )
             if line_res == "blocked":
                 return {
                     "host": "rex",
@@ -6093,12 +6230,13 @@ class RexBackend:
                 )
             if on_submitted is not None:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
-            ignore_updated_ats: set[str] = set()
+            ignore_updated_ats: set[str] = set(drained_upds)
             if before_updated:
                 ignore_updated_ats.add(before_updated)
             pre_enter_updated = str(pre_enter_ps.get("updated_at") or "") if pre_enter_ps else ""
             if pre_enter_updated:
                 ignore_updated_ats.add(pre_enter_updated)
+            advanced_baseline = pre_enter_updated if (pre_enter_updated and pre_enter_updated != before_updated) else ""
             res = self._wait_on_stream(
                 stream=stream,
                 block_id=block_id,
@@ -6112,6 +6250,7 @@ class RexBackend:
                 ignore_initial_idle=(before_ps is None and pre_enter_ps is None),
                 ignore_report_sig=initial_report_sig,
                 post_submit=True,
+                pre_enter_baseline_upd=advanced_baseline,
             )
             st = str(res["state"])
             return {
@@ -6201,6 +6340,7 @@ class RexBackend:
         ignore_initial_idle: bool = False,
         ignore_report_sig: tuple[int, int] | None = None,
         post_submit: bool = False,
+        pre_enter_baseline_upd: str = "",
     ) -> dict[str, Any]:
         valid = ("settled", "working", "idle", "done", "blocked", "working-then-settled")
         if until not in valid:
@@ -6267,6 +6407,8 @@ class RexBackend:
                         return "ignore", ""
                 if live_st in IMMEDIATE_SETTLED_STATES and not _is_ignored_upd(live_upd):
                     return "override", live_st
+                if pre_enter_baseline_upd and live_st in ("idle", "done") and live_upd == pre_enter_baseline_upd:
+                    return "ignore", ""
                 if (not saw_working_event) and live_st in ("idle", "done") and _is_ignored_upd(live_upd):
                     return "ignore", ""
 
@@ -6389,6 +6531,13 @@ class RexBackend:
                         st = str(rec.get("state") or "")
                         upd = str(rec.get("updated_at") or "")
                         if _is_ignored_upd(upd):
+                            if pre_enter_baseline_upd and upd == pre_enter_baseline_upd:
+                                saw_working = False
+                                saw_working_event = False
+                                saw_working_snap_upd = ""
+                                last_working_event_upd = ""
+                                pending_settled_state = None
+                                pending_settled_since = None
                             continue
                         if phase == "working":
                             if st:
@@ -6471,7 +6620,7 @@ class RexBackend:
                         raise BstackError(
                             f"Rex event stream ended while block '{block_id}' resumed working{detail}"
                         )
-                    final_st = cur_st if cur_st in SETTLED_STATES else pending_settled_state
+                    final_st = cur_st if (cur_st in SETTLED_STATES or cur_st in IMMEDIATE_SETTLED_STATES) else pending_settled_state
                     if final_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                         return {"host": "rex", "target": block_id, "state": "blocked"}
                     return {"host": "rex", "target": block_id, "state": final_st}
@@ -6481,6 +6630,8 @@ class RexBackend:
                     cur_upd = str(cur.get("updated_at") or "")
                     is_fresh = (not ignored_upds) or (bool(cur_upd) and cur_upd not in ignored_upds)
                     if cur_st == "working":
+                        if is_fresh and phase == "working" and until == "working":
+                            return {"host": "rex", "target": block_id, "state": "working"}
                         last_osc_state = "working"
                         saw_working = True
                         if cur_upd:

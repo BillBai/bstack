@@ -762,6 +762,20 @@ def clean_branch_display(branch: str, slug: str) -> str:
     return branch
 
 
+_CTRL_ALIAS_NAME_RE = re.compile(
+    r"^(?:ctrl-.+|control-.+|.+-(?:ctrl|control)(?:-[1-9]\d*)?)$",
+    re.I,
+)
+
+
+def _is_ctrl_alias_name(name: str) -> bool:
+    """Return True when name matches a clean or legacy coordinator alias (ctrl-*, control-*, *-ctrl, *-control)."""
+    nm = name.strip().lower()
+    if not nm or lib.is_pair_agent_name(nm) or lib.is_non_ctrl_typed_name("", nm):
+        return False
+    return bool(_CTRL_ALIAS_NAME_RE.match(nm))
+
+
 def parse_needs_item(
     raw: str,
     live_sessions: list[dict[str, str]],
@@ -772,7 +786,7 @@ def parse_needs_item(
     host: str = "",
 ) -> tuple[str, str, dict[str, str] | None]:
     """Normalize a NEEDS YOU bullet into (clean_title, clean_body, matched_live_session)."""
-    text = raw.strip()
+    text = re.sub(r"^\d+[.)]\s+", "", raw.strip())
     if project_prefix and text.lower().startswith(project_prefix.lower() + " / "):
         text = text[len(project_prefix) + 3 :].strip()
 
@@ -834,13 +848,13 @@ def parse_needs_item(
 
     th_low = tab_hint.lower() if tab_hint else ""
     explicit_typed_hint = bool(th_low and _is_typed_tab_lbl(th_low))
+    head_is_non_ctrl_sibling = bool(
+        head_first_tok and (lib.is_pair_agent_name(head_first_tok) or lib.is_non_ctrl_typed_name("", head_first_tok))
+    )
 
     # Pass 0: honor explicit (tab ...) hint before any shared agent name match (B06)
     if th_low:
-        tab_exact = [
-            s for s in role_sessions
-            if _sess_tab_lbl(s) == th_low and (not want_pair or lib.is_pair_tab_label(_sess_tab_lbl(s)))
-        ]
+        tab_exact = [s for s in role_sessions if _sess_tab_lbl(s) == th_low]
         if tab_exact:
             if head_first_tok:
                 name_and_tab = [s for s in tab_exact if s.get("name", "").lower() == head_first_tok]
@@ -850,16 +864,19 @@ def parse_needs_item(
                     ws_match = [s for s in name_and_tab if s.get("workspace_id") == workspace_id]
                     if len(ws_match) == 1:
                         target = ws_match[0]
-            if target is None:
-                if len(tab_exact) == 1:
-                    target = tab_exact[0]
+            if target is None and not head_is_non_ctrl_sibling:
+                tab_role_exact = [
+                    s for s in tab_exact if (not want_pair or lib.is_pair_tab_label(_sess_tab_lbl(s)))
+                ]
+                if len(tab_role_exact) == 1:
+                    target = tab_role_exact[0]
                 elif workspace_id:
-                    ws_match = [s for s in tab_exact if s.get("workspace_id") == workspace_id]
+                    ws_match = [s for s in tab_role_exact if s.get("workspace_id") == workspace_id]
                     if len(ws_match) == 1:
                         target = ws_match[0]
 
-    # When an explicit ctrl:<label> tab hint was given and didn't match, never fall back to a conflicting/generic pane
-    skip_name_fallback = bool(th_low.startswith("ctrl:") and target is None)
+    # When an explicit ctrl:<label> tab hint was given for a coordinator and didn't match, never fall back to a conflicting/generic pane
+    skip_name_fallback = bool(th_low.startswith("ctrl:") and not head_is_non_ctrl_sibling and not want_pair and target is None)
     cand_sessions = (
         [
             s for s in role_sessions
@@ -869,7 +886,7 @@ def parse_needs_item(
         else []
     )
 
-    # Pass 1: exact name match on original head token first (withholding ambiguous multi-session ctrl-* ties)
+    # Pass 1: exact name match on original head token first (withholding ambiguous multi-session coordinator ties)
     if target is None and head_first_tok and cand_sessions:
         exact_name = [s for s in cand_sessions if s.get("name", "").lower() == head_first_tok]
         if len(exact_name) == 1:
@@ -879,7 +896,7 @@ def parse_needs_item(
                 ws_match = [s for s in exact_name if s.get("workspace_id") == workspace_id]
                 if len(ws_match) == 1:
                     target = ws_match[0]
-            if target is None and not head_first_tok.startswith("ctrl-"):
+            if target is None and not _is_ctrl_alias_name(head_first_tok):
                 target = exact_name[0]
 
     # Pass 2: candidate tab-label / name matching within the matching role only
@@ -911,23 +928,24 @@ def parse_needs_item(
                 cand_names.add(f"work-{tlow}"[:32].rstrip("-"))
                 cand_labels.add(f"work:{tlow}")
 
-        for s in cand_sessions:
-            slabel = _sess_tab_lbl(s)
-            if slabel in cand_labels and (not want_pair or lib.is_pair_tab_label(slabel)):
-                target = s
-                break
+        if not head_is_non_ctrl_sibling:
+            for s in cand_sessions:
+                slabel = _sess_tab_lbl(s)
+                if slabel in cand_labels and (not want_pair or lib.is_pair_tab_label(slabel)):
+                    target = s
+                    break
         if target is None:
             name_hits = [s for s in cand_sessions if s.get("name", "").lower() in cand_names]
             if len(name_hits) == 1:
                 target = name_hits[0]
-            elif len(name_hits) > 1 and not all(s.get("name", "").lower().startswith("ctrl-") for s in name_hits):
+            elif len(name_hits) > 1 and not all(_is_ctrl_alias_name(s.get("name", "")) for s in name_hits):
                 target = name_hits[0]
 
     if target is None and title and cand_sessions:
         tlow = title.lower().removeprefix("pair-") if want_pair else title.lower()
         for s in cand_sessions:
             sname = s.get("name", "").lower()
-            if sname.startswith("ctrl-"):
+            if _is_ctrl_alias_name(sname):
                 continue
             sbase = sname.removeprefix("pair-") if want_pair else sname.removeprefix("work-")
             if len(sbase) >= 14 and tlow.startswith(sbase):
@@ -2461,7 +2479,7 @@ def _build_chief_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSection
         if explicit_tgt is not None:
             tgt = explicit_tgt
         elif proj and proj != "chief":
-            norm_txt = raw.strip()
+            norm_txt = re.sub(r"^\d+[.)]\s+", "", raw.strip())
             if norm_txt.lower().startswith(proj.lower() + " / "):
                 norm_txt = norm_txt[len(proj) + 3 :].strip()
             m_th = re.search(r"\((?:Rex\s+)?tab\s+([^\s,)]+)\)", norm_txt, re.I)
@@ -2473,8 +2491,20 @@ def _build_chief_needs_section(snap: BoardSnapshot, col_w: int) -> ColumnSection
                 else ""
             )
             matched_nm = matched.get("name", "").strip().lower() if matched else ""
-            bullet_is_ctrl = raw_th.startswith("ctrl:") or raw_head.startswith("ctrl-")
-            matched_is_ctrl = bool(matched and (matched_lbl.startswith("ctrl:") or matched_nm.startswith("ctrl-")))
+            bullet_names_non_ctrl_sibling = bool(
+                raw_head and (lib.is_pair_agent_name(raw_head) or lib.is_non_ctrl_typed_name("", raw_head))
+            )
+            matched_is_non_ctrl_sibling = bool(
+                matched and (lib.is_pair_agent_name(matched_nm) or lib.is_non_ctrl_typed_name("", matched_nm))
+            )
+            bullet_is_ctrl = (not bullet_names_non_ctrl_sibling) and (
+                raw_th.startswith("ctrl:") or _is_ctrl_alias_name(raw_head)
+            )
+            matched_is_ctrl = bool(
+                matched
+                and not matched_is_non_ctrl_sibling
+                and (_is_ctrl_alias_name(matched_nm) or matched_lbl.startswith("ctrl:"))
+            )
             if bullet_is_ctrl or matched_is_ctrl:
                 # Require coordinator pointers to agree with the project's resolved coordinator identity (B06)
                 if fallback_ctrl is None:

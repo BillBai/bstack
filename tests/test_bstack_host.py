@@ -5566,6 +5566,219 @@ sys.exit(9)
             with self.assertRaises(lib.BstackError):
                 hb.send(target="rev-demo", text="go", wait=True, timeout_ms=200, report_file=str(rep), on_submitted=sent.append)
 
+    def test_r5_b02_b05r_b09_eof_working_and_herdr_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_r5.json"
+            lf = tmp_path / "rex_r5.log"
+            mock_r = tmp_path / "mock-rex-r5"
+            mock_r.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "def hijack():\n"
+                "    if st.get('hijacked'): return\n"
+                "    st['hijacked'] = True\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == 'window:w2':\n"
+                "            w['label'] = 'ctrl:demo-old-2'\n"
+                "            w['layers'][0]['blocks'][0]['label'] = 'ctrl-demo-old-2'\n"
+                "    st['windows'].append({'window_id': 'window:w3', 'label': 'ctrl:demo', 'focused_block_id': 'block:b3',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b3', 'label': 'ctrl-demo'}]}]})\n"
+                "    save()\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == args[-2]: w['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == args[-2]: b['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': 'ctrl:demo', 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'shell'}]}]})\n"
+                "    save()\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "elif args[:2] == ['window', 'move']: sys.exit(0)\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    mode = st['mode']\n"
+                "    if m == 'program_status':\n"
+                "        if mode in ('hijack_pre_paste', 'hijack_post_paste'):\n"
+                "            recs = [{'state': 'idle', 'updated_at': 't0'}]\n"
+                "        elif mode == 'pre_enter_burst':\n"
+                "            recs = [{'state': 'idle', 'updated_at': 't3'}] if st.get('pasted') else [{'state': 'idle', 'updated_at': 't0'}]\n"
+                "        elif mode in ('boot_error_after_setup', 'boot_working_after_setup', 'boot_capture_fail_after_setup'):\n"
+                "            ent = st.get('enter_count', 0)\n"
+                "            if ent == 0:\n"
+                "                recs = []\n"
+                "            elif not st.get('setup_done_seen'):\n"
+                "                recs = [{'state': 'idle', 'updated_at': 't2'}]\n"
+                "            elif mode == 'boot_error_after_setup':\n"
+                "                recs = [{'state': 'error', 'updated_at': 't4'}]\n"
+                "            elif mode == 'boot_working_after_setup':\n"
+                "                recs = [{'state': 'working', 'updated_at': 't4'}]\n"
+                "            else:\n"
+                "                recs = [{'state': 'idle', 'updated_at': 't2'}]\n"
+                "        elif mode == 'eof_until_working':\n"
+                "            c = st.get('ps_c', 0); st['ps_c'] = c + 1; save()\n"
+                "            recs = [{'state': 'idle', 'updated_at': 't0'}] if c == 0 else [{'state': 'working', 'updated_at': 'w1'}]\n"
+                "        elif mode == 'eof_debounce_exited':\n"
+                "            c = st.get('ps_c', 0); st['ps_c'] = c + 1; save()\n"
+                "            recs = [{'state': 'idle', 'updated_at': 't0'}] if c == 0 else [{'state': 'exited', 'updated_at': 'x1'}]\n"
+                "        else:\n"
+                "            recs = []\n"
+                "        print(json.dumps({'records': recs}))\n"
+                "    elif m == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'codex', 'pid': 55}}))\n"
+                "    elif m == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    mode = st['mode']\n"
+                "    st['cap_count'] = st.get('cap_count', 0) + 1\n"
+                "    if mode == 'hijack_pre_paste' and st['cap_count'] == 2:\n"
+                "        hijack()\n"
+                "    elif mode == 'hijack_post_paste' and st.get('pasted'):\n"
+                "        hijack()\n"
+                "    elif mode in ('boot_error_after_setup', 'boot_working_after_setup') and st.get('enter_count', 0) >= 1:\n"
+                "        st['setup_done_seen'] = True\n"
+                "    elif mode == 'boot_capture_fail_after_setup' and st.get('send_count', 0) >= 2:\n"
+                "        save()\n"
+                "        print('capture err before boot enter', file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    save()\n"
+                "    print('codex ready >')\n"
+                "elif args[:1] == ['send']:\n"
+                "    st['pasted'] = True\n"
+                "    st['send_count'] = st.get('send_count', 0) + 1\n"
+                "    save()\n"
+                "elif args[:1] == ['send-key']:\n"
+                "    st['entered'] = True\n"
+                "    st['enter_count'] = st.get('enter_count', 0) + 1\n"
+                "    save()\n"
+                "elif args[:1] == ['events']:\n"
+                "    mode = st['mode']\n"
+                "    def emit(s_val, upd):\n"
+                "        sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "            'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed',\n"
+                "            'payload': {'record': {'state': s_val, 'updated_at': upd}}}}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    if mode == 'pre_enter_burst':\n"
+                "        # Emit entire working->done->idle burst BEFORE send-key enter!\n"
+                "        for _ in range(80):\n"
+                "            if json.loads(sf.read_text(encoding='utf-8')).get('pasted'): break\n"
+                "            time.sleep(0.005)\n"
+                "        emit('working', 't1'); emit('done', 't2'); emit('idle', 't3')\n"
+                "        time.sleep(1.0)\n"
+                "    elif mode in ('boot_error_after_setup', 'boot_working_after_setup', 'boot_capture_fail_after_setup'):\n"
+                "        for _ in range(80):\n"
+                "            if json.loads(sf.read_text(encoding='utf-8')).get('enter_count', 0) >= 1: break\n"
+                "            time.sleep(0.01)\n"
+                "        if json.loads(sf.read_text(encoding='utf-8')).get('enter_count', 0) >= 1:\n"
+                "            emit('working', 't1'); time.sleep(0.02); emit('idle', 't2'); time.sleep(1.0)\n"
+                "    elif mode in ('eof_until_working', 'eof_debounce_exited'):\n"
+                "        time.sleep(0.02)\n"
+                "    else:\n"
+                "        time.sleep(1.0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_r.chmod(mock_r.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b1",
+                "REX_BIN": str(mock_r),
+                "BSTACK_REX_SEND_DELAY": "0.04",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+                "BSTACK_REPORT_SETTLE_SEC": "0",
+            }
+            init = lambda m: {
+                "mode": m,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }
+
+            # 1. B02 Rex: ownership lost during pre-paste capture -> 0 sends, 0 Enters, no boot-former-owner advice
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("hijack_pre_paste")), encoding="utf-8")
+            r_pre = self.run_host(["handoff", "--from", "ctrl:demo", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--json"], env)
+            self.assertEqual(r_pre.returncode, 1)
+            self.assertIn("lost coordinator ownership", r_pre.stderr)
+            self.assertIn("Do not send the boot prompt to this displaced pane", r_pre.stderr)
+            self.assertNotIn('"send"', lf.read_text(encoding="utf-8"))
+
+            # 2. B02 Rex: ownership lost during post-paste capture -> 1 send, 0 Enters, reports draft_pasted=true
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("hijack_post_paste")), encoding="utf-8")
+            r_post = self.run_host(["handoff", "--from", "ctrl:demo", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--json"], env)
+            self.assertEqual(r_post.returncode, 1)
+            self.assertIn("draft_pasted=true", r_post.stderr)
+            self.assertIn("Do not send the boot prompt to this displaced pane", r_post.stderr)
+            post_calls = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in post_calls if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in post_calls if c[:1] == ["send-key"]), 0)
+
+            # 3. B05-R: whole working->done->idle burst queued BEFORE Enter cannot satisfy post-Enter wait or trigger boot
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("pre_enter_burst")), encoding="utf-8")
+            r_burst = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "220", "--json"],
+                env,
+            )
+            self.assertEqual(r_burst.returncode, 1, r_burst.stdout + r_burst.stderr)
+            self.assertIn("first_prompt_submitted=true", r_burst.stderr)
+            self.assertIn("submitted=false", r_burst.stderr)
+            burst_calls = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in burst_calls if c[:1] == ["send-key"]), 1)
+
+            # 4. B09: boot after verified setup refuses error, working, and post-paste capture_failed (never falls through to launched)
+            for bmode in ("boot_error_after_setup", "boot_working_after_setup", "boot_capture_fail_after_setup"):
+                with self.subTest(boot_mode=bmode):
+                    lf.write_text("", encoding="utf-8")
+                    sf.write_text(json.dumps(init(bmode)), encoding="utf-8")
+                    r_b = self.run_host(
+                        ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "1000", "--json"],
+                        env,
+                    )
+                    self.assertEqual(r_b.returncode, 1, r_b.stdout + r_b.stderr)
+                    self.assertIn("first_prompt_submitted=true", r_b.stderr)
+                    self.assertIn("submitted=false", r_b.stderr)
+                    b_calls = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(sum(1 for c in b_calls if c[:1] == ["send-key"]), 1)
+
+            # 5. EOF explicit --until working succeeds, and EOF debounce returns exited
+            win_b2 = [{"window_id": "window:w2", "label": "work:foo", "focused_block_id": "block:b2",
+                       "layers": [{"blocks": [{"block_id": "block:b2", "label": "work-foo"}]}]}]
+            sf.write_text(json.dumps({"mode": "eof_until_working", "windows": win_b2}), encoding="utf-8")
+            r_w = self.run_host(["wait", "work-foo", "--until", "working", "--timeout", "1000", "--json"], env)
+            self.assertEqual(r_w.returncode, 0, r_w.stdout + r_w.stderr)
+            self.assertEqual(json.loads(r_w.stdout)["state"], "working")
+
+            sf.write_text(json.dumps({"mode": "eof_debounce_exited", "windows": win_b2}), encoding="utf-8")
+            r_ex = self.run_host(["wait", "work-foo", "--until", "settled", "--settle-debounce", "0.05", "--timeout", "1000", "--json"], env)
+            self.assertEqual(r_ex.returncode, 0, r_ex.stdout + r_ex.stderr)
+            self.assertEqual(json.loads(r_ex.stdout)["state"], "exited")
+
+            # 6. Herdr handoff dry-run preview targets <root-pane> matching execution
+            r_hdry = self.run_host(
+                ["handoff", "--host", "herdr", "--role", "control", "--label", "demo", "--runner", "claude", "--first-prompt", "setup", "--timeout", "150", "--dry-run", "--json"],
+                {"HERDR_BIN": "/nonexistent/herdr"},
+            )
+            self.assertEqual(r_hdry.returncode, 0, r_hdry.stdout + r_hdry.stderr)
+            cmds_txt = "\n".join(json.loads(r_hdry.stdout)["planned_commands"])
+            self.assertIn("agent prompt '<root-pane>' setup --wait --timeout 150", cmds_txt)
+            self.assertIn("agent prompt '<root-pane>' '/bstack-control control'", cmds_txt)
+
     def test_herdr_wait_protocol_22_strict_blocked_debounce_and_rejected_error(self) -> None:
         """Regression tests for B1: Herdr 0.9.5 valid --until set and non-timeout error propagation."""
         def _make_strict_herdr(path: Path, mode: str, calls_file: Path) -> None:
