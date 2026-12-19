@@ -71,9 +71,10 @@ with pair `<model>`") or attached mid-session ("attach pair `<model>` to `<topic
      directory when present.
    - Write the brief to the disjoint path `control/briefs/pairs/<topic>.md` (control) or
      `briefs/pairs/<topic>.md` (chief) from [pair-brief.md](pair-brief.md), citing the main
-     pane's exact `bstack-host read` target (name and stable `pane_id`), read-only
-     worktree/records/plan paths, and (on mid-session attach) the current stage and
-     probe/artifact paths. Verify ownership before overwriting on retry or swap.
+     pane's exact `bstack-host read` target (name and stable `pane_id`), the worktree path
+     (for `--mode transcript --cwd <worktree>`), read-only records/plan paths, and (on
+     mid-session attach) the current stage and probe/artifact paths. Verify ownership before
+     overwriting on retry or swap.
 3. **Open the pair pane.** Run `bstack-host pair open <main-name> ...`
    ([host.md](host.md), "Companion pair pane"). Even if the main pane hit a trust prompt on
    startup, you may split the pair pane right away so the owner approves any trust dialogs in

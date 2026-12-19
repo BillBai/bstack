@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOST_SCRIPT = REPO_ROOT / "scripts" / "bstack-host"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import _bstack_lib as lib  # noqa: E402
 
 
 def make_mock_rex(
@@ -1002,7 +1006,7 @@ class TestBstackHost(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(json.loads(res.stdout)["state"], "idle")
             logged = state_file.read_text().splitlines()
-            deb_waits = [c for c in logged if "--until working --until blocked --timeout" in c]
+            deb_waits = [c for c in logged if "--until working --until blocked --until error --timeout" in c]
             self.assertEqual(len(deb_waits), 2, logged)
 
     def test_list_all_hosts_combines_rex_and_herdr(self) -> None:
@@ -2701,6 +2705,365 @@ class TestBstackHost(unittest.TestCase):
                     )
                     self.assertEqual(r_tr.returncode, 0, r_tr.stdout + r_tr.stderr)
                     self.assertEqual(json.loads(r_tr.stdout)["state"], "exited")
+
+    def test_herdr_wait_working_then_settled_immediate_blocked_and_error(self) -> None:
+        for imm_state, expected_rc in (("blocked", 2), ("error", 0)):
+            with self.subTest(herdr_immediate_state=imm_state), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                calls_file = tmp_path / "calls.txt"
+                mock_herdr = tmp_path / "mock-herdr"
+                mock_herdr.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "from pathlib import Path\n"
+                    f"cf = Path({str(calls_file)!r})\n"
+                    "calls = cf.read_text().splitlines() if cf.exists() else []\n"
+                    "args = sys.argv[1:]\n"
+                    "calls.append(' '.join(args))\n"
+                    "cf.write_text('\\n'.join(calls) + '\\n')\n"
+                    "if args[:2] == ['agent', 'wait']:\n"
+                    f"    print(json.dumps({{'result': {{'agent': {{'agent_status': {imm_state!r}}}}}}}))\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+                env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr)}
+                res = self.run_host(
+                    ["wait", "work-a", "--until", "working-then-settled", "--settle-debounce", "45", "--json"],
+                    env,
+                )
+                self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
+                self.assertEqual(json.loads(res.stdout)["state"], imm_state)
+                logged = calls_file.read_text().splitlines()
+                self.assertEqual(len(logged), 1, logged)
+                self.assertIn("--until working --until blocked --until error", logged[0])
+
+    def test_transcript_claude_pid_exact_and_herdr_cwd_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            work_dir = tmp_path / "worktrees" / "demo_repo" / "feat_a"
+            work_dir.mkdir(parents=True)
+            enc_dir = re.sub(r"[^A-Za-z0-9-]", "-", str(work_dir.resolve()))
+            proj_dir = fake_home / ".claude" / "projects" / enc_dir
+            proj_dir.mkdir(parents=True)
+            sess_dir = fake_home / ".claude" / "sessions"
+            sess_dir.mkdir(parents=True)
+
+            # Exact PID-mapped transcript (older mtime than decoy)
+            exact_jsonl = proj_dir / "sess-exact.jsonl"
+            exact_jsonl.write_text(
+                "\n".join([
+                    json.dumps({"type": "user", "isSidechain": False, "message": {"content": "<system-reminder>ignore</system-reminder>\nFirst question"}}),
+                    json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "thinking", "thinking": "hidden"}, {"type": "text", "text": "First answer"}]}}),
+                    json.dumps({"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "Sidechain noise"}]}}),
+                    json.dumps({"type": "user", "isMeta": True, "message": {"content": "Meta noise"}}),
+                    json.dumps({"type": "user", "isSidechain": False, "message": {"content": [{"type": "tool_result", "content": "huge tool blob"}]}}),
+                    "{malformed json line",
+                    json.dumps({"type": "user", "isSidechain": False, "message": {"content": "Approve tickets 1..7"}}),
+                    json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "text", "text": "Implementation has started on Ticket 01."}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(exact_jsonl, (1700000000, 1700000000))
+
+            # Newer decoy session in the same directory
+            decoy_jsonl = proj_dir / "sess-newer.jsonl"
+            decoy_jsonl.write_text(
+                json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "text", "text": "Newer CWD session reply"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(decoy_jsonl, (1800000000, 1800000000))
+            # Subagent file even newer — must be excluded on CWD fallback
+            sub_jsonl = proj_dir / "agent-sub1.jsonl"
+            sub_jsonl.write_text(
+                json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "text", "text": "Agent subfile noise"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(sub_jsonl, (1900000000, 1900000000))
+
+            (sess_dir / "42424.json").write_text(
+                json.dumps({"pid": 42424, "sessionId": "sess-exact", "cwd": str(work_dir.resolve())}),
+                encoding="utf-8",
+            )
+
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1', "
+                "'label': 'work:feat', 'focused_block_id': 'block:b1', "
+                "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-feat'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'process':\n"
+                f"    print(json.dumps({{'child': {{'pid': 42424, 'name': 'claude', 'cwd': {str(work_dir.resolve())!r}}}, "
+                "'foreground': {'pid': 99999, 'name': 'pytest'}}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    print('scrolled up screen tail\\n1 new message (click) ↓')\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            r_rex = self.run_host(
+                ["read", "work-feat", "--mode", "transcript", "--turns", "2"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_rex.returncode, 0, r_rex.stdout + r_rex.stderr)
+            self.assertIn("runner=claude file=sess-exact.jsonl showing=2/4 turns", r_rex.stdout)
+            self.assertIn("Approve tickets 1..7", r_rex.stdout)
+            self.assertIn("Implementation has started on Ticket 01.", r_rex.stdout)
+            self.assertNotIn("Sidechain noise", r_rex.stdout)
+            self.assertNotIn("Meta noise", r_rex.stdout)
+            self.assertNotIn("Newer CWD session reply", r_rex.stdout)
+
+            # Herdr without PID falls back to newest non-agent JSONL in --cwd
+            mock_herdr = tmp_path / "mock-herdr"
+            mock_herdr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print(json.dumps({'result': {'agent': {'name': 'work-feat', 'kind': 'claude', 'agent_status': 'done'}}}))\n"
+                "elif args[:2] == ['agent', 'read']:\n"
+                "    print('herdr fallback screen')\n",
+                encoding="utf-8",
+            )
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            r_herdr = self.run_host(
+                ["read", "work-feat", "--mode", "transcript", "--turns", "2", "--cwd", str(work_dir)],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_herdr.returncode, 0, r_herdr.stdout + r_herdr.stderr)
+            self.assertIn("file=sess-newer.jsonl", r_herdr.stdout)
+            self.assertIn("Newer CWD session reply", r_herdr.stdout)
+            self.assertNotIn("Agent subfile noise", r_herdr.stdout)
+
+    def test_transcript_codex_filters_subagent_and_scaffold_and_event_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            work_dir = tmp_path / "wt-p2"
+            work_dir.mkdir()
+            sdir = fake_home / ".codex" / "sessions" / "2026" / "12" / "18"
+            sdir.mkdir(parents=True)
+
+            guard_jsonl = sdir / "rollout-guard.jsonl"
+            guard_jsonl.write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "payload": {"cwd": str(work_dir.resolve()), "source": {"subagent": {"other": "guardian"}}}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Guardian subagent output"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(guard_jsonl, (1900000000, 1900000000))
+
+            main_jsonl = sdir / "rollout-main.jsonl"
+            main_jsonl.write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "payload": {"cwd": str(work_dir.resolve()), "source": "cli"}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /tmp\nrules"}]}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>...</environment_context>"}]}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run review on P2"}]}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All 3 review groups passed with zero blockers."}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(main_jsonl, (1800000000, 1800000000))
+
+            mock_lsof = tmp_path / "mock-lsof"
+            mock_lsof.write_text(
+                "#!/usr/bin/env python3\n"
+                f"print('n{guard_jsonl}')\n"
+                f"print('n{main_jsonl}')\n",
+                encoding="utf-8",
+            )
+            mock_lsof.chmod(mock_lsof.stat().st_mode | stat.S_IXUSR)
+
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1', "
+                "'label': 'work:p2', 'focused_block_id': 'block:b1', "
+                "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-p2'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'process':\n"
+                f"    print(json.dumps({{'child': {{'pid': 55712, 'name': 'codex', 'cwd': {str(work_dir.resolve())!r}}}}}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    print('codex screen fallback')\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+
+            r_cx = self.run_host(
+                ["read", "work-p2", "--mode", "transcript", "--turns", "4"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(mock_lsof), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_cx.returncode, 0, r_cx.stdout + r_cx.stderr)
+            self.assertIn("runner=codex file=rollout-main.jsonl showing=2/2 turns", r_cx.stdout)
+            self.assertIn("Run review on P2", r_cx.stdout)
+            self.assertIn("All 3 review groups passed with zero blockers.", r_cx.stdout)
+            self.assertNotIn("Guardian subagent output", r_cx.stdout)
+            self.assertNotIn("AGENTS.md instructions", r_cx.stdout)
+
+            # Older event_msg fallback + CWD resolution (when lsof returns empty)
+            legacy_jsonl = sdir / "rollout-legacy.jsonl"
+            legacy_jsonl.write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "payload": {"cwd": str(work_dir.resolve()), "source": "cli"}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Legacy user prompt"}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "Legacy assistant answer"}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(legacy_jsonl, (1950000000, 1950000000))
+            empty_lsof = tmp_path / "empty-lsof"
+            empty_lsof.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            empty_lsof.chmod(empty_lsof.stat().st_mode | stat.S_IXUSR)
+            r_leg = self.run_host(
+                ["read", "work-p2", "--mode", "transcript", "--turns", "2"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(empty_lsof), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_leg.returncode, 0, r_leg.stdout + r_leg.stderr)
+            self.assertIn("file=rollout-legacy.jsonl", r_leg.stdout)
+            self.assertIn("Legacy assistant answer", r_leg.stdout)
+
+    def test_transcript_agy_full_recovery_and_safe_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            logs_dir = fake_home / ".gemini" / "antigravity-cli" / "brain" / "conv-abc" / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            compact = logs_dir / "transcript.jsonl"
+            full = logs_dir / "transcript_full.jsonl"
+
+            compact.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck the diff\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}),
+                    json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Shortened...", "truncated_fields": ["content"]}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            full.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck the diff\n</USER_REQUEST>"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}),
+                    json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Complete recovered AGY reply with closing recommendation."}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            mock_lsof = tmp_path / "mock-lsof"
+            mock_lsof.write_text(
+                "#!/usr/bin/env python3\n"
+                f"print('n{logs_dir.parent}')\n",
+                encoding="utf-8",
+            )
+            mock_lsof.chmod(mock_lsof.stat().st_mode | stat.S_IXUSR)
+
+            mock_rex = tmp_path / "mock-rex"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1', "
+                "'label': 'work:agy', 'focused_block_id': 'block:b1', "
+                "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-agy'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'process':\n"
+                "    print(json.dumps({'child': {'pid': 7777, 'name': 'agy', 'cwd': '/tmp'}}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    print('agy screen fallback line')\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+
+            r_ok = self.run_host(
+                ["read", "work-agy", "--mode", "transcript", "--turns", "4"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(mock_lsof), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("runner=agy file=transcript.jsonl showing=2/2 turns", r_ok.stdout)
+            self.assertIn("Check the diff", r_ok.stdout)
+            self.assertNotIn("ADDITIONAL_METADATA", r_ok.stdout)
+            self.assertIn("Complete recovered AGY reply with closing recommendation.", r_ok.stdout)
+
+            # Without lsof match, AGY must NOT guess an unrelated conversation -> falls back to screen
+            empty_lsof = tmp_path / "empty-lsof"
+            empty_lsof.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            empty_lsof.chmod(empty_lsof.stat().st_mode | stat.S_IXUSR)
+            r_fb = self.run_host(
+                ["read", "work-agy", "--mode", "transcript"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(empty_lsof), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_fb.returncode, 0, r_fb.stdout + r_fb.stderr)
+            self.assertIn("[transcript unavailable", r_fb.stdout)
+            self.assertIn("agy screen fallback line", r_fb.stdout)
+
+    def test_transcript_pi_cursor_truncation_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            work_dir = tmp_path / "my_proj"
+            work_dir.mkdir()
+            resolved_dir = str(work_dir.resolve())
+
+            # Pi session
+            pi_enc = f"--{resolved_dir.lstrip('/').replace('/', '-')}--"
+            pi_dir = fake_home / ".pi" / "agent" / "sessions" / pi_enc
+            pi_dir.mkdir(parents=True)
+            long_reply = "OPENING_SUMMARY " + ("middle filler " * 30) + "CLOSING_QUESTION?"
+            (pi_dir / "2026-12-18_abc.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"type": "session", "cwd": resolved_dir, "id": "abc"}),
+                    json.dumps({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": "Pi user ask"}]}}),
+                    json.dumps({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": long_reply}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            # Cursor session
+            cur_enc = re.sub(r"[^A-Za-z0-9-]", "-", resolved_dir.lstrip("/"))
+            cur_dir = fake_home / ".cursor" / "projects" / cur_enc / "agent-transcripts" / "uuid-1"
+            cur_dir.mkdir(parents=True)
+            (cur_dir / "uuid-1.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"role": "user", "message": {"content": [{"type": "text", "text": "<timestamp>now</timestamp>\n<user_query>\nCursor ask\n</user_query>"}]}}),
+                    json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "Cursor reply"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            pi_txt, pi_err = lib.read_target_transcript(
+                runner="pi", cwd_hints=[resolved_dir], turns=2, max_chars=90, env={"HOME": str(fake_home)}
+            )
+            self.assertEqual(pi_err, "")
+            assert pi_txt is not None
+            self.assertIn("OPENING_SUMMARY", pi_txt)
+            self.assertIn("CLOSING_QUESTION?", pi_txt)
+            self.assertIn("... [omitted", pi_txt)
+
+            cur_txt, cur_err = lib.read_target_transcript(
+                runner="cursor-agent", cwd_hints=[resolved_dir], turns=2, max_chars=0, env={"HOME": str(fake_home)}
+            )
+            self.assertEqual(cur_err, "")
+            assert cur_txt is not None
+            self.assertIn("Cursor ask", cur_txt)
+            self.assertNotIn("<timestamp>", cur_txt)
+            self.assertIn("Cursor reply", cur_txt)
+
+            # CLI arg validation
+            mock_herdr = tmp_path / "mock-herdr"
+            mock_herdr.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
+            env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr)}
+            bad_turns = self.run_host(["read", "work-a", "--mode", "transcript", "--turns", "0"], env)
+            self.assertNotEqual(bad_turns.returncode, 0)
+            bad_chars = self.run_host(["read", "work-a", "--mode", "transcript", "--max-chars", "-1"], env)
+            self.assertNotEqual(bad_chars.returncode, 0)
 
 
 if __name__ == "__main__":

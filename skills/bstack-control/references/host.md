@@ -122,7 +122,8 @@ bstack-host pair close <main-pane>
   --until idle --timeout 300000` (using the returned `pane_id`, not an untruncated guessed
   name), verify the dialog cleared and the brief was not already submitted via
   `bstack-host read <returned-pane-id> --lines 25`, deliver `"Read <pair brief path> and
-  follow it."` once, and then stop watching the pair pane.
+  follow it."` once, and then stop watching the pair pane (the pair companion manages its
+  own one-shot or opt-in watches on the main pane).
 
 ## Companion board pane (`bstack-board`)
 
@@ -159,8 +160,15 @@ bstack-host board status
   the session resumes `working` during interactive owner Q&A), while `blocked`/`error`
   wake immediately (`0s`). A session can still become `working` without user input (idle
   compaction or its own background task finishing), so check its screen before reporting.
-- **Read a screen:** `bstack-host read <name> --lines 40` (or `--mode visible` while
-  actively streaming). Keep line counts modest so terminal dumps do not bloat context.
+- **Read a screen or transcript:**
+  - `bstack-host read <name> --lines 40` (or `--mode visible` while actively streaming) for
+    live status, trust/approval dialogs, and in-flight output. Keep line counts modest so
+    terminal dumps do not bloat context.
+  - `bstack-host read <name> --mode transcript --turns 4 [--max-chars 4000] [--cwd <dir>]`
+    to read recent `user`/`assistant` turns cleanly from the runner's local JSONL
+    transcript (`claude`, `codex`, `agy`, `pi`, `cursor`), avoiding scrolled-up alternate
+    screens, wrapped tables, and dim prompt suggestions. Automatically falls back to screen
+    tail with a `[transcript unavailable ...]` header if a transcript cannot be resolved.
 - **Focus a session tab:** `bstack-host focus <name>` (used by `bstack-board` on `Enter`;
   accepts agent name or pane/block ID on both hosts, plus tab/window label on Rex).
 - **Resume after machine sleep (Claude Code):** if a session stopped with

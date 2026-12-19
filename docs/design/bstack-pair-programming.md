@@ -78,3 +78,36 @@ Productize a side-by-side pair-programming mode across both **Rex** and **Herdr*
   tab_id)` (immune to 32-char truncation) or name/tab fallback, renders a compact
   `+pair:<runner>` (or alert `+pair!<runner>`) badge + inspector line on the main card, and
   groups same-tab `pair-*` sessions beneath their parent in Chief View 2.
+
+### P6. Dual-channel transcript + screen reads (`bstack-host read --mode transcript`)
+- Terminal screen capture misses latest turns when full-screen TUIs (such as Claude Code)
+  are scrolled up (`N new message(s) (click) ↓`), and stripping ANSI makes dim ghost-text
+  prompt suggestions indistinguishable from typed input.
+- `bstack-host read <target> --mode transcript [--turns N] [--max-chars M] [--cwd <dir>]`
+  resolves the live runner's local JSONL transcript (`claude`, `codex`, `agy`, `pi`,
+  `cursor`) via exact process PID lookup first (e.g., Claude `~/.claude/sessions/<pid>.json`,
+  Codex/AGY/Pi/Cursor open files via `lsof`, filtering out Codex `subagent` rollouts and
+  Claude `isSidechain` records) with a CWD fallback, and formats only the recent human-facing
+  `user`/`assistant` turns with head+tail truncation so large rollouts never flood context.
+- Terminal screen (`--lines 30`) remains the side channel for trust/approval modals
+  (`blocked`) and live in-flight progress (`working`), and `--mode transcript` automatically
+  falls back to screen tail with an explicit header when a transcript cannot be resolved.
+
+### P7. Event-triggered one-shot auto-watch, opt-in continuous follow, and safe relay
+- **Default one-shot auto-watch (active harnesses: `agy`, `claude`):** companion starts at
+  most one non-blocking background `bstack-host wait <anchor> --until settled
+  --settle-debounce 15` on Turn 1 when the main pane is still `working` (launch race /
+  mid-task attach), right after relaying a message, or on explicit owner request. Using
+  `--until settled --settle-debounce 15` absorbs the 1–3s pickup gap after `send` without
+  hanging if the main pane replies ultra-fast, while waking in `0s` on `blocked`/`error`.
+  After unpacking the wakeup, the companion returns to quiet standby so direct owner chat in
+  the main pane causes zero wakeup storms or context bloat.
+- **Opt-in continuous follow:** owners can ask the companion to watch continuously
+  (recurring `bstack-host wait <anchor> --until working-then-settled --settle-debounce 45`)
+  and toggle back to default one-shot mode at any time. Pull harnesses (`codex`, `pi`) and
+  non-OSC Rex targets stay cleanly pull-only without blocking foreground turns.
+- **Safe relay pre-check & quiet-skip:** before relaying ("发过去"), the companion checks
+  live state — refusing on `blocked` dialogs and warning/confirming on `working` unless the
+  owner explicitly asked to interrupt/queue now. Wakeups with no actionable change emit a
+  single short line; English drift in the main pane is actively translated into the owner's
+  configured language.

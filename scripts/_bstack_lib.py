@@ -1053,7 +1053,16 @@ class HerdrBackend:
 
         deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         if until == "working-then-settled":
-            _run([self.bin, "agent", "wait", target, "--until", "working", *_timeout_args(deadline)])
+            w_res = _run(
+                [
+                    self.bin, "agent", "wait", target,
+                    "--until", "working", "--until", "blocked", "--until", "error",
+                    *_timeout_args(deadline),
+                ]
+            )
+            w_state = self._parse_status(w_res.stdout)
+            if w_state in IMMEDIATE_SETTLED_STATES:
+                return {"host": "herdr", "target": target, "state": w_state}
             res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
         elif until == "settled":
             res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
@@ -1074,7 +1083,7 @@ class HerdrBackend:
                 rework = _run(
                     [
                         self.bin, "agent", "wait", target,
-                        "--until", "working", "--until", "blocked",
+                        "--until", "working", "--until", "blocked", "--until", "error",
                         "--timeout", str(deb_ms),
                     ],
                     check=False,
@@ -1099,9 +1108,7 @@ class HerdrBackend:
 
         return {"host": "herdr", "target": target, "state": state}
 
-    def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
-        del workspace_id
-        self.ensure_available()
+    def _herdr_read_screen(self, target: str, *, mode: str = "recent", lines: int = 40) -> str:
         if mode == "visible":
             return _run([self.bin, "agent", "read", target, "--source", "visible"]).stdout
         res = _run(
@@ -1111,6 +1118,61 @@ class HerdrBackend:
         if res.returncode == 0:
             return res.stdout
         return _run([self.bin, "agent", "read", target, "--source", "visible"]).stdout
+
+    def read(
+        self,
+        *,
+        target: str,
+        mode: str = "recent",
+        lines: int = 40,
+        workspace_id: str = "",
+        turns: int = 4,
+        max_chars: int = 4000,
+        cwd: str = "",
+    ) -> str:
+        self.ensure_available()
+        if mode == "transcript":
+            runner = ""
+            pid = 0
+            agent_cwd = ""
+            get_res = _run([self.bin, "agent", "get", target], check=False, timeout_s=5.0)
+            if get_res.returncode == 0 and get_res.stdout.strip():
+                try:
+                    data = json.loads(get_res.stdout)
+                except json.JSONDecodeError:
+                    data = {}
+                agent = (data.get("result") or {}).get("agent") or data.get("result") or {}
+                if isinstance(agent, dict):
+                    runner = normalize_transcript_runner(str(agent.get("kind") or agent.get("runner") or ""))
+                    agent_cwd = str(agent.get("cwd") or agent.get("working_dir") or "")
+                    try:
+                        pid = int(agent.get("pid") or 0)
+                    except (TypeError, ValueError):
+                        pid = 0
+            if not runner:
+                listed = self._try_list_sessions(
+                    workspace_id=workspace_id,
+                    all_workspaces=not bool(workspace_id),
+                    include_tab_labels=False,
+                )
+                for item in listed or []:
+                    if target in (item.get("name", ""), item.get("pane_id", "")):
+                        runner = normalize_transcript_runner(item.get("runner", ""))
+                        break
+            cwd_hints = [c for c in (agent_cwd, cwd) if c]
+            text, reason = read_target_transcript(
+                runner=runner,
+                pid=pid,
+                cwd_hints=cwd_hints,
+                turns=turns,
+                max_chars=max_chars,
+                env=self.env,
+            )
+            if text is not None:
+                return text
+            screen = self._herdr_read_screen(target, mode="recent", lines=lines)
+            return f"[transcript unavailable ({reason}); falling back to screen tail]\n{screen}"
+        return self._herdr_read_screen(target, mode=mode, lines=lines)
 
     def _try_list_sessions(
         self,
@@ -3485,15 +3547,75 @@ class RexBackend:
                             last_report_sig = sig
                             report_stable_since = time.monotonic()
 
-    def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
-        del mode
-        self.ensure_available()
-        resolved = self._resolve_target(target, workspace_id)
-        out = self._capture_text(resolved["block_id"], resolved["session_id"])
+    def _rex_read_screen(self, block_id: str, session_id: str, *, lines: int = 40) -> str:
+        out = self._capture_text(block_id, session_id)
         all_lines = out.splitlines()
         if lines > 0 and len(all_lines) > lines:
             return "\n".join(all_lines[-lines:]) + "\n"
         return out
+
+    def read(
+        self,
+        *,
+        target: str,
+        mode: str = "recent",
+        lines: int = 40,
+        workspace_id: str = "",
+        turns: int = 4,
+        max_chars: int = 4000,
+        cwd: str = "",
+    ) -> str:
+        self.ensure_available()
+        resolved = self._resolve_target(target, workspace_id)
+        blk_id = resolved["block_id"]
+        sid = resolved["session_id"]
+        if mode == "transcript":
+            proc = self._block_process(blk_id, sid)
+            child = proc.get("child") if isinstance(proc.get("child"), dict) else {}
+            fg = proc.get("foreground") if isinstance(proc.get("foreground"), dict) else {}
+            pid = 0
+            for raw_pid in (child.get("pid"), fg.get("pid")):
+                try:
+                    val = int(raw_pid or 0)
+                except (TypeError, ValueError):
+                    val = 0
+                if val > 0:
+                    pid = val
+                    break
+            runner = ""
+            for cand in (
+                child.get("name"),
+                child.get("argv0"),
+                child.get("path"),
+                fg.get("name"),
+                fg.get("argv0"),
+                fg.get("path"),
+            ):
+                runner = normalize_transcript_runner(str(cand or ""))
+                if runner:
+                    break
+            if not runner:
+                ps = self._block_program_status(blk_id, sid)
+                if ps:
+                    runner = normalize_transcript_runner(str(ps.get("app") or ""))
+            cwd_hints: list[str] = []
+            for raw_cwd in (child.get("cwd"), fg.get("cwd"), cwd):
+                val = str(raw_cwd or "").strip()
+                if val and val not in cwd_hints:
+                    cwd_hints.append(val)
+            text, reason = read_target_transcript(
+                runner=runner,
+                pid=pid,
+                cwd_hints=cwd_hints,
+                turns=turns,
+                max_chars=max_chars,
+                env=self.env,
+            )
+            if text is not None:
+                return text
+            screen = self._rex_read_screen(blk_id, sid, lines=lines)
+            return f"[transcript unavailable ({reason}); falling back to screen tail]\n{screen}"
+        return self._rex_read_screen(blk_id, sid, lines=lines)
 
     def close(
         self,
@@ -4423,6 +4545,537 @@ class RexBackend:
             "workspace_id": sid,
             "placement": placement,
         }
+
+
+_TRANSCRIPT_RUNNER_ALIASES = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "codex": "codex",
+    "agy": "agy",
+    "antigravity": "agy",
+    "antigravity-cli": "agy",
+    "pi": "pi",
+    "cursor": "cursor",
+    "cursor-agent": "cursor",
+    "agent": "cursor",
+}
+
+_CODEX_SCAFFOLD_PREFIXES = (
+    "# AGENTS.md instructions for ",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<INSTRUCTIONS>",
+    "<collaboration_mode>",
+    "<turn_aborted>",
+)
+
+
+def normalize_transcript_runner(raw: str) -> str:
+    """Normalize a host/process runner token or executable path to a supported runner key."""
+    token = raw.strip()
+    if not token:
+        return ""
+    base = Path(token).name.lower()
+    if base in _TRANSCRIPT_RUNNER_ALIASES:
+        return _TRANSCRIPT_RUNNER_ALIASES[base]
+    low = token.lower()
+    if low in _TRANSCRIPT_RUNNER_ALIASES:
+        return _TRANSCRIPT_RUNNER_ALIASES[low]
+    return ""
+
+
+def _lsof_open_paths(pid: int, env: dict[str, str] | None = None) -> list[str]:
+    if pid <= 0:
+        return []
+    e = os.environ if env is None else env
+    lsof_bin = e.get("BSTACK_LSOF_BIN") or "lsof"
+    try:
+        res = _run([lsof_bin, "-Fn", "-p", str(pid)], check=False, timeout_s=3.0)
+    except (BstackError, OSError):
+        return []
+    if res.returncode != 0 and not res.stdout:
+        return []
+    return [line[1:] for line in res.stdout.splitlines() if line.startswith("n") and len(line) > 1]
+
+
+def _cwd_variants(cwd_hints: list[str]) -> list[str]:
+    out: list[str] = []
+    for raw in cwd_hints:
+        s = raw.strip()
+        if not s:
+            continue
+        for cand in (os.path.abspath(s), os.path.realpath(s)):
+            if cand and cand not in out:
+                out.append(cand)
+    return out
+
+
+def _same_dir(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    a_vars = {os.path.abspath(a), os.path.realpath(a)}
+    b_vars = {os.path.abspath(b), os.path.realpath(b)}
+    return bool(a_vars & b_vars)
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return -1.0
+
+
+def _codex_session_meta(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline(65536).strip()
+        if not first:
+            return {}
+        obj = json.loads(first)
+        if isinstance(obj, dict) and obj.get("type") == "session_meta":
+            pl = obj.get("payload")
+            return pl if isinstance(pl, dict) else {}
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {}
+
+
+def _is_codex_subagent(meta: dict[str, Any]) -> bool:
+    src = meta.get("source")
+    return isinstance(src, dict) and "subagent" in src
+
+
+def resolve_transcript_path(
+    *,
+    runner: str,
+    pid: int = 0,
+    cwd_hints: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> Path | None:
+    """Resolve the active JSONL transcript path for a runner via PID (exact) or CWD (fallback)."""
+    norm_runner = normalize_transcript_runner(runner)
+    if not norm_runner:
+        return None
+    e = os.environ if env is None else env
+    home = Path(e.get("HOME") or os.path.expanduser("~"))
+    cwds = _cwd_variants(cwd_hints or [])
+
+    if norm_runner == "claude":
+        projects_root = home / ".claude" / "projects"
+        if pid > 0:
+            sess_file = home / ".claude" / "sessions" / f"{pid}.json"
+            if sess_file.is_file():
+                try:
+                    sdata = json.loads(sess_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    sdata = {}
+                sid = str(sdata.get("sessionId") or "").strip() if isinstance(sdata, dict) else ""
+                if sid and "/" not in sid and "\\" not in sid and ".." not in sid:
+                    sess_cwds = _cwd_variants([str(sdata.get("cwd") or ""), *cwds])
+                    for c in sess_cwds:
+                        enc = re.sub(r"[^A-Za-z0-9-]", "-", c)
+                        cand = projects_root / enc / f"{sid}.jsonl"
+                        if cand.is_file():
+                            return cand
+                    if projects_root.is_dir():
+                        try:
+                            for proj_dir in projects_root.iterdir():
+                                cand = proj_dir / f"{sid}.jsonl"
+                                if cand.is_file():
+                                    return cand
+                        except OSError:
+                            pass
+        if cwds and projects_root.is_dir():
+            candidates: list[Path] = []
+            for c in cwds:
+                enc = re.sub(r"[^A-Za-z0-9-]", "-", c)
+                pdir = projects_root / enc
+                if pdir.is_dir():
+                    try:
+                        for f in pdir.iterdir():
+                            if f.is_file() and f.suffix == ".jsonl" and not f.name.startswith("agent-"):
+                                candidates.append(f)
+                    except OSError:
+                        pass
+            if candidates:
+                candidates.sort(key=_safe_mtime, reverse=True)
+                return candidates[0]
+        return None
+
+    if norm_runner == "codex":
+        if pid > 0:
+            open_cands: list[tuple[bool, float, Path]] = []
+            for raw_p in _lsof_open_paths(pid, env=e):
+                if not raw_p.endswith(".jsonl"):
+                    continue
+                p = Path(raw_p)
+                if not p.is_file():
+                    continue
+                meta = _codex_session_meta(p)
+                if not meta:
+                    continue
+                if _is_codex_subagent(meta):
+                    continue
+                is_cli = meta.get("source") == "cli"
+                open_cands.append((is_cli, _safe_mtime(p), p))
+            if open_cands:
+                open_cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                return open_cands[0][2]
+        if cwds:
+            sessions_root = home / ".codex" / "sessions"
+            if sessions_root.is_dir():
+                try:
+                    files = [p for p in sessions_root.rglob("*.jsonl") if p.is_file()]
+                except OSError:
+                    files = []
+                files.sort(key=_safe_mtime, reverse=True)
+                for p in files[:100]:
+                    meta = _codex_session_meta(p)
+                    if not meta or _is_codex_subagent(meta):
+                        continue
+                    mcwd = str(meta.get("cwd") or "")
+                    if any(_same_dir(mcwd, c) for c in cwds):
+                        return p
+        return None
+
+    if norm_runner == "agy":
+        if pid > 0:
+            seen_dirs: set[str] = set()
+            agy_cands: list[Path] = []
+            for raw_p in _lsof_open_paths(pid, env=e):
+                m = re.match(r"^(.*?/brain/([^/]+))(?:/|$)", raw_p)
+                if not m:
+                    continue
+                conv_dir, conv_id = m.group(1), m.group(2)
+                if not conv_id or conv_id.startswith(".") or conv_dir in seen_dirs:
+                    continue
+                seen_dirs.add(conv_dir)
+                tfile = Path(conv_dir) / ".system_generated" / "logs" / "transcript.jsonl"
+                if tfile.is_file():
+                    agy_cands.append(tfile)
+            if agy_cands:
+                agy_cands.sort(key=_safe_mtime, reverse=True)
+                return agy_cands[0]
+        return None
+
+    if norm_runner == "pi":
+        if pid > 0:
+            pi_open = [
+                Path(raw_p)
+                for raw_p in _lsof_open_paths(pid, env=e)
+                if raw_p.endswith(".jsonl") and "/.pi/agent/sessions/" in raw_p and Path(raw_p).is_file()
+            ]
+            if pi_open:
+                pi_open.sort(key=_safe_mtime, reverse=True)
+                return pi_open[0]
+        if cwds:
+            sess_root = home / ".pi" / "agent" / "sessions"
+            if sess_root.is_dir():
+                pi_cands: list[Path] = []
+                for c in cwds:
+                    enc = f"--{c.lstrip('/').replace('/', '-')}--"
+                    sdir = sess_root / enc
+                    if sdir.is_dir():
+                        try:
+                            pi_cands.extend(f for f in sdir.iterdir() if f.is_file() and f.suffix == ".jsonl")
+                        except OSError:
+                            pass
+                pi_cands.sort(key=_safe_mtime, reverse=True)
+                for p in pi_cands:
+                    try:
+                        with p.open("r", encoding="utf-8", errors="replace") as fh:
+                            first = json.loads(fh.readline(65536))
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        continue
+                    if isinstance(first, dict) and first.get("type") == "session":
+                        fcwd = str(first.get("cwd") or "")
+                        if not fcwd or any(_same_dir(fcwd, c) for c in cwds):
+                            return p
+        return None
+
+    if norm_runner == "cursor":
+        if pid > 0:
+            cur_open = [
+                Path(raw_p)
+                for raw_p in _lsof_open_paths(pid, env=e)
+                if raw_p.endswith(".jsonl") and "/agent-transcripts/" in raw_p and Path(raw_p).is_file()
+            ]
+            if cur_open:
+                cur_open.sort(key=_safe_mtime, reverse=True)
+                return cur_open[0]
+        if cwds:
+            proj_root = home / ".cursor" / "projects"
+            if proj_root.is_dir():
+                cur_cands: list[Path] = []
+                for c in cwds:
+                    enc = re.sub(r"[^A-Za-z0-9-]", "-", c.lstrip("/"))
+                    tdir = proj_root / enc / "agent-transcripts"
+                    if tdir.is_dir():
+                        try:
+                            cur_cands.extend(p for p in tdir.glob("*/*.jsonl") if p.is_file())
+                        except OSError:
+                            pass
+                if cur_cands:
+                    cur_cands.sort(key=_safe_mtime, reverse=True)
+                    return cur_cands[0]
+        return None
+
+    return None
+
+
+def _extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _clean_claude_user_text(text: str) -> str:
+    cleaned = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"<local-command-caveat>.*?</local-command-caveat>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _clean_agy_user_text(text: str) -> str:
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, flags=re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _clean_cursor_user_text(text: str) -> str:
+    m = re.search(r"<user_query>\s*(.*?)\s*</user_query>", text, flags=re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<timestamp>.*?</timestamp>", "", text, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _recover_agy_full_content(compact_path: Path, needed_lines: set[int]) -> dict[int, str]:
+    full_path = compact_path.with_name("transcript_full.jsonl")
+    if not needed_lines or not full_path.is_file():
+        return {}
+    recovered: dict[int, str] = {}
+    max_needed = max(needed_lines)
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx > max_needed:
+                    break
+                if idx not in needed_lines:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("content"), str) and obj["content"].strip():
+                    recovered[idx] = obj["content"].strip()
+    except OSError:
+        return {}
+    return recovered
+
+
+def parse_transcript_turns(path: Path, runner: str, *, turns: int = 4) -> tuple[list[tuple[str, str]], int]:
+    """Parse recent human-readable (role, text) turns from a runner's JSONL transcript."""
+    norm_runner = normalize_transcript_runner(runner)
+    limit = max(1, int(turns))
+    if not norm_runner or not path.is_file():
+        return [], 0
+
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return [], 0
+
+    with fh:
+        if norm_runner == "claude":
+            all_turns: list[tuple[str, str]] = []
+            for line in fh:
+                if '"user"' not in line and '"assistant"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("isSidechain") or obj.get("isMeta"):
+                    continue
+                role = obj.get("type")
+                if role not in ("user", "assistant"):
+                    continue
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                txt = _extract_text_content(msg.get("content"))
+                if role == "user":
+                    txt = _clean_claude_user_text(txt)
+                if txt:
+                    all_turns.append((role, txt))
+            return all_turns[-limit:], len(all_turns)
+
+        if norm_runner == "codex":
+            primary: list[tuple[str, str]] = []
+            fallback: list[tuple[str, str]] = []
+            for line in fh:
+                if '"message"' not in line and '"user_message"' not in line and '"agent_message"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                otype = obj.get("type")
+                pl = obj.get("payload")
+                if not isinstance(pl, dict):
+                    continue
+                if otype == "response_item" and pl.get("type") == "message":
+                    role = pl.get("role")
+                    if role not in ("user", "assistant"):
+                        continue
+                    txt = _extract_text_content(pl.get("content"))
+                    if not txt:
+                        continue
+                    if role == "user" and any(txt.startswith(pref) for pref in _CODEX_SCAFFOLD_PREFIXES):
+                        continue
+                    primary.append((role, txt))
+                elif otype == "event_msg" and pl.get("type") in ("user_message", "agent_message"):
+                    role = "user" if pl.get("type") == "user_message" else "assistant"
+                    txt = str(pl.get("message") or "").strip()
+                    if txt:
+                        fallback.append((role, txt))
+            chosen = primary if primary else fallback
+            return chosen[-limit:], len(chosen)
+
+        if norm_runner == "agy":
+            agy_entries: list[tuple[int, str, str, bool]] = []
+            for idx, line in enumerate(fh):
+                if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                otype = obj.get("type")
+                if otype == "USER_INPUT":
+                    raw_c = str(obj.get("content") or "")
+                    txt = _clean_agy_user_text(raw_c)
+                    if txt:
+                        trunc = "content" in (obj.get("truncated_fields") or [])
+                        agy_entries.append((idx, "user", txt, trunc))
+                elif otype == "PLANNER_RESPONSE":
+                    raw_c = obj.get("content")
+                    if isinstance(raw_c, str) and raw_c.strip():
+                        trunc = "content" in (obj.get("truncated_fields") or [])
+                        agy_entries.append((idx, "assistant", raw_c.strip(), trunc))
+            total = len(agy_entries)
+            selected = agy_entries[-limit:]
+            needed_full = {idx for idx, _, _, trunc in selected if trunc}
+            full_map = _recover_agy_full_content(path, needed_full)
+            out_turns: list[tuple[str, str]] = []
+            for idx, role, txt, _ in selected:
+                full_txt = full_map.get(idx, txt)
+                if role == "user":
+                    full_txt = _clean_agy_user_text(full_txt)
+                out_turns.append((role, full_txt))
+            return out_turns, total
+
+        if norm_runner == "pi":
+            pi_turns: list[tuple[str, str]] = []
+            for line in fh:
+                if '"message"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "message":
+                    continue
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                if role not in ("user", "assistant"):
+                    continue
+                txt = _extract_text_content(msg.get("content"))
+                if txt:
+                    pi_turns.append((role, txt))
+            return pi_turns[-limit:], len(pi_turns)
+
+        if norm_runner == "cursor":
+            cur_turns: list[tuple[str, str]] = []
+            for line in fh:
+                if '"user"' not in line and '"assistant"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                role = obj.get("role")
+                if role not in ("user", "assistant"):
+                    continue
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                txt = _extract_text_content(msg.get("content"))
+                if role == "user":
+                    txt = _clean_cursor_user_text(txt)
+                if txt:
+                    cur_turns.append((role, txt))
+            return cur_turns[-limit:], len(cur_turns)
+
+    return [], 0
+
+
+def _truncate_turn_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars < 6:
+        return text[:max_chars]
+    head_len = max(1, max_chars // 3)
+    tail_len = max(1, max_chars - head_len)
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text[:max_chars]
+    return f"{text[:head_len].rstrip()}\n... [omitted {omitted} chars] ...\n{text[-tail_len:].lstrip()}"
+
+
+def read_target_transcript(
+    *,
+    runner: str,
+    pid: int = 0,
+    cwd_hints: list[str] | None = None,
+    turns: int = 4,
+    max_chars: int = 4000,
+    env: dict[str, str] | None = None,
+) -> tuple[str | None, str]:
+    """Return formatted recent transcript turns or (None, reason) for screen fallback."""
+    norm_runner = normalize_transcript_runner(runner)
+    if not norm_runner:
+        return None, f"unsupported runner '{runner or 'unknown'}'"
+    path = resolve_transcript_path(runner=norm_runner, pid=pid, cwd_hints=cwd_hints, env=env)
+    if path is None:
+        return None, f"no transcript file found for {norm_runner}"
+    selected, total = parse_transcript_turns(path, norm_runner, turns=turns)
+    if not selected:
+        return None, f"no conversation turns parsed from {path.name}"
+    header = f"[transcript runner={norm_runner} file={path.name} showing={len(selected)}/{total} turns]"
+    blocks = [header]
+    for role, txt in selected:
+        blocks.append(f"\n--- [{role}] ---\n{_truncate_turn_text(txt, max_chars)}")
+    return "\n".join(blocks) + "\n", ""
 
 
 def get_backend(host: str = "auto", env: dict[str, str] | None = None) -> HerdrBackend | RexBackend:
