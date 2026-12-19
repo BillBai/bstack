@@ -78,3 +78,42 @@ Productize a side-by-side pair-programming mode across both **Rex** and **Herdr*
   tab_id)` (immune to 32-char truncation) or name/tab fallback, renders a compact
   `+pair:<runner>` (or alert `+pair!<runner>`) badge + inspector line on the main card, and
   groups same-tab `pair-*` sessions beneath their parent in Chief View 2.
+
+### P6. Dual-channel transcript + screen reads (`bstack-host read --mode transcript`)
+- Terminal screen capture misses latest turns when full-screen TUIs (such as Claude Code)
+  are scrolled up (`N new message(s) (click) ↓`), and stripping ANSI makes dim ghost-text
+  prompt suggestions indistinguishable from typed input.
+- `bstack-host read <target> --mode transcript [--turns N] [--max-chars M] [--cwd <dir>]`
+  resolves the live runner's local JSONL transcript (`claude`, `codex`, `agy`, `pi`,
+  `cursor`) fail-closed: Tier 1 exact host session ref (Herdr `agent_session`), Tier 2 exact
+  process PID match bound to the runner's own process record (Claude
+  `~/.claude/sessions/<pid>.json`; Codex/AGY/Pi/Cursor open files via `lsof`, filtering out
+  Codex `subagent` rollouts and Claude `isSidechain` records), and Tier 3 unambiguous CWD
+  match (only when 1 verified candidate exists; AGY never guesses from CWD). Known missing
+  session IDs and ambiguous multi-session directories fall back cleanly to labeled screen
+  capture rather than attributing another session's conversation.
+- Output keeps bounded $O(\text{turns})$ memory, verifies `step_index` + record type when
+  recovering truncated AGY entries from `transcript_full.jsonl`, reconciles mixed Codex
+  `response_item` + `event_msg` logs, enforces exact `--max-chars` length budgets including
+  omission markers, sanitizes lone UTF-16 surrogates, and keeps `--lines 30` screen capture
+  as the side channel for trust/approval modals (`blocked`) and live `working` progress.
+
+### P7. Event-triggered one-shot auto-watch, opt-in continuous follow, and safe relay
+- **Default one-shot auto-watch (capability-gated):** starts at most one non-blocking
+  background `bstack-host wait <anchor> --until settled --settle-debounce 15` only when both
+  the companion harness supports background completion notifications (`agy`, `claude`) and
+  the main pane reports live agent states (`idle`/`working`/`done`/`blocked`) — triggered on
+  Turn 1 when still `working` (re-checking state before exit), right after a confirmed relay,
+  or on explicit owner ask. Wakes in `0s` on `blocked` (and `error`/`exited` on Rex; Herdr
+  uses its supported `working`/`blocked` status set and propagates non-timeout wait errors).
+- **Opt-in continuous follow & incident-once discipline:** owners can enable recurring
+  `bstack-host wait <anchor> --until working-then-settled --settle-debounce 45` (restored
+  after relays) and toggle back to default one-shot mode anytime. On `blocked`/`error`, the
+  companion alerts **once** and suspends re-arming until cleared; on `exited` or wait command
+  failure, it alerts once and stops permanently.
+- **Safe relay (`--if-settled`) & active translation:** ordinary relays ("发过去" for the
+  last unambiguous draft) use `bstack-host send --if-settled` (refusing if the pane resumed
+  `working` before text or before Enter, and requiring `status=sent` + `submitted=true`
+  before confirming/watching), while explicit interruptions omit `--if-settled`. Wakeups with
+  no actionable change emit a single short line; English drift in the main pane is actively
+  translated into the owner's configured language.

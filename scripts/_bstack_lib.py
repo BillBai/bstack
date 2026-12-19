@@ -17,9 +17,10 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 SUPPORTED_RUNNERS = ("claude", "codex", "agy", "cursor", "pi")
 TAB_TYPES = ("ctrl", "work", "rev", "crew", "drive", "pair")
@@ -2402,6 +2403,37 @@ class HerdrBackend:
             pass
         return ""
 
+    _HERDR_WAIT_TIMEOUT_RE = re.compile(
+        r"\b(timed\s+out|wait\s+timeout|wait_timeout|deadline\s+exceeded)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_herdr_wait_timeout(cls, res: subprocess.CompletedProcess[str]) -> bool:
+        """Recognize only genuine Herdr wait-expiry responses (never arbitrary command failures)."""
+        if res.returncode == 2:
+            return False
+        for stream in (res.stdout, res.stderr):
+            raw = (stream or "").strip()
+            if not raw or not raw.startswith("{"):
+                continue
+            try:
+                obj = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+                code = str(obj["error"].get("code") or "").strip().lower()
+                msg = str(obj["error"].get("message") or "").strip()
+                if code in ("timeout", "wait_timeout", "timed_out", "deadline_exceeded"):
+                    return True
+                if code:
+                    return False
+                return bool(cls._HERDR_WAIT_TIMEOUT_RE.search(msg))
+        detail = (res.stderr or res.stdout or "").strip()
+        if not detail:
+            return False
+        return bool(cls._HERDR_WAIT_TIMEOUT_RE.search(detail))
+
     def _wait_after_submit(
         self,
         *,
@@ -2447,12 +2479,14 @@ class HerdrBackend:
                 if st in ("idle", "done", "blocked"):
                     return st
             detail = (w_res.stderr or w_res.stdout).strip()
-            raise BstackError(
-                f"Timed out waiting for Herdr agent '{target}' to start working after submission: {detail}"
-            )
+            if self._is_herdr_wait_timeout(w_res):
+                raise BstackError(
+                    f"Timed out waiting for Herdr agent '{target}' to start working after submission: {detail}"
+                )
+            raise BstackError(f"Herdr wait failed for '{target}' ({w_res.returncode}): {detail}")
         w_st = self._parse_status(w_res.stdout)
-        if w_st == "blocked":
-            return "blocked"
+        if w_st in IMMEDIATE_SETTLED_STATES:
+            return w_st
         if w_st == "working":
             res2 = self.wait(target=target, until="settled", timeout_ms=_rem_ms())
             st2 = str(res2.get("state") or "")
@@ -2477,17 +2511,36 @@ class HerdrBackend:
         runner: str = "",
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
         require_idle: bool = False,
+        require_settled: bool = False,
     ) -> dict[str, Any]:
         del workspace_id, runner
         self.ensure_available()
-        if require_idle:
+        if require_idle or require_settled:
             cur_res = _run([self.bin, "agent", "get", target], check=False)
             if cur_res.returncode == 0 and cur_res.stdout.strip():
                 cur_st = self._parse_status(cur_res.stdout)
-                if cur_st in ("working", "done", "error", "exited"):
+                if require_settled:
+                    if cur_st == "blocked":
+                        return {
+                            "host": "herdr",
+                            "target": target,
+                            "status": "blocked",
+                            "state": "blocked",
+                            "submitted": False,
+                        }
+                    if cur_st not in ("idle", "done"):
+                        raise BstackError(
+                            f"Refusing to send to Herdr agent '{target}': expected idle/done state, observed '{cur_st or 'unknown'}'."
+                        )
+                elif cur_st in ("working", "done", "error", "exited"):
                     raise BstackError(
                         f"Refusing to send to Herdr agent '{target}': state changed to '{cur_st}' before send."
                     )
+            elif require_settled:
+                detail = (cur_res.stderr or cur_res.stdout).strip()
+                raise BstackError(
+                    f"Refusing to send to Herdr agent '{target}': could not verify settled state ({detail or cur_res.returncode})."
+                )
         initial_report_sig = self._report_sig(report_file)
         split_submit_wait = bool(wait and on_submitted is not None)
         deadline = (time.monotonic() + timeout_ms / 1000.0) if (split_submit_wait and timeout_ms is not None) else None
@@ -2542,7 +2595,16 @@ class HerdrBackend:
 
         deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         if until == "working-then-settled":
-            _run([self.bin, "agent", "wait", target, "--until", "working", *_timeout_args(deadline)])
+            w_res = _run(
+                [
+                    self.bin, "agent", "wait", target,
+                    "--until", "working", "--until", "blocked",
+                    *_timeout_args(deadline),
+                ]
+            )
+            w_state = self._parse_status(w_res.stdout)
+            if w_state in IMMEDIATE_SETTLED_STATES:
+                return {"host": "herdr", "target": target, "state": w_state}
             res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
         elif until == "settled":
             res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
@@ -2560,14 +2622,12 @@ class HerdrBackend:
                     if rem_ms <= 0:
                         break
                     deb_ms = min(deb_ms, rem_ms)
-                rework = _run(
-                    [
-                        self.bin, "agent", "wait", target,
-                        "--until", "working", "--until", "blocked",
-                        "--timeout", str(deb_ms),
-                    ],
-                    check=False,
-                )
+                deb_cmd = [
+                    self.bin, "agent", "wait", target,
+                    "--until", "working", "--until", "blocked",
+                    "--timeout", str(deb_ms),
+                ]
+                rework = _run(deb_cmd, check=False)
                 if rework.returncode == 0:
                     w_state = self._parse_status(rework.stdout)
                     if w_state in IMMEDIATE_SETTLED_STATES:
@@ -2576,8 +2636,16 @@ class HerdrBackend:
                     res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
                     state = self._parse_status(res.stdout) or "settled"
                     continue
+                if not self._is_herdr_wait_timeout(rework):
+                    detail = (rework.stderr or rework.stdout).strip()
+                    raise BstackError(f"Command failed ({rework.returncode}): {shlex.join(deb_cmd)}\n{detail}")
                 cur_res = _run([self.bin, "agent", "get", target], check=False)
-                cur_st = self._parse_status(cur_res.stdout) if cur_res.returncode == 0 else ""
+                if cur_res.returncode != 0:
+                    detail = (cur_res.stderr or cur_res.stdout).strip()
+                    raise BstackError(
+                        f"Failed to verify Herdr agent '{target}' status after debounce ({cur_res.returncode}): {detail}"
+                    )
+                cur_st = self._parse_status(cur_res.stdout)
                 if cur_st == "working":
                     res = _run([self.bin, "agent", "wait", target, *_timeout_args(deadline)])
                     state = self._parse_status(res.stdout) or "settled"
@@ -2588,9 +2656,7 @@ class HerdrBackend:
 
         return {"host": "herdr", "target": target, "state": state}
 
-    def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
-        del workspace_id
-        self.ensure_available()
+    def _herdr_read_screen(self, target: str, *, mode: str = "recent", lines: int = 40) -> str:
         if mode == "visible":
             return _run([self.bin, "agent", "read", target, "--source", "visible"]).stdout
         res = _run(
@@ -2601,6 +2667,130 @@ class HerdrBackend:
             return res.stdout
         return _run([self.bin, "agent", "read", target, "--source", "visible"]).stdout
 
+    @staticmethod
+    def _extract_herdr_agent_identity(
+        agent: dict[str, Any],
+    ) -> tuple[str, int, str, tuple[str, str] | None]:
+        """Extract (runner, pid, cwd, session_ref) from a Herdr AgentInfo record."""
+        sref_raw = agent.get("agent_session")
+        sref_agent = ""
+        session_ref: tuple[str, str] | None = None
+        if isinstance(sref_raw, dict):
+            sk = str(sref_raw.get("kind") or "").strip().lower()
+            sv = str(sref_raw.get("value") or "").strip()
+            sref_agent = str(sref_raw.get("agent") or "").strip()
+            if sk in ("id", "path") and sv:
+                session_ref = (sk, sv)
+        runner = ""
+        for r_cand in (
+            agent.get("agent"),
+            agent.get("display_agent"),
+            agent.get("kind"),
+            agent.get("agent_kind"),
+            agent.get("runner"),
+            sref_agent,
+        ):
+            runner = normalize_transcript_runner(str(r_cand or ""))
+            if runner:
+                break
+        agent_cwd = str(agent.get("cwd") or agent.get("working_dir") or "").strip()
+        try:
+            pid = int(agent.get("pid") or 0)
+            if pid < 0:
+                pid = 0
+        except (TypeError, ValueError):
+            pid = 0
+        return runner, pid, agent_cwd, session_ref
+
+    def _try_raw_herdr_agents(self) -> list[dict[str, Any]] | None:
+        try:
+            res = _run([self.bin, "agent", "list"], check=False, timeout_s=5.0)
+        except (BstackError, OSError):
+            return None
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            data = json.loads(res.stdout)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        res_obj = data.get("result")
+        raw = res_obj.get("agents") if isinstance(res_obj, dict) else None
+        if raw is None:
+            raw = data.get("agents")
+        if not isinstance(raw, list):
+            return None
+        return [a for a in raw if isinstance(a, dict)]
+
+    def read(
+        self,
+        *,
+        target: str,
+        mode: str = "recent",
+        lines: int = 40,
+        workspace_id: str = "",
+        turns: int = 4,
+        max_chars: int = 4000,
+        cwd: str = "",
+    ) -> str:
+        self.ensure_available()
+        if mode == "transcript":
+            runner = ""
+            pid = 0
+            agent_cwd = ""
+            session_ref: tuple[str, str] | None = None
+            got_agent = False
+            try:
+                get_res = _run([self.bin, "agent", "get", target], check=False, timeout_s=5.0)
+            except (BstackError, OSError):
+                get_res = None
+            if get_res is not None and get_res.returncode == 0 and get_res.stdout.strip():
+                try:
+                    data = json.loads(get_res.stdout)
+                except (json.JSONDecodeError, ValueError):
+                    data = None
+                if isinstance(data, dict):
+                    res_obj = data.get("result")
+                    if isinstance(res_obj, dict):
+                        agent = res_obj.get("agent") if isinstance(res_obj.get("agent"), dict) else res_obj
+                    else:
+                        agent = {}
+                    if isinstance(agent, dict) and agent:
+                        runner, pid, agent_cwd, session_ref = self._extract_herdr_agent_identity(agent)
+                        got_agent = bool(runner or session_ref)
+            if not got_agent:
+                ws_scope = workspace_id or self.env.get("HERDR_WORKSPACE_ID", "")
+                raw_agents = self._try_raw_herdr_agents()
+                matches: list[dict[str, Any]] = []
+                for a in raw_agents or []:
+                    aws = str(a.get("workspace_id") or "")
+                    if ws_scope and aws and aws != ws_scope:
+                        continue
+                    if target in (
+                        str(a.get("name") or ""),
+                        str(a.get("agent_name") or ""),
+                        str(a.get("pane_id") or ""),
+                    ):
+                        matches.append(a)
+                if len(matches) == 1:
+                    runner, pid, agent_cwd, session_ref = self._extract_herdr_agent_identity(matches[0])
+            cwd_hints = [c for c in (agent_cwd, cwd) if c]
+            text, reason = read_target_transcript(
+                runner=runner,
+                pid=pid,
+                cwd_hints=cwd_hints,
+                session_ref=session_ref,
+                turns=turns,
+                max_chars=max_chars,
+                env=self.env,
+            )
+            if text is not None:
+                return text
+            screen = _sanitize_utf8_text(self._herdr_read_screen(target, mode="recent", lines=lines))
+            return f"[transcript unavailable ({reason}); falling back to screen tail]\n{screen}"
+        return self._herdr_read_screen(target, mode=mode, lines=lines)
+
     def _try_list_sessions(
         self,
         workspace_id: str = "",
@@ -2608,17 +2798,8 @@ class HerdrBackend:
         *,
         include_tab_labels: bool = True,
     ) -> list[dict[str, str]] | None:
-        res = _run([self.bin, "agent", "list"], check=False, timeout_s=5.0)
-        if res.returncode != 0 or not res.stdout.strip():
-            return None
-        try:
-            data = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            return None
-        raw = (data.get("result") or {}).get("agents")
+        raw = self._try_raw_herdr_agents()
         if raw is None:
-            raw = data.get("agents") if isinstance(data, dict) else None
-        if not isinstance(raw, list):
             return None
         ws_filter = "" if all_workspaces else (workspace_id or self.env.get("HERDR_WORKSPACE_ID", ""))
         tmap = self._herdr_tab_label_map(workspace_id=ws_filter) if include_tab_labels else None
@@ -3708,10 +3889,13 @@ class RexBackend:
         *,
         autostart: bool = True,
         timeout_s: float | None = None,
+        check: bool = False,
     ) -> str:
-        _, out, _ = self._capture_text_checked(
+        ok, out, err = self._capture_text_checked(
             block_id, session_id, autostart=autostart, timeout_s=timeout_s
         )
+        if check and not ok:
+            raise BstackError(f"Rex capture failed for '{block_id}': {err}")
         return out
 
     def _capture_dialog_tail_checked(
@@ -3738,10 +3922,13 @@ class RexBackend:
         *,
         autostart: bool = True,
         timeout_s: float | None = None,
+        check: bool = False,
     ) -> str:
-        _, tail, _ = self._capture_dialog_tail_checked(
+        ok, tail, err = self._capture_dialog_tail_checked(
             block_id, session_id, lines=lines, autostart=autostart, timeout_s=timeout_s
         )
+        if check and not ok:
+            raise BstackError(f"Rex capture failed for '{block_id}': {err}")
         return tail
 
     def _iter_window_blocks(self, win: dict[str, Any]) -> list[dict[str, Any]]:
@@ -4065,28 +4252,48 @@ class RexBackend:
                     raise BstackError(f"Rex pane/agent '{name}' already exists in this session.")
 
     def _send_line_with_status(
-        self, block_id: str, text: str, session_id: str = ""
-    ) -> tuple[bool, dict[str, Any] | None]:
-        """Send text and Enter unless blocked or screen cannot be verified; also return pre-Enter program_status."""
+        self,
+        block_id: str,
+        text: str,
+        session_id: str = "",
+        *,
+        require_settled: bool = False,
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        """Send text and Enter unless blocked, capture fails, or resumed work intervenes; return (result, pre_enter_ps, detail)."""
         s_args = self._session_arg(session_id)
         _run([self.bin, "send", *s_args, "-b", block_id, "--", text])
         if self.send_delay_s > 0:
             time.sleep(self.send_delay_s)
         blk_state, blk_detail, pre_enter_ps = self._is_blocked_with_status(block_id, session_id)
         if blk_state == "blocked":
-            return False, pre_enter_ps
+            return "blocked", pre_enter_ps, blk_detail
         if blk_state == "unverified":
-            raise BstackError(
-                f"Cannot verify approval screen for Rex block '{block_id}' before sending Enter "
-                f"(text pasted, Enter withheld): {blk_detail}"
-            )
+            return "capture_failed", pre_enter_ps, blk_detail
+        if require_settled:
+            cur_ps = self._block_program_status(block_id, session_id)
+            cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
+            if cur_ps is not None:
+                pre_enter_ps = cur_ps
+            if cur_st == "blocked":
+                return "blocked", pre_enter_ps, "program_status=blocked"
+            if cur_st not in ("idle", "done"):
+                return f"busy:{cur_st or 'none'}", pre_enter_ps, ""
         _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
-        return True, pre_enter_ps
+        return "sent", pre_enter_ps, ""
 
-    def _send_line(self, block_id: str, text: str, session_id: str = "") -> bool:
-        """Send text and Enter unless a trust/approval dialog appears or screen cannot be verified before Enter."""
-        sent, _ = self._send_line_with_status(block_id, text, session_id)
-        return sent
+    def _send_line(
+        self,
+        block_id: str,
+        text: str,
+        session_id: str = "",
+        *,
+        require_settled: bool = False,
+    ) -> str:
+        """Send text and Enter unless a trust/approval dialog, capture error, or resumed work intervenes before Enter."""
+        line_res, _, _ = self._send_line_with_status(
+            block_id, text, session_id, require_settled=require_settled
+        )
+        return line_res
 
     def _parse_block_event(self, ev: dict[str, Any], block_id: str) -> tuple[str, dict[str, Any]] | None:
         inner = (ev.get("payload") or {}).get("event") or {}
@@ -5604,17 +5811,17 @@ class RexBackend:
                     })
         return items
 
-    def _has_trust_dialog(self, block_id: str, session_id: str = "") -> bool:
-        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id)))
+    def _has_trust_dialog(self, block_id: str, session_id: str = "", *, check: bool = False) -> bool:
+        return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id, check=check)))
 
     def _is_blocked_with_status(
         self, block_id: str, session_id: str = ""
     ) -> tuple[str, str, dict[str, Any] | None]:
-        """Return (state, detail, ps_record) where state is 'blocked', 'clear', or 'unverified'."""
+        """Return (state, detail, ps_record) sampling program_status right after capture (minimizing pre-Enter window)."""
+        ok, tail, err = self._capture_dialog_tail_checked(block_id, session_id)
         ps = self._block_program_status(block_id, session_id)
         if ps and str(ps.get("state") or "") == "blocked":
             return "blocked", "program_status=blocked", ps
-        ok, tail, err = self._capture_dialog_tail_checked(block_id, session_id)
         if not ok:
             return "unverified", err or "rex capture failed", ps
         if TRUST_DIALOG_RE.search(tail):
@@ -5626,8 +5833,10 @@ class RexBackend:
         st, detail, _ = self._is_blocked_with_status(block_id, session_id)
         return st, detail
 
-    def _is_blocked(self, block_id: str, session_id: str = "") -> bool:
-        st, _ = self._is_blocked_checked(block_id, session_id)
+    def _is_blocked(self, block_id: str, session_id: str = "", *, check_capture: bool = False) -> bool:
+        st, detail = self._is_blocked_checked(block_id, session_id)
+        if check_capture and st == "unverified":
+            raise BstackError(f"Rex capture failed for '{block_id}': {detail}")
         return st == "blocked"
 
     def _send_to_block(
@@ -5642,6 +5851,7 @@ class RexBackend:
         runner: str = "",
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
         require_idle: bool = False,
+        require_settled: bool = False,
     ) -> dict[str, Any]:
         blk_state, blk_detail = self._is_blocked_checked(block_id, session_id)
         if blk_state == "blocked":
@@ -5661,14 +5871,33 @@ class RexBackend:
             )
 
         if not wait:
-            if require_idle:
+            if require_idle or require_settled:
                 cur_ps = self._block_program_status(block_id, session_id)
                 cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
-                if cur_st != "idle":
+                if require_settled:
+                    if cur_st == "blocked":
+                        return {
+                            "host": "rex",
+                            "target": block_id,
+                            "status": "blocked",
+                            "state": "blocked",
+                            "submitted": False,
+                            "delivery_stage": "before_paste",
+                            "draft_pasted": False,
+                            "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
+                        }
+                    if cur_st not in ("idle", "done"):
+                        raise BstackError(
+                            f"Refusing to send to Rex block '{block_id}': expected idle/done state, observed '{cur_st or 'none'}'."
+                        )
+                elif cur_st != "idle":
                     raise BstackError(
                         f"Refusing to send to Rex block '{block_id}': expected idle state, observed '{cur_st or 'none'}'."
                     )
-            if not self._send_line(block_id, text, session_id):
+            line_res, _, line_detail = self._send_line_with_status(
+                block_id, text, session_id, require_settled=require_settled
+            )
+            if line_res == "blocked":
                 return {
                     "host": "rex",
                     "target": block_id,
@@ -5677,11 +5906,38 @@ class RexBackend:
                     "submitted": False,
                     "delivery_stage": "pasted_before_enter",
                     "draft_pasted": True,
+                    "text_typed": True,
                     "note": (
                         "Target pane became blocked after pasting text and before Enter "
                         "(draft_pasted=true, submitted=false); approve the dialog directly in Rex."
                     ),
                 }
+            if line_res == "capture_failed":
+                if require_settled:
+                    return {
+                        "host": "rex",
+                        "target": block_id,
+                        "status": "error",
+                        "state": "capture_failed",
+                        "submitted": False,
+                        "delivery_stage": "pasted_before_enter",
+                        "draft_pasted": True,
+                        "text_typed": True,
+                        "note": (
+                            "Dialog check failed before Enter (text may already be in the input box); "
+                            "inspect the pane before retrying."
+                        ),
+                    }
+                raise BstackError(
+                    f"Cannot verify approval screen for Rex block '{block_id}' before sending Enter "
+                    f"(text pasted, Enter withheld): {line_detail}"
+                )
+            if line_res.startswith("busy:"):
+                obs = line_res.split(":", 1)[1]
+                raise BstackError(
+                    f"Refusing to press Enter in Rex block '{block_id}': state changed to '{obs}' after typing text; "
+                    "inspect any partial draft in the pane before retrying."
+                )
             if on_submitted is not None:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
             return {"host": "rex", "target": block_id, "status": "sent", "submitted": True, "delivery_stage": "after_submit", "draft_pasted": False}
@@ -5697,7 +5953,7 @@ class RexBackend:
                 except OSError:
                     pass
 
-        # Subscribe FIRST, then re-verify not blocked (and still idle when require_idle) before sending
+        # Subscribe FIRST, then re-verify not blocked (and still idle/settled when required) before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
             before_ps = self._block_program_status(block_id, session_id)
@@ -5729,13 +5985,19 @@ class RexBackend:
                     "draft_pasted": False,
                     "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
                 }
+            if require_settled and before_st not in ("idle", "done"):
+                raise BstackError(
+                    f"Refusing to send to Rex block '{block_id}': expected idle/done state before send, observed '{before_st or 'none'}'."
+                )
             if require_idle and before_st != "idle":
                 raise BstackError(
                     f"Refusing to send to Rex block '{block_id}': expected idle state before send, observed '{before_st or 'none'}'."
                 )
             before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
-            sent_ok, pre_enter_ps = self._send_line_with_status(block_id, text, session_id)
-            if not sent_ok:
+            line_res, pre_enter_ps, line_detail = self._send_line_with_status(
+                block_id, text, session_id, require_settled=require_settled
+            )
+            if line_res == "blocked":
                 return {
                     "host": "rex",
                     "target": block_id,
@@ -5744,11 +6006,38 @@ class RexBackend:
                     "submitted": False,
                     "delivery_stage": "pasted_before_enter",
                     "draft_pasted": True,
+                    "text_typed": True,
                     "note": (
                         "Target pane became blocked after pasting text and before Enter "
                         "(draft_pasted=true, submitted=false); approve the dialog directly in Rex."
                     ),
                 }
+            if line_res == "capture_failed":
+                if require_settled:
+                    return {
+                        "host": "rex",
+                        "target": block_id,
+                        "status": "error",
+                        "state": "capture_failed",
+                        "submitted": False,
+                        "delivery_stage": "pasted_before_enter",
+                        "draft_pasted": True,
+                        "text_typed": True,
+                        "note": (
+                            "Dialog check failed before Enter (text may already be in the input box); "
+                            "inspect the pane before retrying."
+                        ),
+                    }
+                raise BstackError(
+                    f"Cannot verify approval screen for Rex block '{block_id}' before sending Enter "
+                    f"(text pasted, Enter withheld): {line_detail}"
+                )
+            if line_res.startswith("busy:"):
+                obs = line_res.split(":", 1)[1]
+                raise BstackError(
+                    f"Refusing to press Enter in Rex block '{block_id}': state changed to '{obs}' after typing text; "
+                    "inspect any partial draft in the pane before retrying."
+                )
             if on_submitted is not None:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
             ignore_updated_ats: set[str] = set()
@@ -5796,6 +6085,7 @@ class RexBackend:
         runner: str = "",
         on_submitted: Callable[[dict[str, Any]], None] | None = None,
         require_idle: bool = False,
+        require_settled: bool = False,
     ) -> dict[str, Any]:
         self.ensure_available()
         resolved = self._resolve_target(target, workspace_id)
@@ -5809,6 +6099,7 @@ class RexBackend:
             runner=runner,
             on_submitted=on_submitted,
             require_idle=require_idle,
+            require_settled=require_settled,
         )
 
     def wait(
@@ -5962,7 +6253,7 @@ class RexBackend:
                         phase = "settled"
                     elif until == "working-then-settled" and cur_state in IMMEDIATE_SETTLED_STATES:
                         return {"host": "rex", "target": block_id, "state": cur_state}
-                elif phase == "settled" and cur_state in SETTLED_STATES and until != "working-then-settled":
+                elif phase == "settled" and (cur_state in SETTLED_STATES or cur_state in IMMEDIATE_SETTLED_STATES) and until != "working-then-settled":
                     act, eff_st = _classify_settled_idle(cur_state, cur_upd, source="snapshot")
                     if act == "override":
                         return {"host": "rex", "target": block_id, "state": eff_st}
@@ -6008,7 +6299,7 @@ class RexBackend:
                         pending_settled_since = None
                         last_osc_state = "working"
                     else:
-                        final_st = cur_st if cur_st in SETTLED_STATES else pending_settled_state
+                        final_st = cur_st if (cur_st in SETTLED_STATES or cur_st in IMMEDIATE_SETTLED_STATES) else pending_settled_state
                         if final_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
                             return {"host": "rex", "target": block_id, "state": "blocked"}
                         return {"host": "rex", "target": block_id, "state": final_st}
@@ -6064,7 +6355,7 @@ class RexBackend:
                                     saw_working_snap_upd = upd
                                 pending_settled_state = None
                                 pending_settled_since = None
-                            elif st in SETTLED_STATES:
+                            elif st in SETTLED_STATES or st in IMMEDIATE_SETTLED_STATES:
                                 act, eff_st = _classify_settled_idle(st, upd, source="event")
                                 if act == "ignore":
                                     continue
@@ -6133,7 +6424,7 @@ class RexBackend:
                     if is_fresh:
                         if phase == "working" and until == "working-then-settled" and cur_st in IMMEDIATE_SETTLED_STATES:
                             return {"host": "rex", "target": block_id, "state": cur_st}
-                        if phase == "settled" and cur_st in SETTLED_STATES:
+                        if phase == "settled" and (cur_st in SETTLED_STATES or cur_st in IMMEDIATE_SETTLED_STATES):
                             act, eff_st = _classify_settled_idle(cur_st, cur_upd, source="eof")
                             if act in ("accept", "override"):
                                 if eff_st in ("idle", "done") and self._has_trust_dialog(block_id, session_id):
@@ -6221,15 +6512,95 @@ class RexBackend:
                         last_report_sig = sig
                         report_stable_since = time.monotonic()
 
-    def read(self, *, target: str, mode: str = "recent", lines: int = 40, workspace_id: str = "") -> str:
-        del mode
-        self.ensure_available()
-        resolved = self._resolve_target(target, workspace_id)
-        out = self._capture_text(resolved["block_id"], resolved["session_id"])
+    def _rex_read_screen(self, block_id: str, session_id: str, *, lines: int = 40) -> str:
+        out = self._capture_text(block_id, session_id, check=True)
         all_lines = out.splitlines()
         if lines > 0 and len(all_lines) > lines:
             return "\n".join(all_lines[-lines:]) + "\n"
         return out
+
+    @staticmethod
+    def _extract_rex_proc_identity(
+        proc: dict[str, Any],
+        ps: dict[str, Any] | None,
+    ) -> tuple[str, int, str]:
+        """Bind runner, PID, and CWD from the same process record (preferring runner child over transient fg tool)."""
+        def _rec_runner(rec: dict[str, Any]) -> str:
+            for cand in (rec.get("name"), rec.get("argv0"), rec.get("path")):
+                norm = normalize_transcript_runner(str(cand or ""))
+                if norm:
+                    return norm
+            return ""
+
+        def _rec_pid(rec: dict[str, Any]) -> int:
+            try:
+                val = int(rec.get("pid") or 0)
+                return val if val > 0 else 0
+            except (TypeError, ValueError):
+                return 0
+
+        child = proc.get("child") if isinstance(proc.get("child"), dict) else {}
+        fg = proc.get("foreground") if isinstance(proc.get("foreground"), dict) else {}
+
+        for rec in (child, fg):
+            r = _rec_runner(rec)
+            if r:
+                return r, _rec_pid(rec), str(rec.get("cwd") or "").strip()
+
+        if isinstance(ps, dict):
+            for cand in (ps.get("effective_app"), ps.get("app")):
+                r = normalize_transcript_runner(str(cand or ""))
+                if r:
+                    return r, 0, str(fg.get("cwd") or child.get("cwd") or "").strip()
+
+        return "", 0, str(fg.get("cwd") or child.get("cwd") or "").strip()
+
+    def read(
+        self,
+        *,
+        target: str,
+        mode: str = "recent",
+        lines: int = 40,
+        workspace_id: str = "",
+        turns: int = 4,
+        max_chars: int = 4000,
+        cwd: str = "",
+    ) -> str:
+        self.ensure_available()
+        resolved = self._resolve_target(target, workspace_id)
+        blk_id = resolved["block_id"]
+        sid = resolved["session_id"]
+        if mode == "transcript":
+            try:
+                proc = self._block_process(blk_id, sid)
+            except (BstackError, OSError):
+                proc = {}
+            ps: dict[str, Any] | None = None
+            runner, pid, live_cwd = self._extract_rex_proc_identity(proc, None)
+            if not runner:
+                try:
+                    ps = self._block_program_status(blk_id, sid)
+                except (BstackError, OSError):
+                    ps = None
+                runner, pid, live_cwd = self._extract_rex_proc_identity(proc, ps)
+            cwd_hints: list[str] = []
+            for raw_cwd in (live_cwd, cwd):
+                val = str(raw_cwd or "").strip()
+                if val and val not in cwd_hints:
+                    cwd_hints.append(val)
+            text, reason = read_target_transcript(
+                runner=runner,
+                pid=pid,
+                cwd_hints=cwd_hints,
+                turns=turns,
+                max_chars=max_chars,
+                env=self.env,
+            )
+            if text is not None:
+                return text
+            screen = _sanitize_utf8_text(self._rex_read_screen(blk_id, sid, lines=lines))
+            return f"[transcript unavailable ({reason}); falling back to screen tail]\n{screen}"
+        return self._rex_read_screen(blk_id, sid, lines=lines)
 
     def close(
         self,
@@ -7159,6 +7530,867 @@ class RexBackend:
             "workspace_id": sid,
             "placement": placement,
         }
+
+
+_TRANSCRIPT_RUNNER_ALIASES = {
+    "claude": "claude",
+    "claude-code": "claude",
+    "codex": "codex",
+    "agy": "agy",
+    "antigravity": "agy",
+    "antigravity-cli": "agy",
+    "pi": "pi",
+    "cursor": "cursor",
+    "cursor-agent": "cursor",
+    "agent": "cursor",
+}
+
+_CODEX_SCAFFOLD_PREFIXES = (
+    "<environment_context>",
+    "<permissions instructions>",
+    "<INSTRUCTIONS>",
+    "<collaboration_mode>",
+    "<turn_aborted>",
+    "<user_instructions>",
+)
+
+_CODEX_SCAN_LIMIT = 500
+_META_LINE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _sanitize_utf8_text(text: str) -> str:
+    """Replace lone UTF-16 surrogates so stdout writing never fails with UnicodeEncodeError."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def normalize_transcript_runner(raw: str) -> str:
+    """Normalize a host/process runner token or executable path to a supported runner key."""
+    token = raw.strip()
+    if not token:
+        return ""
+    base = Path(token).name.lower()
+    if base in _TRANSCRIPT_RUNNER_ALIASES:
+        return _TRANSCRIPT_RUNNER_ALIASES[base]
+    low = token.lower()
+    if low in _TRANSCRIPT_RUNNER_ALIASES:
+        return _TRANSCRIPT_RUNNER_ALIASES[low]
+    return ""
+
+
+def _lsof_open_paths(pid: int, env: dict[str, str] | None = None) -> list[str]:
+    if pid <= 0:
+        return []
+    e = os.environ if env is None else env
+    lsof_bin = e.get("BSTACK_LSOF_BIN") or "lsof"
+    try:
+        res = _run([lsof_bin, "-Fn", "-p", str(pid)], check=False, timeout_s=10.0)
+    except (BstackError, OSError):
+        return []
+    if res.returncode != 0 and not res.stdout:
+        return []
+    return [line[1:] for line in res.stdout.splitlines() if line.startswith("n") and len(line) > 1]
+
+
+def _cwd_variants(cwd_hints: list[str]) -> list[str]:
+    """Return deduplicated logical/physical directory aliases (including macOS /private <-> logical)."""
+    out: list[str] = []
+
+    def _add(p: str) -> None:
+        if p and p not in out:
+            out.append(p)
+
+    for raw in cwd_hints:
+        s = raw.strip()
+        if not s:
+            continue
+        absp = os.path.abspath(s)
+        realp = os.path.realpath(s)
+        _add(absp)
+        _add(realp)
+        for p in (absp, realp):
+            if p.startswith("/private/"):
+                logical = p[len("/private"):]
+                if logical and os.path.realpath(logical) == realp:
+                    _add(logical)
+            elif p.startswith(("/tmp", "/var")):
+                phys = f"/private{p}"
+                if os.path.realpath(phys) == realp:
+                    _add(phys)
+    return out
+
+
+def _same_dir(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    a_vars = {os.path.abspath(a), os.path.realpath(a)}
+    b_vars = {os.path.abspath(b), os.path.realpath(b)}
+    return bool(a_vars & b_vars)
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return -1.0
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """Ensure resolved path stays strictly inside the runner's store directory."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _is_safe_session_id(sid: str) -> bool:
+    return bool(sid) and "/" not in sid and "\\" not in sid and ".." not in sid and "\x00" not in sid
+
+
+def _iter_jsonl_dicts(
+    fh: Any,
+    *,
+    prefilter: tuple[str, ...] = (),
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Yield (line_idx, parsed_dict) tolerating malformed lines and mid-stream I/O errors."""
+    try:
+        for idx, line in enumerate(fh):
+            if prefilter and not any(tok in line for tok in prefilter):
+                continue
+            try:
+                obj = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(obj, dict):
+                yield idx, obj
+    except OSError:
+        return
+
+
+def _codex_session_meta(path: Path) -> tuple[dict[str, Any], bool]:
+    """Read line-1 Codex session_meta; returns (payload, parse_ok)."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline(_META_LINE_MAX_BYTES)
+        if not first:
+            return {}, False
+        if not first.endswith("\n") and len(first) >= _META_LINE_MAX_BYTES:
+            return {}, False
+        obj = json.loads(first.strip())
+        if isinstance(obj, dict) and obj.get("type") == "session_meta":
+            pl = obj.get("payload")
+            if isinstance(pl, dict):
+                return pl, True
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {}, False
+
+
+def _is_codex_subagent(meta: dict[str, Any]) -> bool:
+    src = meta.get("source")
+    return isinstance(src, dict) and "subagent" in src
+
+
+def _claude_file_cwd(path: Path) -> str:
+    """Read the verified cwd field from the head of a Claude JSONL transcript."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, obj in _iter_jsonl_dicts(fh):
+                if idx > 40:
+                    break
+                c = obj.get("cwd")
+                if isinstance(c, str) and c.strip():
+                    return c.strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _pi_file_cwd(path: Path) -> str:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline(_META_LINE_MAX_BYTES).strip()
+        if not first:
+            return ""
+        obj = json.loads(first)
+        if isinstance(obj, dict) and obj.get("type") == "session":
+            c = obj.get("cwd")
+            if isinstance(c, str) and c.strip():
+                return c.strip()
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return ""
+
+
+def _runner_store_root(runner: str, home: Path) -> Path | None:
+    if runner == "claude":
+        return home / ".claude" / "projects"
+    if runner == "codex":
+        return home / ".codex" / "sessions"
+    if runner == "agy":
+        return home / ".gemini" / "antigravity-cli" / "brain"
+    if runner == "pi":
+        return home / ".pi" / "agent" / "sessions"
+    if runner == "cursor":
+        return home / ".cursor" / "projects"
+    return None
+
+
+def _resolve_claude_by_session_id(
+    sid: str,
+    projects_root: Path,
+    cwds: list[str],
+) -> tuple[Path | None, str]:
+    if not _is_safe_session_id(sid):
+        return None, "invalid claude session ID"
+    for c in cwds:
+        enc = re.sub(r"[^A-Za-z0-9-]", "-", c)
+        cand = projects_root / enc / f"{sid}.jsonl"
+        if cand.is_file() and _is_within(cand, projects_root):
+            return cand, ""
+    if projects_root.is_dir():
+        try:
+            for proj_dir in projects_root.iterdir():
+                if not proj_dir.is_dir():
+                    continue
+                cand = proj_dir / f"{sid}.jsonl"
+                if cand.is_file() and _is_within(cand, projects_root):
+                    return cand, ""
+        except OSError:
+            pass
+    return None, f"claude session '{sid}' transcript file not yet created"
+
+
+def _resolve_by_session_ref(
+    runner: str,
+    session_ref: tuple[str, str],
+    home: Path,
+    cwds: list[str],
+) -> tuple[Path | None, str]:
+    kind, val = session_ref
+    store_root = _runner_store_root(runner, home)
+    if store_root is None:
+        return None, f"unsupported runner '{runner}' for session ref"
+
+    if kind == "path":
+        cand = Path(val)
+        if not (cand.is_file() and _is_within(cand, store_root)):
+            return None, f"{runner} session_ref path unavailable or outside store"
+        if runner == "codex":
+            meta, ok = _codex_session_meta(cand)
+            if not ok or _is_codex_subagent(meta):
+                return None, "codex session_ref path is not an eligible top-level session"
+        return cand, ""
+
+    if kind == "id":
+        if not _is_safe_session_id(val):
+            return None, f"invalid {runner} session ID"
+        if runner == "claude":
+            return _resolve_claude_by_session_id(val, store_root, cwds)
+        if runner == "agy":
+            cand = store_root / val / ".system_generated" / "logs" / "transcript.jsonl"
+            if cand.is_file() and _is_within(cand, store_root):
+                return cand, ""
+            return None, f"agy session '{val}' transcript file not yet created"
+        if runner == "codex":
+            if store_root.is_dir():
+                try:
+                    matches = [
+                        p for p in store_root.rglob(f"*{val}*.jsonl")
+                        if p.is_file() and _is_within(p, store_root)
+                    ]
+                except OSError:
+                    matches = []
+                elig: list[Path] = []
+                for p in matches:
+                    meta, ok = _codex_session_meta(p)
+                    if not ok or _is_codex_subagent(meta):
+                        continue
+                    mid = str(meta.get("id") or "").strip()
+                    if mid:
+                        if mid == val:
+                            elig.append(p)
+                    elif p.stem == val or p.stem.endswith(f"-{val}"):
+                        elig.append(p)
+                if len(elig) == 1:
+                    return elig[0], ""
+                if len(elig) > 1:
+                    return None, f"ambiguous codex session ID '{val}'"
+            return None, f"codex session '{val}' transcript file not yet created"
+        if runner == "pi":
+            if store_root.is_dir():
+                try:
+                    matches = [
+                        p for p in store_root.rglob(f"*{val}*.jsonl")
+                        if p.is_file() and _is_within(p, store_root)
+                    ]
+                except OSError:
+                    matches = []
+                elig_pi: list[Path] = []
+                for p in matches:
+                    try:
+                        with p.open("r", encoding="utf-8", errors="replace") as fh:
+                            first = json.loads(fh.readline(_META_LINE_MAX_BYTES).strip())
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        first = {}
+                    fid = str(first.get("id") or "").strip() if isinstance(first, dict) and first.get("type") == "session" else ""
+                    if fid:
+                        if fid == val:
+                            elig_pi.append(p)
+                    elif p.stem == val or p.stem.endswith(f"_{val}"):
+                        elig_pi.append(p)
+                if len(elig_pi) == 1:
+                    return elig_pi[0], ""
+                if len(elig_pi) > 1:
+                    return None, f"ambiguous pi session ID '{val}'"
+            return None, f"pi session '{val}' transcript file not yet created"
+        if runner == "cursor":
+            if store_root.is_dir():
+                try:
+                    matches = [
+                        p for p in store_root.glob(f"*/agent-transcripts/{val}/{val}.jsonl")
+                        if p.is_file() and _is_within(p, store_root)
+                    ]
+                except OSError:
+                    matches = []
+                if len(matches) == 1:
+                    return matches[0], ""
+                if len(matches) > 1:
+                    return None, f"ambiguous cursor session ID '{val}'"
+            return None, f"cursor session '{val}' transcript file not yet created"
+
+    return None, f"unsupported session_ref kind '{kind}'"
+
+
+def resolve_transcript_path(
+    *,
+    runner: str,
+    pid: int = 0,
+    cwd_hints: list[str] | None = None,
+    session_ref: tuple[str, str] | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[Path | None, str]:
+    """Resolve the active JSONL transcript path fail-closed (never attributing another session)."""
+    norm_runner = normalize_transcript_runner(runner)
+    if not norm_runner:
+        return None, f"unsupported runner '{runner or 'unknown'}'"
+    e = os.environ if env is None else env
+    home = Path(e.get("HOME") or os.path.expanduser("~"))
+    cwds = _cwd_variants(cwd_hints or [])
+
+    # Tier 1: explicit host session reference (never fall through to CWD history if missing)
+    if session_ref is not None:
+        return _resolve_by_session_ref(norm_runner, session_ref, home, cwds)
+
+    if norm_runner == "claude":
+        projects_root = home / ".claude" / "projects"
+        # Tier 2: exact PID session registry
+        if pid > 0:
+            sess_file = home / ".claude" / "sessions" / f"{pid}.json"
+            if sess_file.is_file():
+                try:
+                    raw_s = sess_file.read_text(encoding="utf-8", errors="replace")
+                    sdata = json.loads(raw_s)
+                except (OSError, json.JSONDecodeError, ValueError):
+                    return None, f"unreadable claude session registry for pid {pid}"
+                if not isinstance(sdata, dict):
+                    return None, f"invalid claude session registry for pid {pid}"
+                sid = str(sdata.get("sessionId") or "").strip()
+                if sid:
+                    sess_cwds = _cwd_variants([str(sdata.get("cwd") or ""), *cwds])
+                    return _resolve_claude_by_session_id(sid, projects_root, sess_cwds)
+        # Tier 3: unambiguous CWD match (verified against actual file cwd metadata)
+        if cwds and projects_root.is_dir():
+            seen: set[Path] = set()
+            candidates: list[Path] = []
+            for c in cwds:
+                enc = re.sub(r"[^A-Za-z0-9-]", "-", c)
+                pdir = projects_root / enc
+                if pdir.is_dir() and _is_within(pdir, projects_root):
+                    try:
+                        for f in pdir.iterdir():
+                            if (
+                                f.is_file()
+                                and f.suffix == ".jsonl"
+                                and not f.name.startswith("agent-")
+                                and _is_within(f, projects_root)
+                            ):
+                                rf = f.resolve()
+                                if rf in seen:
+                                    continue
+                                fcwd = _claude_file_cwd(f)
+                                if fcwd and not any(_same_dir(fcwd, target_c) for target_c in cwds):
+                                    continue
+                                seen.add(rf)
+                                candidates.append(f)
+                    except OSError:
+                        pass
+            if len(candidates) == 1:
+                return candidates[0], ""
+            if len(candidates) > 1:
+                return None, f"ambiguous: {len(candidates)} claude transcripts match cwd without session identity"
+        return None, "no transcript file found for claude"
+
+    if norm_runner == "codex":
+        sessions_root = home / ".codex" / "sessions"
+        # Tier 2: exact PID open files (fail closed on multiple eligible or unresolved open rollouts)
+        if pid > 0:
+            open_cands: list[Path] = []
+            seen_open: set[Path] = set()
+            unresolved_open = 0
+            for raw_p in _lsof_open_paths(pid, env=e):
+                if not raw_p.endswith(".jsonl"):
+                    continue
+                p = Path(raw_p)
+                if not p.is_file():
+                    continue
+                if sessions_root.is_dir() and not _is_within(p, sessions_root):
+                    continue
+                rp = p.resolve()
+                if rp in seen_open:
+                    continue
+                seen_open.add(rp)
+                meta, ok = _codex_session_meta(p)
+                if not ok:
+                    unresolved_open += 1
+                    continue
+                if _is_codex_subagent(meta):
+                    continue
+                open_cands.append(p)
+            if len(open_cands) == 1 and unresolved_open == 0:
+                return open_cands[0], ""
+            if len(open_cands) > 1 or (len(open_cands) == 1 and unresolved_open > 0):
+                return None, f"ambiguous: {len(open_cands) + unresolved_open} open codex transcripts for pid {pid}"
+            if unresolved_open > 0:
+                return None, "codex open rollout metadata unresolved or exceeded parser limit"
+        # Tier 3: unambiguous CWD match (must complete scan before asserting uniqueness)
+        if cwds and sessions_root.is_dir():
+            try:
+                files = [p for p in sessions_root.rglob("*.jsonl") if p.is_file() and _is_within(p, sessions_root)]
+            except OSError:
+                files = []
+            files.sort(key=_safe_mtime, reverse=True)
+            matches: list[Path] = []
+            for p in files[:_CODEX_SCAN_LIMIT]:
+                meta, ok = _codex_session_meta(p)
+                if not ok or _is_codex_subagent(meta):
+                    continue
+                mcwd = str(meta.get("cwd") or "")
+                if any(_same_dir(mcwd, c) for c in cwds):
+                    matches.append(p)
+                    if len(matches) > 1:
+                        return None, "ambiguous: multiple codex transcripts match cwd without session identity"
+            if len(files) > _CODEX_SCAN_LIMIT:
+                return None, f"codex CWD scan incomplete ({len(files)} files exceed limit {_CODEX_SCAN_LIMIT})"
+            if len(matches) == 1:
+                return matches[0], ""
+        return None, "no transcript file found for codex"
+
+    if norm_runner == "agy":
+        brain_root = home / ".gemini" / "antigravity-cli" / "brain"
+        if pid > 0:
+            seen_dirs: set[Path] = set()
+            agy_cands: list[Path] = []
+            for raw_p in _lsof_open_paths(pid, env=e):
+                m = re.match(r"^(.*?/brain/([^/]+))(?:/|$)", raw_p)
+                if not m:
+                    continue
+                conv_dir_str, conv_id = m.group(1), m.group(2)
+                if not _is_safe_session_id(conv_id) or conv_id.startswith("."):
+                    continue
+                conv_path = Path(conv_dir_str)
+                try:
+                    rconv = conv_path.resolve()
+                except OSError:
+                    continue
+                if rconv in seen_dirs:
+                    continue
+                seen_dirs.add(rconv)
+                tfile = conv_path / ".system_generated" / "logs" / "transcript.jsonl"
+                if tfile.is_file() and (not brain_root.is_dir() or _is_within(tfile, brain_root)):
+                    agy_cands.append(tfile)
+            if len(agy_cands) == 1:
+                return agy_cands[0], ""
+            if len(agy_cands) > 1:
+                return None, f"ambiguous: {len(agy_cands)} open agy transcripts for pid {pid}"
+        return None, "no open agy transcript found (refusing blind CWD guess)"
+
+    if norm_runner == "pi":
+        sess_root = home / ".pi" / "agent" / "sessions"
+        if pid > 0:
+            pi_seen: set[Path] = set()
+            pi_open: list[Path] = []
+            for raw_p in _lsof_open_paths(pid, env=e):
+                if not raw_p.endswith(".jsonl") or "/.pi/agent/sessions/" not in raw_p:
+                    continue
+                p = Path(raw_p)
+                if not p.is_file() or (sess_root.is_dir() and not _is_within(p, sess_root)):
+                    continue
+                rp = p.resolve()
+                if rp not in pi_seen:
+                    pi_seen.add(rp)
+                    pi_open.append(p)
+            if len(pi_open) == 1:
+                return pi_open[0], ""
+            if len(pi_open) > 1:
+                return None, f"ambiguous: {len(pi_open)} open pi transcripts for pid {pid}"
+        if cwds and sess_root.is_dir():
+            seen_pi: set[Path] = set()
+            pi_matches: list[Path] = []
+            # Check direct encoded dirs first, plus verified session cwd across session dirs
+            cand_dirs: list[Path] = []
+            for c in cwds:
+                enc = f"--{c.lstrip('/').replace('/', '-')}--"
+                sdir = sess_root / enc
+                if sdir.is_dir() and _is_within(sdir, sess_root) and sdir not in cand_dirs:
+                    cand_dirs.append(sdir)
+            for sdir in cand_dirs:
+                try:
+                    for f in sdir.iterdir():
+                        if f.is_file() and f.suffix == ".jsonl" and _is_within(f, sess_root):
+                            rf = f.resolve()
+                            if rf in seen_pi:
+                                continue
+                            fcwd = _pi_file_cwd(f)
+                            if fcwd and not any(_same_dir(fcwd, target_c) for target_c in cwds):
+                                continue
+                            seen_pi.add(rf)
+                            pi_matches.append(f)
+                except OSError:
+                    pass
+            if len(pi_matches) == 1:
+                return pi_matches[0], ""
+            if len(pi_matches) > 1:
+                return None, f"ambiguous: {len(pi_matches)} pi transcripts match cwd without session identity"
+        return None, "no transcript file found for pi"
+
+    if norm_runner == "cursor":
+        proj_root = home / ".cursor" / "projects"
+        if pid > 0:
+            cur_seen: set[Path] = set()
+            cur_open: list[Path] = []
+            for raw_p in _lsof_open_paths(pid, env=e):
+                if not raw_p.endswith(".jsonl") or "/agent-transcripts/" not in raw_p:
+                    continue
+                p = Path(raw_p)
+                if not p.is_file() or (proj_root.is_dir() and not _is_within(p, proj_root)):
+                    continue
+                rp = p.resolve()
+                if rp not in cur_seen:
+                    cur_seen.add(rp)
+                    cur_open.append(p)
+            if len(cur_open) == 1:
+                return cur_open[0], ""
+            if len(cur_open) > 1:
+                return None, f"ambiguous: {len(cur_open)} open cursor transcripts for pid {pid}"
+        if cwds and proj_root.is_dir():
+            seen_cur: set[Path] = set()
+            cur_matches: list[Path] = []
+            for c in cwds:
+                enc = re.sub(r"[^A-Za-z0-9-]", "-", c.lstrip("/"))
+                tdir = proj_root / enc / "agent-transcripts"
+                if tdir.is_dir() and _is_within(tdir, proj_root):
+                    try:
+                        for p in tdir.glob("*/*.jsonl"):
+                            if p.is_file() and _is_within(p, proj_root):
+                                rp = p.resolve()
+                                if rp not in seen_cur:
+                                    seen_cur.add(rp)
+                                    cur_matches.append(p)
+                    except OSError:
+                        pass
+            if len(cur_matches) == 1:
+                return cur_matches[0], ""
+            if len(cur_matches) > 1:
+                return None, f"ambiguous: {len(cur_matches)} cursor transcripts match cwd without session identity"
+        return None, "no transcript file found for cursor"
+
+    return None, f"unsupported runner '{norm_runner}'"
+
+
+def _extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt.strip())
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _is_codex_scaffold_user(text: str) -> bool:
+    if text == "# AGENTS.md instructions":
+        return True
+    if text.startswith(("# AGENTS.md instructions\n", "# AGENTS.md instructions\r\n", "# AGENTS.md instructions for ")):
+        return True
+    return any(text.startswith(pref) for pref in _CODEX_SCAFFOLD_PREFIXES)
+
+
+def _clean_claude_user_text(text: str) -> str:
+    cleaned = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"<local-command-caveat>.*?</local-command-caveat>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _clean_agy_user_text(text: str) -> str:
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, flags=re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _clean_cursor_user_text(text: str) -> str:
+    m = re.search(r"<user_query>\s*(.*?)\s*</user_query>", text, flags=re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<timestamp>.*?</timestamp>", "", text, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _recover_agy_full_content(
+    compact_path: Path,
+    targets: list[tuple[int, int, str]],
+) -> dict[int, str]:
+    """Recover untruncated AGY content by validating containment, step_index, and record type."""
+    full_path = compact_path.with_name("transcript_full.jsonl")
+    if not targets or not full_path.is_file() or not _is_within(full_path, compact_path.parent):
+        return {}
+
+    by_step: dict[int, list[tuple[int, str]]] = {}
+    for line_idx, step_idx, exp_type in targets:
+        by_step.setdefault(step_idx, []).append((line_idx, exp_type))
+
+    step_hits: dict[int, list[tuple[str, str]]] = {}
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for _, obj in _iter_jsonl_dicts(fh, prefilter=('"USER_INPUT"', '"PLANNER_RESPONSE"')):
+                otype = str(obj.get("type") or "")
+                content = obj.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                raw_step = obj.get("step_index")
+                if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step in by_step:
+                    step_hits.setdefault(raw_step, []).append((otype, content.strip()))
+    except OSError:
+        return {}
+
+    recovered: dict[int, str] = {}
+    for step_idx, reqs in by_step.items():
+        hits = step_hits.get(step_idx) or []
+        for line_idx, exp_type in reqs:
+            typed_vals = {txt for otype, txt in hits if otype == exp_type}
+            if len(typed_vals) == 1:
+                recovered[line_idx] = next(iter(typed_vals))
+    return recovered
+
+
+def _parse_claude_turns(fh: Any, limit: int) -> tuple[list[tuple[str, str]], int]:
+    recent: deque[tuple[str, str]] = deque(maxlen=limit)
+    total = 0
+    for _, obj in _iter_jsonl_dicts(fh, prefilter=('"user"', '"assistant"')):
+        if obj.get("isSidechain") or obj.get("isMeta"):
+            continue
+        role = obj.get("type")
+        if role not in ("user", "assistant"):
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        txt = _extract_text_content(msg.get("content"))
+        if role == "user":
+            txt = _clean_claude_user_text(txt)
+        if txt:
+            recent.append((role, txt))
+            total += 1
+    return list(recent), total
+
+
+def _parse_codex_turns(fh: Any, limit: int) -> tuple[list[tuple[str, str]], int]:
+    recent: deque[tuple[str, str]] = deque(maxlen=limit)
+    total = 0
+    last_entry: tuple[str, str, str] | None = None
+    for _, obj in _iter_jsonl_dicts(fh, prefilter=('"message"', '"user_message"', '"agent_message"')):
+        otype = obj.get("type")
+        pl = obj.get("payload")
+        if not isinstance(pl, dict):
+            continue
+        source_kind = ""
+        item: tuple[str, str] | None = None
+        if otype == "response_item" and pl.get("type") == "message":
+            role = pl.get("role")
+            if role in ("user", "assistant"):
+                txt = _extract_text_content(pl.get("content"))
+                if txt and not (role == "user" and _is_codex_scaffold_user(txt)):
+                    source_kind = "response_item"
+                    item = (role, txt)
+        elif otype == "event_msg" and pl.get("type") in ("user_message", "agent_message"):
+            role = "user" if pl.get("type") == "user_message" else "assistant"
+            raw_msg = pl.get("message")
+            txt = raw_msg.strip() if isinstance(raw_msg, str) else ""
+            if txt and not (role == "user" and _is_codex_scaffold_user(txt)):
+                source_kind = "event_msg"
+                item = (role, txt)
+        if item is not None:
+            # Deduplicate cross-source mirrors (response_item <-> event_msg) while preserving repeated same-source messages
+            if last_entry is not None and last_entry[0] != source_kind and last_entry[1] == item[0] and last_entry[2] == item[1]:
+                last_entry = (source_kind, item[0], item[1])
+                continue
+            recent.append(item)
+            last_entry = (source_kind, item[0], item[1])
+            total += 1
+    return list(recent), total
+
+
+def _parse_agy_turns(fh: Any, path: Path, limit: int) -> tuple[list[tuple[str, str]], int]:
+    recent: deque[tuple[int, int | None, str, str, str, bool]] = deque(maxlen=limit)
+    total = 0
+    for idx, obj in _iter_jsonl_dicts(fh, prefilter=('"USER_INPUT"', '"PLANNER_RESPONSE"')):
+        otype = obj.get("type")
+        tf = obj.get("truncated_fields")
+        trunc = isinstance(tf, list) and ("content" in tf)
+        raw_step = obj.get("step_index")
+        step_idx = raw_step if (isinstance(raw_step, int) and not isinstance(raw_step, bool)) else None
+        if otype == "USER_INPUT":
+            raw_c = obj.get("content")
+            if isinstance(raw_c, str):
+                txt = _clean_agy_user_text(raw_c)
+                if txt:
+                    recent.append((idx, step_idx, "USER_INPUT", "user", txt, trunc))
+                    total += 1
+        elif otype == "PLANNER_RESPONSE":
+            raw_c = obj.get("content")
+            if isinstance(raw_c, str) and raw_c.strip():
+                recent.append((idx, step_idx, "PLANNER_RESPONSE", "assistant", raw_c.strip(), trunc))
+                total += 1
+    needed = [(idx, step_idx, otype) for idx, step_idx, otype, _, _, trunc in recent if trunc and step_idx is not None]
+    full_map = _recover_agy_full_content(path, needed)
+    out_turns: list[tuple[str, str]] = []
+    for idx, _, _, role, txt, _ in recent:
+        full_txt = full_map.get(idx, txt)
+        if role == "user":
+            full_txt = _clean_agy_user_text(full_txt)
+        out_turns.append((role, full_txt))
+    return out_turns, total
+
+
+def _parse_pi_turns(fh: Any, limit: int) -> tuple[list[tuple[str, str]], int]:
+    recent: deque[tuple[str, str]] = deque(maxlen=limit)
+    total = 0
+    for _, obj in _iter_jsonl_dicts(fh, prefilter=('"message"',)):
+        if obj.get("type") != "message":
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        txt = _extract_text_content(msg.get("content"))
+        if txt:
+            recent.append((role, txt))
+            total += 1
+    return list(recent), total
+
+
+def _parse_cursor_turns(fh: Any, limit: int) -> tuple[list[tuple[str, str]], int]:
+    recent: deque[tuple[str, str]] = deque(maxlen=limit)
+    total = 0
+    for _, obj in _iter_jsonl_dicts(fh, prefilter=('"user"', '"assistant"')):
+        role = obj.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            continue
+        txt = _extract_text_content(msg.get("content"))
+        if role == "user":
+            txt = _clean_cursor_user_text(txt)
+        if txt:
+            recent.append((role, txt))
+            total += 1
+    return list(recent), total
+
+
+def parse_transcript_turns(path: Path, runner: str, *, turns: int = 4) -> tuple[list[tuple[str, str]], int]:
+    """Parse recent human-readable (role, text) turns from a runner's JSONL transcript."""
+    norm_runner = normalize_transcript_runner(runner)
+    limit = max(1, int(turns))
+    if not norm_runner or not path.is_file():
+        return [], 0
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return [], 0
+    with fh:
+        if norm_runner == "claude":
+            return _parse_claude_turns(fh, limit)
+        if norm_runner == "codex":
+            return _parse_codex_turns(fh, limit)
+        if norm_runner == "agy":
+            return _parse_agy_turns(fh, path, limit)
+        if norm_runner == "pi":
+            return _parse_pi_turns(fh, limit)
+        if norm_runner == "cursor":
+            return _parse_cursor_turns(fh, limit)
+    return [], 0
+
+
+def _truncate_turn_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    probe_marker = f"\n... [omitted {len(text)} chars] ...\n"
+    if max_chars <= len(probe_marker) + 2:
+        return text[:max_chars]
+    avail = max_chars - len(probe_marker)
+    head_len = max(1, avail // 3)
+    tail_len = max(1, avail - head_len)
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text[:max_chars]
+    marker = f"\n... [omitted {omitted} chars] ...\n"
+    out = f"{text[:head_len].rstrip()}{marker}{text[-tail_len:].lstrip()}"
+    if len(out) > max_chars:
+        return out[:max_chars]
+    return out
+
+
+def read_target_transcript(
+    *,
+    runner: str,
+    pid: int = 0,
+    cwd_hints: list[str] | None = None,
+    session_ref: tuple[str, str] | None = None,
+    turns: int = 4,
+    max_chars: int = 4000,
+    env: dict[str, str] | None = None,
+) -> tuple[str | None, str]:
+    """Return formatted recent transcript turns or (None, reason) for screen fallback."""
+    norm_runner = normalize_transcript_runner(runner)
+    if not norm_runner:
+        return None, f"unsupported runner '{runner or 'unknown'}'"
+    path, reason = resolve_transcript_path(
+        runner=norm_runner,
+        pid=pid,
+        cwd_hints=cwd_hints,
+        session_ref=session_ref,
+        env=env,
+    )
+    if path is None:
+        return None, reason or f"no transcript file found for {norm_runner}"
+    selected, total = parse_transcript_turns(path, norm_runner, turns=turns)
+    if not selected:
+        return None, f"no conversation turns parsed from {path.name}"
+    header = f"[transcript runner={norm_runner} file={path.name} showing={len(selected)}/{total} turns]"
+    blocks = [header]
+    for role, txt in selected:
+        clean_txt = _sanitize_utf8_text(_truncate_turn_text(txt, max_chars))
+        blocks.append(f"\n--- [{role}] ---\n{clean_txt}")
+    return _sanitize_utf8_text("\n".join(blocks) + "\n"), ""
 
 
 def get_backend(host: str = "auto", env: dict[str, str] | None = None) -> HerdrBackend | RexBackend:

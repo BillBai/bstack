@@ -71,9 +71,10 @@ with pair `<model>`") or attached mid-session ("attach pair `<model>` to `<topic
      directory when present.
    - Write the brief to the disjoint path `control/briefs/pairs/<topic>.md` (control) or
      `briefs/pairs/<topic>.md` (chief) from [pair-brief.md](pair-brief.md), citing the main
-     pane's exact `bstack-host read` target (name and stable `pane_id`), read-only
-     worktree/records/plan paths, and (on mid-session attach) the current stage and
-     probe/artifact paths. Verify ownership before overwriting on retry or swap.
+     pane's exact `bstack-host read` target (name and stable `pane_id`), the worktree path
+     (for `--mode transcript --cwd <worktree>`), read-only records/plan paths, and (on
+     mid-session attach) the current stage and probe/artifact paths. Verify ownership before
+     overwriting on retry or swap.
 3. **Open the pair pane.** Run `bstack-host pair open <main-name> ...`
    ([host.md](host.md), "Companion pair pane"). Even if the main pane hit a trust prompt on
    startup, you may split the pair pane right away so the owner approves any trust dialogs in
@@ -105,7 +106,14 @@ hits `blocked`/`error` immediately).
 3. **Update `status.md` selectively:** edit `status.md` only if the session's stage,
    blocker, or completion state changed (skip routine back-and-forth chatter).
 4. Notify the owner **only** when it needs them or hit an anomaly, as a 1-line **pointer**
-   ([status.md](status.md), "Pointers"). Then restart the debounced wait loop.
+   ([status.md](status.md), "Pointers").
+   - Restart `bstack-host wait <name> --until working-then-settled --settle-debounce 45`
+     **only** after a normal `idle`/`done` wakeup.
+   - If the wait returned `blocked` (exit code `2`) or `error`, alert **once** and suspend
+     re-arming `working-then-settled` while that state persists (wait for owner clearance or
+     a state transition before resuming).
+   - If the wait returned `exited` or `bstack-host wait` failed with a command error (distinct
+     from exit code `2` `blocked`), alert **once** and stop watching that session.
 
 ## Check
 

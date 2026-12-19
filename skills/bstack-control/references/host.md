@@ -178,7 +178,8 @@ bstack-host pair close <main-pane>
   --until idle --timeout 300000` (using the returned `pane_id`, not an untruncated guessed
   name), verify the dialog cleared and the brief was not already submitted via
   `bstack-host read <returned-pane-id> --lines 25`, deliver `"Read <pair brief path> and
-  follow it."` once, and then stop watching the pair pane.
+  follow it."` once, and then stop watching the pair pane (the pair companion manages its
+  own one-shot or opt-in watches on the main pane).
 
 ## Companion board pane (`bstack-board`)
 
@@ -210,13 +211,30 @@ bstack-host board status
   ```bash
   bstack-host wait <name> --until working-then-settled --settle-debounce 45
   ```
-  Restart after each wakeup while tracking the session. `--settle-debounce 45` requires an
-  `idle`/`done` state to persist for 45 seconds before waking the coordinator (resetting if
-  the session resumes `working` during interactive owner Q&A), while `blocked`/`error`
-  wake immediately (`0s`). A session can still become `working` without user input (idle
-  compaction or its own background task finishing), so check its screen before reporting.
-- **Read a screen:** `bstack-host read <name> --lines 40` (or `--mode visible` while
-  actively streaming). Keep line counts modest so terminal dumps do not bloat context.
+  Restart after each normal `idle`/`done` wakeup while tracking the session.
+  `--settle-debounce 45` requires an `idle`/`done` state to persist for 45 seconds before
+  waking the coordinator (resetting if the session resumes `working` during interactive owner
+  Q&A), while `blocked` (exit code `2`) — and `error`/`exited` on Rex — wake immediately
+  (`0s`). On `blocked` or `error`, alert **once** and suspend re-arming
+  `working-then-settled` until the state clears; on `exited` or a failed `bstack-host wait`
+  command (non-zero other than exit code `2` `blocked`), alert **once** and stop watching. A
+  session can still become `working` without user input (idle compaction or its own
+  background task finishing), so check its screen before reporting.
+- **Send safely (`--if-settled`):** pass `--if-settled --json` on
+  `bstack-host send <name> "<text>"` when relaying into an interactive session that should
+  only receive input while `idle` or `done` (refuses without sending if the session resumed
+  `working` or if the dialog check fails before typing; if a dialog or capture failure
+  intervenes before Enter, withholds Enter and reports `submitted: false` and
+  `text_typed: true`).
+- **Read a screen or transcript:**
+  - `bstack-host read <name> --lines 40` (or `--mode visible` while actively streaming) for
+    live status, trust/approval dialogs, and in-flight output. Keep line counts modest so
+    terminal dumps do not bloat context.
+  - `bstack-host read <name> --mode transcript --turns 4 [--max-chars 4000] [--cwd <dir>]`
+    to read recent `user`/`assistant` turns cleanly from the runner's local JSONL
+    transcript (`claude`, `codex`, `agy`, `pi`, `cursor`), avoiding scrolled-up alternate
+    screens, wrapped tables, and dim prompt suggestions. Automatically falls back to screen
+    tail with a `[transcript unavailable ...]` header if a transcript cannot be resolved.
 - **Focus a session tab:** `bstack-host focus <name>` (used by `bstack-board` on `Enter`;
   accepts agent name or pane/block ID on both hosts, plus tab/window label on Rex).
 - **Resume after machine sleep (Claude Code):** if a session stopped with
