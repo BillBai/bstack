@@ -106,55 +106,75 @@ Choose the branch from the owner's argument:
      whenever `<target>` drifts into English, keeping only exact paths, commands, and code
      identifiers untranslated);
    - Cross-check against architecture/plan docs and real code (blind spots, scope drift, or
-     over-engineering);
+     over-engineering; if a brief limits Turn 1 to specific sources, label any claim outside
+     those sources as unverified until checked on demand);
    - A short, concrete **suggested reply** the owner can send into `<target>`.
-   - **First-turn timing race (active harnesses only):** if `<target>` is currently
-     `working` when you finish this initial snapshot, start one background watch
+   - **First-turn timing race (active harnesses + live-status targets only):** if `<target>`
+     was `working` when Turn 1 began, re-check its live state once before ending Turn 1 — if
+     it already finished (`done`/`idle`) while you were reading files, refresh
+     `--mode transcript --turns 4` so you unpack the newly completed turn directly. If it is
+     still `working`, start one background watch
      (`bstack-host wait <resolved-target> --until settled --settle-debounce 15`) and note
      in 1 line that you are watching this turn and will unpack it automatically once it
-     settles. If `<target>` is already `done`/`idle` or `blocked`, you already unpacked it —
-     stay quiet.
+     settles. If `<target>` was already `done`/`idle` or `blocked`, stay quiet.
 4. **Proactive tracking & wakeup discipline (active vs pull harnesses).**
-   - **Active harnesses** (`agy`, `claude` — harnesses with background command completion
-     notifications) when `<target>` reports live states (`claude`, `codex`, `agy` on Rex;
-     any runner on Herdr):
-     - **Default: event-triggered one-shot auto-watch (non-blocking).** Keep at most **one**
-       background `bstack-host wait` running on `<target>` at a time (cancel/replace any
-       prior wait before starting a new one; never block foreground with `--wait` so the
-       owner can keep chatting with you while `<target>` works). Trigger a one-shot
-       background `bstack-host wait <resolved-target> --until settled --settle-debounce 15`
-       only on: (a) Turn 1 while `<target>` is `working`, (b) right after relaying a message
-       on the owner's word, or (c) an explicit owner request to watch the current turn. Once
-       that one-shot watch wakes you and you deliver your breakdown, **stop watching** and
-       return to quiet standby so direct owner chatting in `<target>` never causes wakeup
-       storms or context bloat.
-     - **Opt-in continuous follow:** if the owner asks for continuous tracking (e.g., "watch
-       continuously" / "持续盯着"), run recurring background
-       `bstack-host wait <resolved-target> --until working-then-settled --settle-debounce 45`,
-       re-arming after each wakeup until the owner asks to stop (e.g., "manual mode" /
-       "停盯"), which returns to default one-shot mode.
-     - **On wakeup:** `blocked`/`error` wake immediately (`0s`) — alert the owner right away
-       and never send keys to bypass dialogs. Otherwise re-read via dual-channel commands +
-       real files/`git diff` as needed. If nothing actionable changed (internal compaction,
-       brief tool pause, or waiting on external CI with no new finding or question), emit
-       **1 short line** instead of a full walkthrough (and re-arm only in continuous mode or
-       if `<target>` is clearly mid-task). Otherwise give a tight 3-part reply: status /
-       what changed -> plain-language unpacking & cross-check -> concrete suggested reply
-       (carrying forward any standing owner preferences noted earlier, without "standing by"
-       filler).
-   - **Pull harnesses** (`codex`, `pi`) or non-OSC Rex targets (`cursor`/`pi` on Rex): do
-     not start background `wait` loops and never block foreground with `--wait`; stay in
-     pull-only standby and re-read on every owner message.
+   - **Capability gate (applies to every watch trigger — Turn 1, relay, and continuous
+     follow):** start background `bstack-host wait` **only** when both (a) your own harness
+     supports background completion notifications (`agy`, `claude`), and (b) `<target>`
+     actually reports live agent states (`idle`/`working`/`done`/`blocked` in `bstack-host
+     list`, e.g., OSC-enabled `claude`/`codex`/`agy` on Rex or any agent on Herdr — never
+     when `<target>` only shows generic `running`/`unknown` without live status). Otherwise
+     stay cleanly in pull-only standby and re-read on every owner message (never blocking
+     foreground with `--wait`).
+   - **Default: event-triggered one-shot auto-watch (non-blocking).** Keep at most **one**
+     background `bstack-host wait` running on `<target>` at a time (cancel/replace any prior
+     wait before starting a new one; never block foreground with `--wait` so the owner can
+     keep chatting with you while `<target>` works). Trigger a one-shot background
+     `bstack-host wait <resolved-target> --until settled --settle-debounce 15` only on:
+     (a) Turn 1 while `<target>` is still `working`, (b) right after a confirmed relay, or
+     (c) an explicit owner request to watch the current turn. Once that one-shot watch wakes
+     you and you deliver your breakdown, **stop watching** (unless continuous follow was
+     already enabled, in which case restore continuous follow below) so direct owner chat in
+     `<target>` never causes wakeup storms or context bloat.
+   - **Opt-in continuous follow:** if the owner asks for continuous tracking (e.g., "watch
+     continuously" / "持续盯着"), run recurring background
+     `bstack-host wait <resolved-target> --until working-then-settled --settle-debounce 45`,
+     re-arming after each normal `idle`/`done` wakeup (checking briefly first whether a fast
+     turn already finished during your reporting gap) until the owner asks to stop (e.g.,
+     "manual mode" / "停盯"), returning to default one-shot mode.
+   - **Incident-once rule (prevent infinite alert loops):** if any wait returns `blocked` or
+     `error` (waking immediately at `0s`), alert the owner **once** and **do not** re-arm
+     `working-then-settled` on an unchanged `blocked`/`error` state — wait for the owner to
+     clear it or resume explicitly (never send keys to bypass dialogs). If a wait returns
+     `exited` or the `bstack-host wait` command itself fails, alert the owner **once** and
+     **stop** watching permanently.
+   - **On normal (`idle`/`done`) wakeup:** re-read via both dual-channel commands (apply the
+     scrolled-screen and ghost-text fallback guards on initial, pull, and wakeup reads alike)
+     plus real files/`git diff` as needed. If nothing actionable changed (internal compaction
+     or brief tool pause with no new finding or question), emit **1 short line** instead of a
+     full walkthrough — and on a one-shot wake, re-arm **only** if `<target>` is observed
+     `working` again (never blindly while `idle`/`done` just because external CI is pending).
+     Otherwise give a tight 3-part reply: status / what changed -> plain-language unpacking &
+     cross-check -> concrete suggested reply (carrying forward any standing owner preferences
+     noted earlier, without "standing by" filler).
 5. **Safe relay ergonomics.** Always stay strictly read-only over repository/worktree
    files, and never run `bstack-host send <target>` unless the owner explicitly asks you to
-   relay a message. When the owner asks you to send/relay (e.g., "发过去"):
+   relay a message. Saying "发过去" (or equivalent) authorizes relaying your **last
+   unambiguous suggested draft** verbatim; if multiple drafts exist or the draft is stale,
+   confirm the exact text first. When relaying:
    - Check `<target>`'s live state first (`bstack-host list` + short screen check if needed).
    - If `blocked` (trust/approval prompt): refuse to send keys; tell the owner to approve it
      directly in `<target>`.
    - If `working`: pause, tell the owner in 1 line what `<target>` is currently doing, and
      confirm before sending — unless the owner explicitly asked to interrupt/queue now (e.g.,
      "直接插队发" / "send now anyway").
-   - If `idle`/`done` (or confirmed): cancel any existing background wait on `<target>`, run
-     synchronous `bstack-host send <resolved-target> "<message>"` (verifying `status=sent`,
-     not `blocked`), confirm in 1–2 short lines, and (in active harnesses) start one
-     background `bstack-host wait <resolved-target> --until settled --settle-debounce 15`.
+   - Dispatch safely: cancel any existing background wait on `<target>`, then run synchronous
+     `bstack-host send <resolved-target> "<message>" --if-settled` for ordinary relays
+     (omitting `--if-settled` only when the owner explicitly authorized interrupting a
+     `working` pane). Verify `status=sent` and `submitted=true` before confirming or starting
+     a watch; if `status=blocked` (especially with `text_typed=true`) or `--if-settled`
+     refuses because `<target>` resumed `working`, inspect the pane for any partial draft
+     before retrying. Once confirmed sent, reply in 1–2 short lines and — if the capability
+     gate passes — launch one background
+     `bstack-host wait <resolved-target> --until settled --settle-debounce 15` (restoring
+     continuous follow afterward if it was enabled).

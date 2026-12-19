@@ -155,11 +155,18 @@ bstack-host board status
   ```bash
   bstack-host wait <name> --until working-then-settled --settle-debounce 45
   ```
-  Restart after each wakeup while tracking the session. `--settle-debounce 45` requires an
-  `idle`/`done` state to persist for 45 seconds before waking the coordinator (resetting if
-  the session resumes `working` during interactive owner Q&A), while `blocked`/`error`
-  wake immediately (`0s`). A session can still become `working` without user input (idle
-  compaction or its own background task finishing), so check its screen before reporting.
+  Restart after each normal `idle`/`done` wakeup while tracking the session.
+  `--settle-debounce 45` requires an `idle`/`done` state to persist for 45 seconds before
+  waking the coordinator (resetting if the session resumes `working` during interactive owner
+  Q&A), while `blocked` (and `error`/`exited` on Rex) wake immediately (`0s`). Do **not**
+  re-arm `working-then-settled` on an unchanged `blocked`/`error` snapshot or an `exited`
+  session — alert once and wait for owner clearance or a state change. A session can still
+  become `working` without user input (idle compaction or its own background task finishing),
+  so check its screen before reporting.
+- **Send safely (`--if-settled`):** pass `--if-settled` on `bstack-host send <name> "<text>"`
+  when relaying into an interactive session that should only receive input while `idle` or
+  `done` (refuses without sending if the session resumed `working`, and reports `blocked` /
+  `text_typed=true` if a dialog intervened before Enter).
 - **Read a screen or transcript:**
   - `bstack-host read <name> --lines 40` (or `--mode visible` while actively streaming) for
     live status, trust/approval dialogs, and in-flight output. Keep line counts modest so

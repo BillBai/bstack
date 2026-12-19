@@ -1006,7 +1006,7 @@ class TestBstackHost(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(json.loads(res.stdout)["state"], "idle")
             logged = state_file.read_text().splitlines()
-            deb_waits = [c for c in logged if "--until working --until blocked --until error --timeout" in c]
+            deb_waits = [c for c in logged if "--until working --until blocked --timeout" in c]
             self.assertEqual(len(deb_waits), 2, logged)
 
     def test_list_all_hosts_combines_rex_and_herdr(self) -> None:
@@ -2706,46 +2706,111 @@ class TestBstackHost(unittest.TestCase):
                     self.assertEqual(r_tr.returncode, 0, r_tr.stdout + r_tr.stderr)
                     self.assertEqual(json.loads(r_tr.stdout)["state"], "exited")
 
-    def test_herdr_wait_working_then_settled_immediate_blocked_and_error(self) -> None:
-        for imm_state, expected_rc in (("blocked", 2), ("error", 0)):
-            with self.subTest(herdr_immediate_state=imm_state), tempfile.TemporaryDirectory() as tmp:
-                tmp_path = Path(tmp)
-                calls_file = tmp_path / "calls.txt"
-                mock_herdr = tmp_path / "mock-herdr"
-                mock_herdr.write_text(
-                    "#!/usr/bin/env python3\n"
-                    "import json, sys\n"
-                    "from pathlib import Path\n"
-                    f"cf = Path({str(calls_file)!r})\n"
-                    "calls = cf.read_text().splitlines() if cf.exists() else []\n"
-                    "args = sys.argv[1:]\n"
-                    "calls.append(' '.join(args))\n"
-                    "cf.write_text('\\n'.join(calls) + '\\n')\n"
-                    "if args[:2] == ['agent', 'wait']:\n"
-                    f"    print(json.dumps({{'result': {{'agent': {{'agent_status': {imm_state!r}}}}}}}))\n"
-                    "    sys.exit(0)\n"
-                    "sys.exit(0)\n",
-                    encoding="utf-8",
-                )
-                mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
-                env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr)}
-                res = self.run_host(
-                    ["wait", "work-a", "--until", "working-then-settled", "--settle-debounce", "45", "--json"],
-                    env,
-                )
-                self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
-                self.assertEqual(json.loads(res.stdout)["state"], imm_state)
-                logged = calls_file.read_text().splitlines()
-                self.assertEqual(len(logged), 1, logged)
-                self.assertIn("--until working --until blocked --until error", logged[0])
+    def test_herdr_wait_protocol_22_strict_blocked_debounce_and_rejected_error(self) -> None:
+        """Regression tests for B1: Herdr 0.9.5 valid --until set and non-timeout error propagation."""
+        def _make_strict_herdr(path: Path, mode: str, calls_file: Path) -> None:
+            path.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"cf = Path({str(calls_file)!r})\n"
+                "calls = cf.read_text().splitlines() if cf.exists() else []\n"
+                "args = sys.argv[1:]\n"
+                "calls.append(' '.join(args))\n"
+                "cf.write_text('\\n'.join(calls) + '\\n')\n"
+                "VALID = {'idle', 'working', 'blocked', 'done', 'unknown'}\n"
+                "if args[:2] == ['agent', 'wait']:\n"
+                "    for i, tok in enumerate(args):\n"
+                "        if tok == '--until' and i + 1 < len(args):\n"
+                "            if args[i + 1] not in VALID:\n"
+                "                sys.stderr.write(f'invalid agent status: {args[i + 1]}\\n')\n"
+                "                sys.exit(2)\n"
+                f"    mode = {mode!r}\n"
+                "    has_to = '--timeout' in args\n"
+                "    if mode == 'blocked_before_work':\n"
+                "        print(json.dumps({'result': {'agent': {'agent_status': 'blocked'}}}))\n"
+                "        sys.exit(0)\n"
+                "    if mode == 'blocked_during_debounce':\n"
+                "        st = 'blocked' if has_to else 'done'\n"
+                "        print(json.dumps({'result': {'agent': {'agent_status': st}}}))\n"
+                "        sys.exit(0)\n"
+                "    if mode == 'genuine_timeout':\n"
+                "        if has_to:\n"
+                "            sys.stderr.write('wait timed out\\n')\n"
+                "            sys.exit(1)\n"
+                "        print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "        sys.exit(0)\n"
+                "    if mode == 'rejected_debounce':\n"
+                "        if has_to:\n"
+                "            sys.stderr.write('agent not found: work-a\\n')\n"
+                "            sys.exit(2)\n"
+                "        print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "        sys.exit(0)\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
-    def test_transcript_claude_pid_exact_and_herdr_cwd_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 1. Blocked before work -> immediate exit 2, single call, only valid --until values
+            c1 = tmp_path / "c1.txt"
+            h1 = tmp_path / "h1"
+            _make_strict_herdr(h1, "blocked_before_work", c1)
+            r1 = self.run_host(
+                ["wait", "work-a", "--until", "working-then-settled", "--settle-debounce", "45", "--json"],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(h1)},
+            )
+            self.assertEqual(r1.returncode, 2, r1.stdout + r1.stderr)
+            self.assertEqual(json.loads(r1.stdout)["state"], "blocked")
+            logged1 = c1.read_text().splitlines()
+            self.assertEqual(len(logged1), 1, logged1)
+            self.assertNotIn("--until error", logged1[0])
+
+            # 2. Blocked during debounce -> immediate exit 2
+            c2 = tmp_path / "c2.txt"
+            h2 = tmp_path / "h2"
+            _make_strict_herdr(h2, "blocked_during_debounce", c2)
+            r2 = self.run_host(
+                ["wait", "work-a", "--until", "settled", "--settle-debounce", "15", "--json"],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(h2)},
+            )
+            self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
+            self.assertEqual(json.loads(r2.stdout)["state"], "blocked")
+
+            # 3. Genuine timeout during debounce -> succeeds with idle
+            c3 = tmp_path / "c3.txt"
+            h3 = tmp_path / "h3"
+            _make_strict_herdr(h3, "genuine_timeout", c3)
+            r3 = self.run_host(
+                ["wait", "work-a", "--until", "settled", "--settle-debounce", "0.2", "--json"],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(h3)},
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertEqual(json.loads(r3.stdout)["state"], "idle")
+
+            # 4. Rejected command during debounce (rc=2) -> must fail loudly, NEVER skip debounce silently
+            c4 = tmp_path / "c4.txt"
+            h4 = tmp_path / "h4"
+            _make_strict_herdr(h4, "rejected_debounce", c4)
+            r4 = self.run_host(
+                ["wait", "work-a", "--until", "settled", "--settle-debounce", "15", "--json"],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(h4)},
+            )
+            self.assertNotEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            self.assertIn("agent not found", r4.stderr)
+
+    def test_transcript_claude_pid_exact_and_herdr_agent_session_and_cwd_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_home = tmp_path / "home"
             work_dir = tmp_path / "worktrees" / "demo_repo" / "feat_a"
             work_dir.mkdir(parents=True)
-            enc_dir = re.sub(r"[^A-Za-z0-9-]", "-", str(work_dir.resolve()))
+            resolved_wd = str(work_dir.resolve())
+            enc_dir = re.sub(r"[^A-Za-z0-9-]", "-", resolved_wd)
             proj_dir = fake_home / ".claude" / "projects" / enc_dir
             proj_dir.mkdir(parents=True)
             sess_dir = fake_home / ".claude" / "sessions"
@@ -2755,14 +2820,14 @@ class TestBstackHost(unittest.TestCase):
             exact_jsonl = proj_dir / "sess-exact.jsonl"
             exact_jsonl.write_text(
                 "\n".join([
-                    json.dumps({"type": "user", "isSidechain": False, "message": {"content": "<system-reminder>ignore</system-reminder>\nFirst question"}}),
-                    json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "thinking", "thinking": "hidden"}, {"type": "text", "text": "First answer"}]}}),
-                    json.dumps({"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "Sidechain noise"}]}}),
-                    json.dumps({"type": "user", "isMeta": True, "message": {"content": "Meta noise"}}),
-                    json.dumps({"type": "user", "isSidechain": False, "message": {"content": [{"type": "tool_result", "content": "huge tool blob"}]}}),
+                    json.dumps({"type": "user", "cwd": resolved_wd, "isSidechain": False, "message": {"content": "<system-reminder>ignore</system-reminder>\nFirst question"}}),
+                    json.dumps({"type": "assistant", "cwd": resolved_wd, "isSidechain": False, "message": {"content": [{"type": "thinking", "thinking": "hidden"}, {"type": "text", "text": "First answer"}]}}),
+                    json.dumps({"type": "assistant", "cwd": resolved_wd, "isSidechain": True, "message": {"content": [{"type": "text", "text": "Sidechain noise"}]}}),
+                    json.dumps({"type": "user", "cwd": resolved_wd, "isMeta": True, "message": {"content": "Meta noise"}}),
+                    json.dumps({"type": "user", "cwd": resolved_wd, "isSidechain": False, "message": {"content": [{"type": "tool_result", "content": "huge tool blob"}]}}),
                     "{malformed json line",
-                    json.dumps({"type": "user", "isSidechain": False, "message": {"content": "Approve tickets 1..7"}}),
-                    json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "text", "text": "Implementation has started on Ticket 01."}]}}),
+                    json.dumps({"type": "user", "cwd": resolved_wd, "isSidechain": False, "message": {"content": "Approve tickets 1..7"}}),
+                    json.dumps({"type": "assistant", "cwd": resolved_wd, "isSidechain": False, "message": {"content": [{"type": "text", "text": "Implementation has started on Ticket 01."}]}}),
                 ]) + "\n",
                 encoding="utf-8",
             )
@@ -2771,20 +2836,20 @@ class TestBstackHost(unittest.TestCase):
             # Newer decoy session in the same directory
             decoy_jsonl = proj_dir / "sess-newer.jsonl"
             decoy_jsonl.write_text(
-                json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "text", "text": "Newer CWD session reply"}]}}) + "\n",
+                json.dumps({"type": "assistant", "cwd": resolved_wd, "isSidechain": False, "message": {"content": [{"type": "text", "text": "Newer CWD session reply"}]}}) + "\n",
                 encoding="utf-8",
             )
             os.utime(decoy_jsonl, (1800000000, 1800000000))
             # Subagent file even newer — must be excluded on CWD fallback
             sub_jsonl = proj_dir / "agent-sub1.jsonl"
             sub_jsonl.write_text(
-                json.dumps({"type": "assistant", "isSidechain": False, "message": {"content": [{"type": "text", "text": "Agent subfile noise"}]}}) + "\n",
+                json.dumps({"type": "assistant", "cwd": resolved_wd, "isSidechain": False, "message": {"content": [{"type": "text", "text": "Agent subfile noise"}]}}) + "\n",
                 encoding="utf-8",
             )
             os.utime(sub_jsonl, (1900000000, 1900000000))
 
             (sess_dir / "42424.json").write_text(
-                json.dumps({"pid": 42424, "sessionId": "sess-exact", "cwd": str(work_dir.resolve())}),
+                json.dumps({"pid": 42424, "sessionId": "sess-exact", "cwd": resolved_wd}),
                 encoding="utf-8",
             )
 
@@ -2798,7 +2863,7 @@ class TestBstackHost(unittest.TestCase):
                 "'label': 'work:feat', 'focused_block_id': 'block:b1', "
                 "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-feat'}]}]}]}))\n"
                 "elif args[:2] == ['block', 'call'] and args[-1] == 'process':\n"
-                f"    print(json.dumps({{'child': {{'pid': 42424, 'name': 'claude', 'cwd': {str(work_dir.resolve())!r}}}, "
+                f"    print(json.dumps({{'child': {{'pid': 42424, 'name': 'claude', 'cwd': {resolved_wd!r}}}, "
                 "'foreground': {'pid': 99999, 'name': 'pytest'}}))\n"
                 "elif args[:1] == ['capture']:\n"
                 "    print('scrolled up screen tail\\n1 new message (click) ↓')\n",
@@ -2817,65 +2882,116 @@ class TestBstackHost(unittest.TestCase):
             self.assertNotIn("Meta noise", r_rex.stdout)
             self.assertNotIn("Newer CWD session reply", r_rex.stdout)
 
-            # Herdr without PID falls back to newest non-agent JSONL in --cwd
-            mock_herdr = tmp_path / "mock-herdr"
-            mock_herdr.write_text(
+            # Herdr protocol-22 agent_session (I1) pins exact session despite newer decoy
+            mock_herdr_ref = tmp_path / "mock-herdr-ref"
+            mock_herdr_ref.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
                 "args = sys.argv[1:]\n"
                 "if args[:2] == ['agent', 'get']:\n"
-                "    print(json.dumps({'result': {'agent': {'name': 'work-feat', 'kind': 'claude', 'agent_status': 'done'}}}))\n"
+                f"    print(json.dumps({{'result': {{'agent': {{'name': 'work-feat', 'agent': 'claude', 'cwd': {resolved_wd!r}, "
+                "'agent_status': 'done', 'agent_session': {'source': 'hook', 'agent': 'claude', 'kind': 'id', 'value': 'sess-exact'}}}}))\n"
                 "elif args[:2] == ['agent', 'read']:\n"
                 "    print('herdr fallback screen')\n",
                 encoding="utf-8",
             )
-            mock_herdr.chmod(mock_herdr.stat().st_mode | stat.S_IXUSR)
-            r_herdr = self.run_host(
-                ["read", "work-feat", "--mode", "transcript", "--turns", "2", "--cwd", str(work_dir)],
-                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr), "HOME": str(fake_home)},
+            mock_herdr_ref.chmod(mock_herdr_ref.stat().st_mode | stat.S_IXUSR)
+            r_href = self.run_host(
+                ["read", "work-feat", "--mode", "transcript", "--turns", "2"],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr_ref), "HOME": str(fake_home)},
             )
-            self.assertEqual(r_herdr.returncode, 0, r_herdr.stdout + r_herdr.stderr)
-            self.assertIn("file=sess-newer.jsonl", r_herdr.stdout)
-            self.assertIn("Newer CWD session reply", r_herdr.stdout)
-            self.assertNotIn("Agent subfile noise", r_herdr.stdout)
+            self.assertEqual(r_href.returncode, 0, r_href.stdout + r_href.stderr)
+            self.assertIn("file=sess-exact.jsonl", r_href.stdout)
+            self.assertIn("Implementation has started on Ticket 01.", r_href.stdout)
 
-    def test_transcript_codex_filters_subagent_and_scaffold_and_event_fallback(self) -> None:
+            # Herdr without session_ref in an AMBIGUOUS 2-session CWD must fail closed to screen (B2)
+            mock_herdr_amb = tmp_path / "mock-herdr-amb"
+            mock_herdr_amb.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print(json.dumps({'result': {'agent': {'name': 'work-feat', 'agent': 'claude', 'agent_status': 'done'}}}))\n"
+                "elif args[:2] == ['agent', 'read']:\n"
+                "    print('herdr fallback screen')\n",
+                encoding="utf-8",
+            )
+            mock_herdr_amb.chmod(mock_herdr_amb.stat().st_mode | stat.S_IXUSR)
+            r_hamb = self.run_host(
+                ["read", "work-feat", "--mode", "transcript", "--turns", "2", "--cwd", str(work_dir)],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr_amb), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_hamb.returncode, 0, r_hamb.stdout + r_hamb.stderr)
+            self.assertIn("[transcript unavailable (ambiguous:", r_hamb.stdout)
+            self.assertIn("herdr fallback screen", r_hamb.stdout)
+
+            # Single unambiguous Claude file in CWD succeeds (still ignoring agent-sub1.jsonl)
+            exact_jsonl.unlink()
+            r_hsingle = self.run_host(
+                ["read", "work-feat", "--mode", "transcript", "--turns", "2", "--cwd", str(work_dir)],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr_amb), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_hsingle.returncode, 0, r_hsingle.stdout + r_hsingle.stderr)
+            self.assertIn("file=sess-newer.jsonl", r_hsingle.stdout)
+            self.assertNotIn("Agent subfile noise", r_hsingle.stdout)
+
+    def test_transcript_codex_pid_subagent_scaffold_mixed_and_cwd_ambiguity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_home = tmp_path / "home"
             work_dir = tmp_path / "wt-p2"
             work_dir.mkdir()
+            resolved_wd = str(work_dir.resolve())
             sdir = fake_home / ".codex" / "sessions" / "2026" / "12" / "18"
             sdir.mkdir(parents=True)
 
             guard_jsonl = sdir / "rollout-guard.jsonl"
             guard_jsonl.write_text(
                 "\n".join([
-                    json.dumps({"type": "session_meta", "payload": {"cwd": str(work_dir.resolve()), "source": {"subagent": {"other": "guardian"}}}}),
+                    json.dumps({"type": "session_meta", "payload": {"cwd": resolved_wd, "source": {"subagent": {"other": "guardian"}}}}),
                     json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Guardian subagent output"}]}}),
                 ]) + "\n",
                 encoding="utf-8",
             )
             os.utime(guard_jsonl, (1900000000, 1900000000))
 
+            # Newer eligible concurrent reviewer rollout in the same CWD (B2 + PID test hardening)
+            reviewer_jsonl = sdir / "rollout-reviewer.jsonl"
+            reviewer_jsonl.write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "payload": {"cwd": resolved_wd, "source": "cli"}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Concurrent reviewer transcript"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(reviewer_jsonl, (1950000000, 1950000000))
+
+            # Main rollout: bare # AGENTS.md instructions (I6), mixed response_item + mirrored & newer event_msg (I6)
             main_jsonl = sdir / "rollout-main.jsonl"
             main_jsonl.write_text(
                 "\n".join([
-                    json.dumps({"type": "session_meta", "payload": {"cwd": str(work_dir.resolve()), "source": "cli"}}),
+                    json.dumps({"type": "session_meta", "payload": {"cwd": resolved_wd, "source": "cli", "pad": "x" * 70000}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions\nsetup block"}]}}),
                     json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /tmp\nrules"}]}}),
                     json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>...</environment_context>"}]}}),
-                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run review on P2"}]}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Please check AGENTS.md rules for P2"}]}}),
                     json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All 3 review groups passed with zero blockers."}]}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "All 3 review groups passed with zero blockers."}}),
+                    json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "Newer event-only follow-up note."}}),
                 ]) + "\n",
                 encoding="utf-8",
             )
             os.utime(main_jsonl, (1800000000, 1800000000))
 
+            pid_log = tmp_path / "lsof_pid.txt"
             mock_lsof = tmp_path / "mock-lsof"
             mock_lsof.write_text(
                 "#!/usr/bin/env python3\n"
-                f"print('n{guard_jsonl}')\n"
-                f"print('n{main_jsonl}')\n",
+                "import sys\n"
+                f"open({str(pid_log)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+                "if '55712' in sys.argv:\n"
+                f"    print('n{guard_jsonl}')\n"
+                f"    print('n{main_jsonl}')\n",
                 encoding="utf-8",
             )
             mock_lsof.chmod(mock_lsof.stat().st_mode | stat.S_IXUSR)
@@ -2890,7 +3006,7 @@ class TestBstackHost(unittest.TestCase):
                 "'label': 'work:p2', 'focused_block_id': 'block:b1', "
                 "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-p2'}]}]}]}))\n"
                 "elif args[:2] == ['block', 'call'] and args[-1] == 'process':\n"
-                f"    print(json.dumps({{'child': {{'pid': 55712, 'name': 'codex', 'cwd': {str(work_dir.resolve())!r}}}}}))\n"
+                f"    print(json.dumps({{'child': {{'pid': 55712, 'name': 'codex', 'cwd': {resolved_wd!r}}}}}))\n"
                 "elif args[:1] == ['capture']:\n"
                 "    print('codex screen fallback')\n",
                 encoding="utf-8",
@@ -2902,26 +3018,40 @@ class TestBstackHost(unittest.TestCase):
                 {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(mock_lsof), "HOME": str(fake_home)},
             )
             self.assertEqual(r_cx.returncode, 0, r_cx.stdout + r_cx.stderr)
-            self.assertIn("runner=codex file=rollout-main.jsonl showing=2/2 turns", r_cx.stdout)
-            self.assertIn("Run review on P2", r_cx.stdout)
+            self.assertIn("-p 55712", pid_log.read_text(encoding="utf-8"))
+            self.assertIn("runner=codex file=rollout-main.jsonl showing=3/3 turns", r_cx.stdout)
+            self.assertIn("Please check AGENTS.md rules for P2", r_cx.stdout)
             self.assertIn("All 3 review groups passed with zero blockers.", r_cx.stdout)
+            self.assertIn("Newer event-only follow-up note.", r_cx.stdout)
+            self.assertEqual(r_cx.stdout.count("All 3 review groups passed with zero blockers."), 1)
             self.assertNotIn("Guardian subagent output", r_cx.stdout)
-            self.assertNotIn("AGENTS.md instructions", r_cx.stdout)
+            self.assertNotIn("Concurrent reviewer transcript", r_cx.stdout)
+            self.assertNotIn("setup block", r_cx.stdout)
 
-            # Older event_msg fallback + CWD resolution (when lsof returns empty)
+            # With empty lsof and TWO same-CWD non-subagent rollouts -> must fail closed to screen (B2)
+            empty_lsof = tmp_path / "empty-lsof"
+            empty_lsof.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            empty_lsof.chmod(empty_lsof.stat().st_mode | stat.S_IXUSR)
+            r_amb = self.run_host(
+                ["read", "work-p2", "--mode", "transcript", "--turns", "2"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(empty_lsof), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_amb.returncode, 0, r_amb.stdout + r_amb.stderr)
+            self.assertIn("[transcript unavailable (ambiguous:", r_amb.stdout)
+            self.assertIn("codex screen fallback", r_amb.stdout)
+
+            # With only 1 non-subagent rollout (event_msg only) + CWD fallback -> succeeds
+            main_jsonl.unlink()
+            reviewer_jsonl.unlink()
             legacy_jsonl = sdir / "rollout-legacy.jsonl"
             legacy_jsonl.write_text(
                 "\n".join([
-                    json.dumps({"type": "session_meta", "payload": {"cwd": str(work_dir.resolve()), "source": "cli"}}),
+                    json.dumps({"type": "session_meta", "payload": {"cwd": resolved_wd, "source": "cli"}}),
                     json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Legacy user prompt"}}),
                     json.dumps({"type": "event_msg", "payload": {"type": "agent_message", "message": "Legacy assistant answer"}}),
                 ]) + "\n",
                 encoding="utf-8",
             )
-            os.utime(legacy_jsonl, (1950000000, 1950000000))
-            empty_lsof = tmp_path / "empty-lsof"
-            empty_lsof.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            empty_lsof.chmod(empty_lsof.stat().st_mode | stat.S_IXUSR)
             r_leg = self.run_host(
                 ["read", "work-p2", "--mode", "transcript", "--turns", "2"],
                 {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(empty_lsof), "HOME": str(fake_home)},
@@ -2930,7 +3060,8 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("file=rollout-legacy.jsonl", r_leg.stdout)
             self.assertIn("Legacy assistant answer", r_leg.stdout)
 
-    def test_transcript_agy_full_recovery_and_safe_fallback(self) -> None:
+    def test_transcript_agy_shifted_full_recovery_and_ambiguity_and_safe_fallback(self) -> None:
+        """Regression tests for I2 (shifted full log step+type check), B2 (multi-open ambiguity), and I5 (bool truncated_fields)."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_home = tmp_path / "home"
@@ -2939,19 +3070,20 @@ class TestBstackHost(unittest.TestCase):
             compact = logs_dir / "transcript.jsonl"
             full = logs_dir / "transcript_full.jsonl"
 
+            # Compact has step 12 (USER_INPUT) and step 25 (PLANNER_RESPONSE truncated);
+            # Full has EXTRA step 20 (GENERIC tool result) inserted at line index 1 so physical indices shift!
             compact.write_text(
                 "\n".join([
-                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck the diff\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"}),
-                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}),
-                    json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Shortened...", "truncated_fields": ["content"]}),
+                    json.dumps({"step_index": 12, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck the diff\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>", "truncated_fields": True}),
+                    json.dumps({"step_index": 25, "type": "PLANNER_RESPONSE", "content": "Shortened...", "truncated_fields": ["content"]}),
                 ]) + "\n",
                 encoding="utf-8",
             )
             full.write_text(
                 "\n".join([
-                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck the diff\n</USER_REQUEST>"}),
-                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}),
-                    json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Complete recovered AGY reply with closing recommendation."}),
+                    json.dumps({"step_index": 12, "type": "USER_INPUT", "content": "<USER_REQUEST>\nCheck the diff\n</USER_REQUEST>"}),
+                    json.dumps({"step_index": 20, "type": "GENERIC", "content": "TOOL RESULT THAT MUST NOT BE ASSISTANT"}),
+                    json.dumps({"step_index": 25, "type": "PLANNER_RESPONSE", "content": "Complete recovered AGY reply with closing recommendation."}),
                 ]) + "\n",
                 encoding="utf-8",
             )
@@ -2989,7 +3121,47 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("runner=agy file=transcript.jsonl showing=2/2 turns", r_ok.stdout)
             self.assertIn("Check the diff", r_ok.stdout)
             self.assertNotIn("ADDITIONAL_METADATA", r_ok.stdout)
+            self.assertNotIn("TOOL RESULT THAT MUST NOT BE ASSISTANT", r_ok.stdout)
             self.assertIn("Complete recovered AGY reply with closing recommendation.", r_ok.stdout)
+
+            # Duplicate conflicting step 25 in full log -> safely retains compact text
+            full.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 25, "type": "PLANNER_RESPONSE", "content": "Conflict A"}),
+                    json.dumps({"step_index": 25, "type": "PLANNER_RESPONSE", "content": "Conflict B"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            r_conf = self.run_host(
+                ["read", "work-agy", "--mode", "transcript", "--turns", "2"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(mock_lsof), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_conf.returncode, 0, r_conf.stdout + r_conf.stderr)
+            self.assertIn("Shortened...", r_conf.stdout)
+            self.assertNotIn("Conflict A", r_conf.stdout)
+
+            # Two open AGY conversations -> ambiguous -> falls back to screen (B2)
+            logs_dir2 = fake_home / ".gemini" / "antigravity-cli" / "brain" / "conv-xyz" / ".system_generated" / "logs"
+            logs_dir2.mkdir(parents=True)
+            (logs_dir2 / "transcript.jsonl").write_text(
+                json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": "Other AGY session"}) + "\n",
+                encoding="utf-8",
+            )
+            dual_lsof = tmp_path / "dual-lsof"
+            dual_lsof.write_text(
+                "#!/usr/bin/env python3\n"
+                f"print('n{logs_dir.parent}')\n"
+                f"print('n{logs_dir2.parent}')\n",
+                encoding="utf-8",
+            )
+            dual_lsof.chmod(dual_lsof.stat().st_mode | stat.S_IXUSR)
+            r_amb = self.run_host(
+                ["read", "work-agy", "--mode", "transcript"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex), "BSTACK_LSOF_BIN": str(dual_lsof), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_amb.returncode, 0, r_amb.stdout + r_amb.stderr)
+            self.assertIn("[transcript unavailable (ambiguous:", r_amb.stdout)
+            self.assertIn("agy screen fallback line", r_amb.stdout)
 
             # Without lsof match, AGY must NOT guess an unrelated conversation -> falls back to screen
             empty_lsof = tmp_path / "empty-lsof"
@@ -3003,7 +3175,259 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("[transcript unavailable", r_fb.stdout)
             self.assertIn("agy screen fallback line", r_fb.stdout)
 
-    def test_transcript_pi_cursor_truncation_and_validation(self) -> None:
+    def test_transcript_fail_closed_known_missing_shell_child_malformed_and_send_if_settled(self) -> None:
+        """Regression tests for B2 (known missing ID), I1 (zsh child + claude fg), I3 (--if-settled), I5 (malformed/surrogate), and N2 (symlink containment & exact max-chars)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            work_dir = tmp_path / "wt-b2"
+            work_dir.mkdir()
+            resolved_wd = str(work_dir.resolve())
+            enc_dir = re.sub(r"[^A-Za-z0-9-]", "-", resolved_wd)
+            proj_dir = fake_home / ".claude" / "projects" / enc_dir
+            proj_dir.mkdir(parents=True)
+            sess_dir = fake_home / ".claude" / "sessions"
+            sess_dir.mkdir(parents=True)
+
+            # 1. B2: Claude PID 101 points to missing "sess-new", while "sess-old.jsonl" exists -> must NOT return sess-old
+            (proj_dir / "sess-old.jsonl").write_text(
+                json.dumps({"type": "assistant", "cwd": resolved_wd, "message": {"content": [{"type": "text", "text": "OLD SESSION ANSWER"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (sess_dir / "101.json").write_text(
+                json.dumps({"pid": 101, "sessionId": "sess-new", "cwd": resolved_wd}),
+                encoding="utf-8",
+            )
+            txt_miss, err_miss = lib.read_target_transcript(
+                runner="claude", pid=101, cwd_hints=[resolved_wd], env={"HOME": str(fake_home)}
+            )
+            self.assertIsNone(txt_miss)
+            self.assertIn("not yet created", err_miss)
+
+            # Empty sess-new.jsonl also triggers fallback (never returns sess-old)
+            (proj_dir / "sess-new.jsonl").write_text("", encoding="utf-8")
+            txt_empty, err_empty = lib.read_target_transcript(
+                runner="claude", pid=101, cwd_hints=[resolved_wd], env={"HOME": str(fake_home)}
+            )
+            self.assertIsNone(txt_empty)
+            self.assertIn("no conversation turns", err_empty)
+            (proj_dir / "sess-new.jsonl").unlink()
+
+            # 2. N2: Symlink escape outside store root is rejected
+            outside = tmp_path / "outside-secret.jsonl"
+            outside.write_text(
+                json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "SECRET"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (proj_dir / "sess-esc.jsonl").symlink_to(outside)
+            (sess_dir / "102.json").write_text(
+                json.dumps({"pid": 102, "sessionId": "sess-esc", "cwd": resolved_wd}),
+                encoding="utf-8",
+            )
+            txt_esc, _ = lib.read_target_transcript(
+                runner="claude", pid=102, cwd_hints=[resolved_wd], env={"HOME": str(fake_home)}
+            )
+            self.assertIsNone(txt_esc)
+            (proj_dir / "sess-esc.jsonl").unlink()
+
+            # 3. I1: Rex child=zsh(15) + foreground=claude(103) must use PID 103 (not 15!)
+            (proj_dir / "sess-103.jsonl").write_text(
+                json.dumps({"type": "assistant", "cwd": resolved_wd, "message": {"content": [{"type": "text", "text": "FG CLAUDE 103 REPLY\ud800"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            (sess_dir / "103.json").write_text(
+                json.dumps({"pid": 103, "sessionId": "sess-103", "cwd": resolved_wd}),
+                encoding="utf-8",
+            )
+            mock_rex_fg = tmp_path / "mock-rex-fg"
+            mock_rex_fg.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1', "
+                "'label': 'work:fg', 'focused_block_id': 'block:b1', "
+                "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-fg'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'process':\n"
+                f"    print(json.dumps({{'child': {{'pid': 15, 'name': 'zsh', 'cwd': {resolved_wd!r}}}, "
+                f"'foreground': {{'pid': 103, 'name': 'claude', 'cwd': {resolved_wd!r}}}}}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    print('fg screen fallback')\n",
+                encoding="utf-8",
+            )
+            mock_rex_fg.chmod(mock_rex_fg.stat().st_mode | stat.S_IXUSR)
+            r_fg = self.run_host(
+                ["read", "work-fg", "--mode", "transcript", "--turns", "2"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex_fg), "HOME": str(fake_home)},
+            )
+            # Also exercises I5 lone surrogate sanitization on stdout!
+            self.assertEqual(r_fg.returncode, 0, r_fg.stdout + r_fg.stderr)
+            self.assertIn("file=sess-103.jsonl", r_fg.stdout)
+            self.assertIn("FG CLAUDE 103 REPLY", r_fg.stdout)
+
+            # 4. I5: Invalid raw UTF-8 in Claude PID file & JSON array from Herdr agent get fall back cleanly
+            (sess_dir / "104.json").write_bytes(b"\xff\xfeinvalid")
+            txt_bad_utf8, err_bad_utf8 = lib.read_target_transcript(
+                runner="claude", pid=104, cwd_hints=[resolved_wd], env={"HOME": str(fake_home)}
+            )
+            self.assertIsNone(txt_bad_utf8)
+            self.assertIn("unreadable claude session registry", err_bad_utf8)
+
+            mock_herdr_arr = tmp_path / "mock-herdr-arr"
+            mock_herdr_arr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print('[]')\n"
+                "elif args[:2] == ['agent', 'read']:\n"
+                "    print('herdr array fallback')\n",
+                encoding="utf-8",
+            )
+            mock_herdr_arr.chmod(mock_herdr_arr.stat().st_mode | stat.S_IXUSR)
+            r_arr = self.run_host(
+                ["read", "work-a", "--mode", "transcript"],
+                {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr_arr), "HOME": str(fake_home)},
+            )
+            self.assertEqual(r_arr.returncode, 0, r_arr.stdout + r_arr.stderr)
+            self.assertIn("[transcript unavailable", r_arr.stdout)
+            self.assertIn("herdr array fallback", r_arr.stdout)
+
+            # Rex capture failure surfaces non-zero error instead of silently returning empty screen (I5)
+            mock_rex_cap_err = tmp_path / "mock-rex-cap-err"
+            mock_rex_cap_err.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1', "
+                "'label': 'work:ce', 'focused_block_id': 'block:b1', "
+                "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-ce'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    print(json.dumps({}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    sys.stderr.write('capture failed: block gone\\n')\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            mock_rex_cap_err.chmod(mock_rex_cap_err.stat().st_mode | stat.S_IXUSR)
+            r_cap_err = self.run_host(
+                ["read", "work-ce", "--mode", "transcript"],
+                {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex_cap_err), "HOME": str(fake_home)},
+            )
+            self.assertNotEqual(r_cap_err.returncode, 0)
+            self.assertIn("capture failed", r_cap_err.stderr)
+
+            # 5. I3: bstack-host send --if-settled guard on Rex (working rejected, done allowed, busy-before-enter rejected)
+            send_log = tmp_path / "send_log.txt"
+            state_mode = tmp_path / "state_mode.txt"
+            mock_rex_send = tmp_path / "mock-rex-send"
+            mock_rex_send.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sl = Path({str(send_log)!r})\n"
+                f"sm = Path({str(state_mode)!r})\n"
+                "args = sys.argv[1:]\n"
+                "mode = sm.read_text().strip()\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1', "
+                "'label': 'work:s', 'focused_block_id': 'block:b1', "
+                "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-s'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    if mode == 'flip_before_enter' and sl.exists() and 'send ' in sl.read_text():\n"
+                "        st = 'working'\n"
+                "    elif mode == 'flip_before_enter':\n"
+                "        st = 'idle'\n"
+                "    else:\n"
+                "        st = mode\n"
+                "    print(json.dumps({'records': [{'state': st, 'app': 'claude', 'updated_at': 't1'}]}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    print('clean prompt')\n"
+                "elif args[:1] in (['send'], ['send-key']):\n"
+                "    prev = sl.read_text() if sl.exists() else ''\n"
+                "    sl.write_text(prev + ' '.join(args) + '\\n')\n",
+                encoding="utf-8",
+            )
+            mock_rex_send.chmod(mock_rex_send.stat().st_mode | stat.S_IXUSR)
+            s_env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex_send), "BSTACK_REX_SEND_DELAY": "0"}
+
+            state_mode.write_text("working", encoding="utf-8")
+            r_busy = self.run_host(["send", "work-s", "hello", "--if-settled"], s_env)
+            self.assertNotEqual(r_busy.returncode, 0)
+            self.assertFalse(send_log.exists())
+
+            state_mode.write_text("done", encoding="utf-8")
+            r_done = self.run_host(["send", "work-s", "hello", "--if-settled", "--json"], s_env)
+            self.assertEqual(r_done.returncode, 0, r_done.stdout + r_done.stderr)
+            self.assertEqual(json.loads(r_done.stdout)["submitted"], True)
+
+            send_log.unlink()
+            state_mode.write_text("flip_before_enter", encoding="utf-8")
+            r_flip = self.run_host(["send", "work-s", "hello", "--if-settled"], s_env)
+            self.assertNotEqual(r_flip.returncode, 0)
+            self.assertIn("partial draft", r_flip.stderr)
+            self.assertNotIn("send-key", send_log.read_text(encoding="utf-8"))
+
+            # Herdr --if-settled: refuses working, allows done
+            h_mode = tmp_path / "h_mode.txt"
+            mock_herdr_s = tmp_path / "mock-herdr-s"
+            mock_herdr_s.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"st = Path({str(h_mode)!r}).read_text().strip()\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['agent', 'get']:\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': st}}}))\n"
+                "elif args[:2] == ['agent', 'prompt']:\n"
+                "    print(json.dumps({'result': {'status': 'sent'}}))\n",
+                encoding="utf-8",
+            )
+            mock_herdr_s.chmod(mock_herdr_s.stat().st_mode | stat.S_IXUSR)
+            hs_env = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_BIN": str(mock_herdr_s)}
+            h_mode.write_text("working", encoding="utf-8")
+            self.assertNotEqual(self.run_host(["send", "work-a", "hi", "--if-settled"], hs_env).returncode, 0)
+            h_mode.write_text("done", encoding="utf-8")
+            r_hd = self.run_host(["send", "work-a", "hi", "--if-settled", "--json"], hs_env)
+            self.assertEqual(r_hd.returncode, 0, r_hd.stdout + r_hd.stderr)
+            self.assertEqual(json.loads(r_hd.stdout)["submitted"], True)
+
+    def test_rex_wait_recovery_after_blocked_snapshot(self) -> None:
+        """Regression test for B3: --until working waits for real recovery after a blocked snapshot."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mock_rex = tmp_path / "mock-rex-rec"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1', "
+                "'label': 'work:b', 'focused_block_id': 'block:b1', "
+                "'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-b'}]}]}]}))\n"
+                "elif args[:2] == ['block', 'call'] and args[-1] == 'program_status':\n"
+                "    print(json.dumps({'records': [{'state': 'blocked', 'app': 'claude', 'updated_at': 't0'}]}))\n"
+                "elif args[:1] == ['events']:\n"
+                "    time.sleep(0.08)\n"
+                "    sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "        'type': 'block_event', 'payload': {'block_id': 'block:b1', 'name': 'program_status_changed',\n"
+                "        'payload': {'record': {'state': 'working', 'updated_at': 't1'}}}}}}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "    time.sleep(1.0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {"REX_BLOCK": "block:b0", "REX_BIN": str(mock_rex)}
+            r_first = self.run_host(["wait", "work-b", "--until", "working-then-settled", "--timeout", "1000", "--json"], env)
+            self.assertEqual(r_first.returncode, 2)
+            self.assertEqual(json.loads(r_first.stdout)["state"], "blocked")
+            # Waiting specifically for --until working does NOT re-fire on blocked; it waits for recovery
+            r_rec = self.run_host(["wait", "work-b", "--until", "working", "--timeout", "1000", "--json"], env)
+            self.assertEqual(r_rec.returncode, 0, r_rec.stdout + r_rec.stderr)
+            self.assertEqual(json.loads(r_rec.stdout)["state"], "working")
+
+    def test_transcript_pi_cursor_ambiguity_exact_truncation_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fake_home = tmp_path / "home"
@@ -3037,14 +3461,17 @@ class TestBstackHost(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # N2: exact --max-chars budget includes omission marker
             pi_txt, pi_err = lib.read_target_transcript(
                 runner="pi", cwd_hints=[resolved_dir], turns=2, max_chars=90, env={"HOME": str(fake_home)}
             )
             self.assertEqual(pi_err, "")
             assert pi_txt is not None
-            self.assertIn("OPENING_SUMMARY", pi_txt)
-            self.assertIn("CLOSING_QUESTION?", pi_txt)
-            self.assertIn("... [omitted", pi_txt)
+            assistant_body = pi_txt.split("--- [assistant] ---\n", 1)[1].rstrip("\n")
+            self.assertLessEqual(len(assistant_body), 90, assistant_body)
+            self.assertIn("OPENING", assistant_body)
+            self.assertIn("CLOSING_QUESTION?", assistant_body)
+            self.assertIn("... [omitted", assistant_body)
 
             cur_txt, cur_err = lib.read_target_transcript(
                 runner="cursor-agent", cwd_hints=[resolved_dir], turns=2, max_chars=0, env={"HOME": str(fake_home)}
@@ -3054,6 +3481,29 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("Cursor ask", cur_txt)
             self.assertNotIn("<timestamp>", cur_txt)
             self.assertIn("Cursor reply", cur_txt)
+
+            # B2: second same-CWD transcript makes Pi & Cursor CWD fallback fail closed
+            (pi_dir / "2026-12-18_def.jsonl").write_text(
+                json.dumps({"type": "session", "cwd": resolved_dir, "id": "def"}) + "\n",
+                encoding="utf-8",
+            )
+            pi_amb, pi_amb_err = lib.read_target_transcript(
+                runner="pi", cwd_hints=[resolved_dir], env={"HOME": str(fake_home)}
+            )
+            self.assertIsNone(pi_amb)
+            self.assertIn("ambiguous", pi_amb_err)
+
+            cur_dir2 = fake_home / ".cursor" / "projects" / cur_enc / "agent-transcripts" / "uuid-2"
+            cur_dir2.mkdir(parents=True)
+            (cur_dir2 / "uuid-2.jsonl").write_text(
+                json.dumps({"role": "assistant", "message": {"content": [{"type": "text", "text": "Other"}]}}) + "\n",
+                encoding="utf-8",
+            )
+            cur_amb, cur_amb_err = lib.read_target_transcript(
+                runner="cursor", cwd_hints=[resolved_dir], env={"HOME": str(fake_home)}
+            )
+            self.assertIsNone(cur_amb)
+            self.assertIn("ambiguous", cur_amb_err)
 
             # CLI arg validation
             mock_herdr = tmp_path / "mock-herdr"

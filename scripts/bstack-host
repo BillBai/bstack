@@ -116,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("target", help="Agent name, tab/window label, or pane/block ID")
     p_send.add_argument("text", help="Prompt text to send")
     p_send.add_argument("--workspace", "--session", dest="workspace", default="")
+    p_send.add_argument(
+        "--if-settled",
+        action="store_true",
+        help="Refuse to send unless the target is currently idle or done (prevents interrupting working panes)",
+    )
     p_send.add_argument("--wait", action="store_true")
     p_send.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
     p_send.add_argument("--report-file", default="")
@@ -366,6 +371,7 @@ def main(argv: list[str]) -> int:
                 timeout_ms=args.timeout,
                 report_file=args.report_file,
                 workspace_id=args.workspace,
+                require_settled=args.if_settled,
             )
             _emit(res, args.json)
             return 2 if (res.get("status") == "blocked" or res.get("state") == "blocked") else 0
@@ -388,17 +394,16 @@ def main(argv: list[str]) -> int:
                 raise lib.BstackError("--turns must be >= 1")
             if args.max_chars < 0:
                 raise lib.BstackError("--max-chars must be >= 0")
-            sys.stdout.write(
-                backend.read(
-                    target=args.target,
-                    mode=args.mode,
-                    lines=args.lines,
-                    workspace_id=args.workspace,
-                    turns=args.turns,
-                    max_chars=args.max_chars,
-                    cwd=args.cwd,
-                )
+            out = backend.read(
+                target=args.target,
+                mode=args.mode,
+                lines=args.lines,
+                workspace_id=args.workspace,
+                turns=args.turns,
+                max_chars=args.max_chars,
+                cwd=args.cwd,
             )
+            sys.stdout.write(lib._sanitize_utf8_text(out))
             return 0
 
         if args.cmd == "focus":

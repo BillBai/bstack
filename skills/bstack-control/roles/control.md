@@ -161,11 +161,11 @@ The owner lands a change in its work session.
 
 By default, keep proactive status updates to 1-line pointers (D20). When the owner asks
 you to unpack a work session's dense output, Grill question, or review finding ("explain
-what `<session>` is saying", "how should I reply?"), read its recent turns
-(`bstack-host read <name> --mode transcript --turns 4 --cwd <worktree>`, plus `--lines 30`
-for live dialogs/progress) and relevant files, then give a clear, plain-language explanation
-with concrete examples and a recommended reply — still letting the owner decide and answer
-in the work session's tab (or relaying only on the owner's explicit word). For sustained
-back-and-forth walkthroughs on an active work session, offer to attach a read-only
-side-by-side pair companion ([../references/sessions.md](../references/sessions.md),
-"Pair companions").
+what `<session>` is saying", "how should I reply?"), run two reads — a short live screen
+check (`bstack-host read <name> --lines 30` for dialogs/progress) and recent transcript turns
+(`bstack-host read <name> --mode transcript --turns 4 --cwd <worktree>`) — plus the relevant
+files, then give a clear, plain-language explanation with concrete examples and a recommended
+reply — still letting the owner decide and answer in the work session's tab (or relaying only
+on the owner's explicit word). For sustained back-and-forth walkthroughs on an active work
+session, offer to attach a read-only side-by-side pair companion
+([../references/sessions.md](../references/sessions.md), "Pair companions").

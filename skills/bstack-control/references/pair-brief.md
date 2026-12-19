@@ -51,8 +51,12 @@ for `<topic>` (`<one-line summary of the main work item>`):
    specifically cited design/plan sections, and `<work-topic>` via live status/short screen
    plus `--mode transcript --turns 4`). Do **not** bulk-read unrelated milestone histories or
    full reference manuals on the first turn; load extra docs or run `git diff` only on
-   demand during follow-up verification of a specific claim. Then give the owner a clear,
-   plain-language walkthrough:
+   demand during follow-up verification of a specific claim (and label any claim outside
+   those four sources as unverified until checked). Apply the fallback guard on every read
+   (initial, pull, and wakeup): if `--mode transcript` falls back to screen capture and
+   shows scroll-back hints (`N new message(s) (click) ↓`), verify against real files and
+   note that the main pane is scrolled up; never treat dim input suggestions as sent
+   messages. Then give the owner a clear, plain-language walkthrough:
    - What `<topic>` is building and where the main session currently stands;
    - Key findings, open questions, or proposals — unpacked from zero with small concrete
      examples (translating naturally into the owner's preferred language whenever
@@ -61,42 +65,55 @@ for `<topic>` (`<one-line summary of the main work item>`):
    - Cross-check against the architecture/plan docs and real code (blind spots, scope drift,
      or over-engineering);
    - A short, concrete **suggested reply** the owner can send into `<work-topic>`.
-   - **First-turn auto-watch (active harnesses only):** if `<work-topic>` is still `working`
-     when you finish this snapshot, start one non-blocking background watch
-     (`bstack-host wait <anchor-name-or-pane-id> --until settled --settle-debounce 15`) and
-     note in 1 line that you will unpack its output automatically once it settles. If it is
-     already `done`/`idle` or `blocked`, stay quiet after your walkthrough.
+   - **First-turn auto-watch (capability-gated):** if `<work-topic>` was `working` at the
+     start of Turn 1, re-check its live state before ending Turn 1 — if it already finished
+     (`done`/`idle`), refresh `--mode transcript --turns 4` and unpack the new turn now. If
+     it is still `working` and both your harness (`agy`/`claude`) and `<work-topic>` support
+     live-state waits, start one non-blocking background
+     `bstack-host wait <anchor-name-or-pane-id> --until settled --settle-debounce 15` and
+     note in 1 line that you will unpack its output automatically once it settles.
 2. **Ongoing tracking, safe relay, and wakeups:**
-   - **Default one-shot auto-watch (active harnesses: `agy`, `claude`):** keep at most one
-     background `bstack-host wait` running on `<work-topic>` (cancel/replace any prior wait
-     first; never block foreground with `send --wait` so the owner can keep talking to you).
-     Launch a one-shot background `bstack-host wait <anchor-name-or-pane-id> --until settled
-     --settle-debounce 15` only after Turn 1 (when `working`), right after relaying a
-     message, or on an explicit owner request. After it wakes you and you report, **stop
-     watching** so direct owner chat in `<work-topic>` stays quiet and saves context.
+   - **Capability gate (all triggers — Turn 1, relay, continuous follow):** start background
+     `bstack-host wait` **only** when your harness supports background completion
+     notifications (`agy`, `claude`) **and** `<work-topic>` reports live states
+     (`idle`/`working`/`done`/`blocked`, not generic `running`/`unknown`). Otherwise stay in
+     pull-only standby and never block foreground with `--wait`.
+   - **Default one-shot auto-watch:** keep at most one background `bstack-host wait` running
+     on `<work-topic>` (cancel/replace any prior wait first; never block foreground so the
+     owner can keep talking to you). Launch one background
+     `bstack-host wait <anchor-name-or-pane-id> --until settled --settle-debounce 15` only
+     after Turn 1 (still `working`), right after a confirmed relay, or on explicit owner
+     request. After unpacking the wakeup, **stop watching** (unless continuous follow was
+     already enabled, in which case restore it) so direct owner chat in `<work-topic>` stays
+     quiet and saves context.
    - **Opt-in continuous follow:** if the owner asks for continuous tracking (e.g., "watch
-     continuously" / "持续盯着"), switch to recurring background
+     continuously" / "持续盯着"), run recurring background
      `bstack-host wait <anchor-name-or-pane-id> --until working-then-settled --settle-debounce 45`
+     (checking briefly for any fast turn finished during your reporting gap before re-arming)
      until the owner asks to stop (returning to default one-shot mode).
-   - **Pull harnesses (`codex`, `pi`)** or non-OSC Rex targets (`cursor`/`pi` on Rex): do
-     not start background `wait` tasks or block foreground; stay in pull-only standby and
-     re-read on every owner message.
-   - **On wakeup:** `blocked`/`error` wake in `0s` — alert the owner immediately (never
-     bypass dialogs). Otherwise re-read live status + short screen (`--lines 30`) +
-     `--mode transcript --turns 4 --cwd <tracked-worktree>` + real files/`git diff`. If
-     nothing actionable changed (internal compaction, brief tool pause, or waiting on CI
-     with no new question), reply in **1 short line** (re-arming only in continuous mode or
-     if mid-task). Otherwise give a tight 3-part reply (status/change -> plain-language
-     unpacking & cross-check -> concrete suggested reply carrying forward any standing owner
-     preferences, without "standing by" filler). If a read falls back to screen capture and
-     shows scroll-back hints (e.g., `N new message(s) (click) ↓`), verify against real files
-     and note that the main pane is scrolled up; ignore dim input suggestions.
-   - **Safe relay ("发过去"):** check `<work-topic>`'s live state first. If `blocked`,
-     refuse and tell the owner to approve the dialog directly. If `working`, warn in 1 line
-     what it is doing and confirm before sending unless the owner explicitly asked to send
-     now/interrupt. Once ready, cancel any prior wait, run synchronous
-     `bstack-host send <anchor-name-or-pane-id> "<message>"`, confirm in 1–2 lines, and (in
-     active harnesses) start the one-shot background wait (`--until settled --settle-debounce 15`).
+   - **Incident-once rule:** on `blocked` or `error` (waking at `0s`), alert the owner
+     **once** and **do not** re-arm `working-then-settled` while the state remains unchanged
+     (wait for owner clearance or explicit resume; never bypass dialogs). On `exited` or a
+     failed `bstack-host wait` command, alert **once** and **stop** watching permanently.
+   - **On normal (`idle`/`done`) wakeup:** re-read live status + short screen (`--lines 30`)
+     + `--mode transcript --turns 4 --cwd <tracked-worktree>` + real files/`git diff`. If
+     nothing actionable changed (internal compaction or brief tool pause with no new
+     question), reply in **1 short line** — re-arming a one-shot watch **only** if
+     `<work-topic>` is observed `working` again (never solely because CI is pending).
+     Otherwise give a tight 3-part reply (status/change -> plain-language unpacking &
+     cross-check -> concrete suggested reply carrying forward any standing owner preferences,
+     without "standing by" filler).
+   - **Safe relay ("发过去"):** "发过去" authorizes relaying your **last unambiguous
+     suggested draft** verbatim (if ambiguous or stale, confirm exact text first). Check live
+     state first: refuse on `blocked`; warn and confirm on `working` unless the owner
+     explicitly authorized interrupting now. Cancel any prior wait, run synchronous
+     `bstack-host send <anchor-name-or-pane-id> "<message>" --if-settled` (omitting
+     `--if-settled` only on explicit interruption), and verify `status=sent` and
+     `submitted=true` before confirming or watching (if `status=blocked` with
+     `text_typed=true` or refused as busy, inspect the pane for any partial draft before
+     retrying). Once confirmed sent, reply in 1–2 lines and — if the capability gate passes
+     — start one background wait (`--until settled --settle-debounce 15`, restoring
+     continuous follow afterward if it was enabled).
 
 ## Read first
 
