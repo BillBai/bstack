@@ -1670,17 +1670,45 @@ def _find_project_ctrl_session(
     clean_label = lib.format_tab_label(pe.name, "ctrl").lower()
     clean_name = lib.sanitize_agent_name(clean_label, f"ctrl-{proj_low}").lower()
 
-    reserved_other_labels: set[str] = set()
-    reserved_other_names: set[str] = set()
-    for other in catalog_project_names:
-        o_low = str(other or "").strip().lower()
-        if not o_low or o_low == proj_low:
-            continue
-        o_lbl = lib.format_tab_label(other, "ctrl").lower()
-        reserved_other_labels.add(o_lbl)
-        o_nm = lib.sanitize_agent_name(o_lbl, f"ctrl-{o_low}").lower()
-        if o_nm != clean_name:
-            reserved_other_names.add(o_nm)
+    effective_catalog: list[str] = [str(p).strip() for p in catalog_project_names if str(p or "").strip()]
+    if not any(p.lower() == proj_low for p in effective_catalog):
+        effective_catalog.append(pe.name.strip())
+
+    label_owners: dict[str, set[str]] = {}
+    lossless_topic_owners: dict[str, set[str]] = {}
+    clean_name_owners: dict[str, set[str]] = {}
+    sanitized_base_owners: dict[str, set[str]] = {}
+    for cp in effective_catalog:
+        cp_low = cp.lower()
+        cp_lbl = lib.format_tab_label(cp, "ctrl").lower()
+        cp_topic = lib.normalize_coordinator_base(cp_lbl, strip_legacy_suffixes=False).lower()
+        cp_nm = lib.sanitize_agent_name(cp_lbl, f"ctrl-{cp_low}").lower()
+        cp_slug = re.sub(r"[^a-z0-9_-]+", "-", cp_low).strip("-")
+        cp_san_topic = cp_nm[5:] if cp_nm.startswith("ctrl-") else cp_nm
+        label_owners.setdefault(cp_lbl, set()).add(cp_low)
+        if cp_topic:
+            lossless_topic_owners.setdefault(cp_topic, set()).add(cp_low)
+        if cp_nm:
+            clean_name_owners.setdefault(cp_nm, set()).add(cp_low)
+        if cp_san_topic:
+            sanitized_base_owners.setdefault(cp_san_topic, set()).add(cp_low)
+        if cp_slug:
+            sanitized_base_owners.setdefault(cp_slug, set()).add(cp_low)
+
+    reserved_other_labels = {lbl for lbl, owners in label_owners.items() if proj_low not in owners}
+    reserved_other_names = {nm for nm, owners in clean_name_owners.items() if proj_low not in owners}
+    clean_label_is_unique = len(label_owners.get(clean_label, set())) == 1
+    clean_name_is_unique = len(clean_name_owners.get(clean_name, set())) == 1
+
+    def _longest_legacy_owners(topic: str, owners_map: dict[str, set[str]]) -> set[str]:
+        cand = topic.strip().lower()
+        while re.search(r"-[1-9]\d*$", cand):
+            cand = re.sub(r"-[1-9]\d*$", "", cand)
+            if not cand:
+                break
+            if cand in owners_map:
+                return owners_map[cand]
+        return set()
 
     def _effective_tab_label(sess: dict[str, str]) -> str:
         tl = sess.get("tab_label", "").strip().lower()
@@ -1730,12 +1758,14 @@ def _find_project_ctrl_session(
             continue
 
         has_ctrl_tab = full_label.startswith("ctrl:")
-        exact_tab = full_label == clean_label
-        legacy_tab = (
-            has_ctrl_tab
-            and not exact_tab
-            and lib.normalize_coordinator_base(full_label, strip_legacy_suffixes=True).lower() == proj_low
-        )
+        exact_tab = clean_label_is_unique and full_label == clean_label
+        legacy_tab = False
+        if has_ctrl_tab and not exact_tab:
+            full_topic = lib.normalize_coordinator_base(full_label, strip_legacy_suffixes=False).lower()
+            leg_owners = lossless_topic_owners.get(full_topic) or _longest_legacy_owners(
+                full_topic, lossless_topic_owners
+            )
+            legacy_tab = len(leg_owners) == 1 and proj_low in leg_owners
         # A conflicting lossless ctrl:<other-project> tab label disqualifies sanitized-name collisions
         if has_ctrl_tab and not exact_tab and not legacy_tab:
             continue
@@ -1752,19 +1782,20 @@ def _find_project_ctrl_session(
         else:
             sole_occupant = True
 
-        exact_ctrl_legacy_name = bool(
-            (
-                sname.startswith("ctrl-")
-                and lib.normalize_coordinator_base(sname, strip_legacy_suffixes=True).lower() in (proj_low, proj_slug)
-            )
-            or (
-                proj_slug
-                and re.match(
-                    rf"^(?:control-{re.escape(proj_slug)}|{re.escape(proj_slug)}-(?:ctrl|control))(?:-[1-9]\d*)?$",
-                    sname,
-                )
-            )
-        )
+        exact_ctrl_legacy_name = False
+        if not has_ctrl_tab:
+            if sname.startswith("ctrl-"):
+                sname_topic = sname[5:].strip()
+                leg_name_owners = _longest_legacy_owners(sname_topic, sanitized_base_owners)
+                exact_ctrl_legacy_name = len(leg_name_owners) == 1 and proj_low in leg_name_owners
+            else:
+                m_alt = re.match(r"^(?:control-([a-z0-9_-]+)|([a-z0-9_-]+)-(?:ctrl|control))(?:-[1-9]\d*)?$", sname)
+                if m_alt:
+                    alt_base = (m_alt.group(1) or m_alt.group(2) or "").strip()
+                    alt_owners = sanitized_base_owners.get(alt_base) or _longest_legacy_owners(
+                        alt_base, sanitized_base_owners
+                    )
+                    exact_ctrl_legacy_name = len(alt_owners) == 1 and proj_low in alt_owners
 
         rank: int | None = None
         if exact_tab and sname == clean_name:
@@ -1773,7 +1804,7 @@ def _find_project_ctrl_session(
             rank = 1
         elif exact_tab and sole_occupant:
             rank = 2
-        elif (not has_ctrl_tab) and sname == clean_name:
+        elif (not has_ctrl_tab) and clean_name_is_unique and sname == clean_name:
             rank = 3
         elif legacy_tab and (sname.startswith("ctrl-") or sname == full_label or sole_occupant):
             rank = 4

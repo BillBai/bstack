@@ -4616,6 +4616,524 @@ sys.exit(9)
             self.assertIn("ALREADY SUBMITTED", r_to.stderr)
             self.assertIn("do not replay", r_to.stderr)
 
+    def test_r3_b07a_b05h_s06_herdr_cross_ws_scoping_native_wait_and_recovery_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "herdr_r3.json"
+            lf = tmp_path / "herdr_r3.log"
+            mock_h = tmp_path / "mock-herdr-r3"
+            mock_h.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "def ws_filter():\n"
+                "    return args[args.index('--workspace') + 1] if '--workspace' in args else st.get('default_ws', '')\n"
+                "if args[:2] == ['workspace', 'list']:\n"
+                "    print(json.dumps({'result': {'workspaces': [{'workspace_id': 'w1', 'label': 'demo'}, {'workspace_id': 'w2', 'label': 'other'}]}}))\n"
+                "elif args[:2] == ['tab', 'list']:\n"
+                "    wf = ws_filter()\n"
+                "    tabs = [t for t in st['tabs'] if not wf or t['workspace_id'] == wf]\n"
+                "    print(json.dumps({'result': {'tabs': tabs}}))\n"
+                "elif args[:2] == ['pane', 'list']:\n"
+                "    wf = ws_filter()\n"
+                "    panes = [p for p in st['panes'] if not wf or p['workspace_id'] == wf]\n"
+                "    print(json.dumps({'result': {'panes': panes}}))\n"
+                "elif args[:2] == ['agent', 'list']:\n"
+                "    print(json.dumps({'result': {'agents': st['agents']}}))\n"
+                "elif args[:2] == ['tab', 'rename']:\n"
+                "    for t in st['tabs']:\n"
+                "        if t['tab_id'] == args[2]: t['label'] = args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['agent', 'rename']:\n"
+                "    for a in st['agents']:\n"
+                "        if a['pane_id'] == args[2]: a['name'] = '' if args[3] == '--clear' else args[3]\n"
+                "    save()\n"
+                "elif args[:2] == ['pane', 'rename']:\n"
+                "    pid, lbl = (args[3], '') if '--clear' in args else (args[2], args[3])\n"
+                "    for p in st['panes']:\n"
+                "        if p['pane_id'] == pid: p['label'] = lbl\n"
+                "    save()\n"
+                "elif args[:2] == ['tab', 'create']:\n"
+                "    ws = args[args.index('--workspace') + 1]\n"
+                "    lbl = args[args.index('--label') + 1]\n"
+                "    tid, pid = f'{ws}:t9', f'{ws}:p9'\n"
+                "    st['tabs'].append({'tab_id': tid, 'workspace_id': ws, 'label': lbl})\n"
+                "    st['panes'].append({'pane_id': pid, 'tab_id': tid, 'workspace_id': ws, 'label': ''})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'tab': {'tab_id': tid}, 'root_pane': {'pane_id': pid}}}))\n"
+                "elif args[:2] == ['agent', 'start']:\n"
+                "    if st.get('start_blocked'):\n"
+                "        print(json.dumps({'error': {'code': 'agent_not_ready'}}), file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    pid = args[args.index('--pane') + 1]\n"
+                "    pane = next(p for p in st['panes'] if p['pane_id'] == pid)\n"
+                "    st['agents'].append({'name': args[2], 'kind': 'claude', 'agent_status': 'idle', 'pane_id': pid, 'tab_id': pane['tab_id'], 'workspace_id': pane['workspace_id']})\n"
+                "    save()\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': 'idle'}}}))\n"
+                "elif args[:2] == ['agent', 'prompt']:\n"
+                "    q = st.setdefault('prompt_outcomes', [])\n"
+                "    act = q.pop(0) if q else {'rc': 0, 'state': 'idle'}\n"
+                "    save()\n"
+                "    if act.get('rc', 0) != 0:\n"
+                "        print(act.get('err', 'error'), file=sys.stderr)\n"
+                "        sys.exit(act['rc'])\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': act.get('state', 'idle')}}}))\n"
+                "elif args[:2] == ['agent', 'wait']:\n"
+                "    # Reject unsupported --until values (like 'error') just like Herdr 0.9.5\n"
+                "    valid_until = {'idle', 'working', 'blocked', 'done', 'unknown'}\n"
+                "    requested = []\n"
+                "    i = 0\n"
+                "    while i < len(args):\n"
+                "        if args[i] == '--until' and i + 1 < len(args):\n"
+                "            val = args[i + 1]\n"
+                "            if val not in valid_until:\n"
+                "                print(f'invalid --until value: {val}', file=sys.stderr)\n"
+                "                sys.exit(2)\n"
+                "            requested.append(val)\n"
+                "            i += 2\n"
+                "        else:\n"
+                "            i += 1\n"
+                "    want = set(requested) if requested else {'idle', 'done', 'blocked'}\n"
+                "    q = st.setdefault('wait_states', [])\n"
+                "    matched = None\n"
+                "    while q:\n"
+                "        cur = q.pop(0)\n"
+                "        if cur in want:\n"
+                "            matched = cur\n"
+                "            break\n"
+                "    save()\n"
+                "    if matched is None:\n"
+                "        print(json.dumps({'error': {'code': 'timeout'}}), file=sys.stderr)\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'result': {'agent': {'agent_status': matched}}}))\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_h.chmod(mock_h.stat().st_mode | stat.S_IXUSR)
+            env_w1 = {"HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w1", "HERDR_TAB_ID": "w1:t0", "HERDR_PANE_ID": "w1:p0", "HERDR_BIN": str(mock_h)}
+
+            # 1. B07a: Caller in w1; w2 has agent 'legacy' on w2:p1 AND pane label 'legacy' on w2:p2
+            cross_ws_state = {
+                "default_ws": "w1",
+                "tabs": [
+                    {"tab_id": "w1:t0", "workspace_id": "w1", "label": "ctrl:home"},
+                    {"tab_id": "w2:t1", "workspace_id": "w2", "label": "ctrl:other"},
+                    {"tab_id": "w2:t2", "workspace_id": "w2", "label": "misc"},
+                ],
+                "panes": [
+                    {"pane_id": "w1:p0", "tab_id": "w1:t0", "workspace_id": "w1", "label": ""},
+                    {"pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2", "label": ""},
+                    {"pane_id": "w2:p2", "tab_id": "w2:t2", "workspace_id": "w2", "label": "legacy"},
+                ],
+                "agents": [
+                    {"name": "ctrl-home", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p0", "tab_id": "w1:t0", "workspace_id": "w1"},
+                    {"name": "legacy", "kind": "claude", "agent_status": "idle", "pane_id": "w2:p1", "tab_id": "w2:t1", "workspace_id": "w2"},
+                ],
+            }
+            sf.write_text(json.dumps(cross_ws_state), encoding="utf-8")
+            lf.write_text("", encoding="utf-8")
+            # Implicit from w1: MUST NOT match w2's 'legacy' in rename or handoff (preview or live)
+            for argv in (
+                ["rename", "legacy", "--name", "new", "--dry-run", "--json"],
+                ["rename", "legacy", "--name", "new", "--json"],
+                ["handoff", "--from", "legacy", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--dry-run", "--json"],
+                ["handoff", "--from", "legacy", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"],
+            ):
+                res = self.run_host(argv, env_w1)
+                self.assertEqual(res.returncode, 1, argv)
+                self.assertIn("not found", res.stderr)
+            # Explicit --workspace w2 catches ambiguity across w2:t1 and w2:t2
+            r_w2 = self.run_host(["rename", "legacy", "--name", "new", "--workspace", "w2", "--json"], env_w1)
+            self.assertEqual(r_w2.returncode, 1)
+            self.assertIn("Ambiguous Herdr target", r_w2.stderr)
+            # Outside Herdr (no HERDR_WORKSPACE_ID): second-pass check in w2 ALSO catches ambiguity
+            env_out = {"HERDR_BIN": str(mock_h)}
+            r_out = self.run_host(["rename", "legacy", "--name", "new", "--host", "herdr", "--json"], env_out)
+            self.assertEqual(r_out.returncode, 1)
+            self.assertIn("Ambiguous Herdr target", r_out.stderr)
+            self.assertNotIn('"rename"', lf.read_text(encoding="utf-8"))
+
+            # 2. B05-H + S06: Native --wait on handoff + all recovery stages
+            def base_w1(**extra: object) -> dict:
+                d = {
+                    "default_ws": "w1",
+                    "tabs": [{"tab_id": "w1:t0", "workspace_id": "w1", "label": "ctrl:demo"}],
+                    "panes": [{"pane_id": "w1:p0", "tab_id": "w1:t0", "workspace_id": "w1", "label": ""}],
+                    "agents": [{"name": "ctrl-demo", "kind": "claude", "agent_status": "idle", "pane_id": "w1:p0", "tab_id": "w1:t0", "workspace_id": "w1"}],
+                }
+                d.update(extra)
+                return d
+
+            # 2a. Native --wait returning blocked after submission -> exit 2, submitted=True, stage=boot_prompt/after_submit
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 0, "state": "blocked"}])), encoding="utf-8")
+            r_blk = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--wait", "--timeout", "500", "--json"],
+                env_w1,
+            )
+            self.assertEqual(r_blk.returncode, 2, r_blk.stdout + r_blk.stderr)
+            d_blk = json.loads(r_blk.stdout)
+            self.assertTrue(d_blk["submitted"])
+            self.assertEqual(d_blk["prompt_stage"], "boot_prompt")
+            self.assertEqual(d_blk["delivery_stage"], "after_submit")
+            self.assertFalse(d_blk["draft_pasted"])
+            p_calls = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines() if '"agent", "prompt"' in x]
+            self.assertEqual(len(p_calls), 1)
+            self.assertIn("--wait", p_calls[0])
+
+            # 2b. Fast completion -> exit 0, completed/done
+            sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 0, "state": "done"}])), encoding="utf-8")
+            r_fast = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--wait", "--timeout", "500", "--json"],
+                env_w1,
+            )
+            self.assertEqual(r_fast.returncode, 0, r_fast.stdout + r_fast.stderr)
+            d_fast = json.loads(r_fast.stdout)
+            self.assertEqual(d_fast["status"], "completed")
+            self.assertEqual(d_fast["state"], "done")
+            self.assertTrue(d_fast["submitted"])
+
+            # 2c. agent_prompt_stalled / timeout -> exit 1 with ALREADY SUBMITTED (submitted=true)
+            for err_code in ("agent_prompt_stalled", "timeout"):
+                sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 1, "err": json.dumps({"error": {"code": err_code}})}])), encoding="utf-8")
+                r_err = self.run_host(
+                    ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--wait", "--timeout", "500", "--json"],
+                    env_w1,
+                )
+                self.assertEqual(r_err.returncode, 1)
+                self.assertIn("ALREADY SUBMITTED", r_err.stderr)
+
+            # 2d. Unresolved state on rc=0 (e.g. 'working') -> exit 1 with ALREADY SUBMITTED
+            sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 0, "state": "working"}])), encoding="utf-8")
+            r_unres = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--wait", "--timeout", "500", "--json"],
+                env_w1,
+            )
+            self.assertEqual(r_unres.returncode, 1)
+            self.assertIn("ALREADY SUBMITTED", r_unres.stderr)
+
+            # 2e. S06 stages: startup blocked, boot pre-submit blocked, first-prompt settled blocked, first-prompt timeout
+            sf.write_text(json.dumps(base_w1(start_blocked=True)), encoding="utf-8")
+            r_s0 = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env_w1)
+            self.assertEqual(r_s0.returncode, 2)
+            d_s0 = json.loads(r_s0.stdout)
+            self.assertEqual((d_s0["submitted"], d_s0["prompt_stage"], d_s0["delivery_stage"], d_s0["draft_pasted"]), (False, "startup", "startup", False))
+
+            sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 1, "err": json.dumps({"error": {"code": "agent_blocked"}})}])), encoding="utf-8")
+            r_s1 = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"], env_w1)
+            self.assertEqual(r_s1.returncode, 2)
+            d_s1 = json.loads(r_s1.stdout)
+            self.assertEqual((d_s1["submitted"], d_s1["prompt_stage"], d_s1["delivery_stage"], d_s1["draft_pasted"]), (False, "boot_prompt", "before_paste", False))
+
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 0, "state": "blocked"}])), encoding="utf-8")
+            r_s2 = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "hello", "--json"], env_w1)
+            self.assertEqual(r_s2.returncode, 2)
+            d_s2 = json.loads(r_s2.stdout)
+            self.assertFalse(d_s2["submitted"])
+            self.assertTrue(d_s2["first_prompt_submitted"])
+            self.assertEqual((d_s2["prompt_stage"], d_s2["delivery_stage"], d_s2["draft_pasted"]), ("first_prompt", "after_submit", False))
+            self.assertEqual(sum(1 for ln in lf.read_text(encoding="utf-8").splitlines() if '"agent", "prompt"' in ln), 1)
+
+            sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 1, "err": json.dumps({"error": {"code": "timeout"}})}])), encoding="utf-8")
+            r_s3 = self.run_host(["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "hello", "--json"], env_w1)
+            self.assertEqual(r_s3.returncode, 1)
+            self.assertIn("first_prompt_submitted=true", r_s3.stderr)
+            self.assertIn("submitted=false", r_s3.stderr)
+
+            # 2f. Split-wait path (send with on_submitted + wait=True) skips initial idle/done without invalid --until error
+            hb = lib.HerdrBackend(binary=str(mock_h), env=env_w1)
+            for init_st in ("idle", "done"):
+                lf.write_text("", encoding="utf-8")
+                sf.write_text(json.dumps(base_w1(prompt_outcomes=[{"rc": 0, "state": "sent"}], wait_states=[init_st, "working", "blocked"])), encoding="utf-8")
+                sent_cb: list[dict] = []
+                res_sw = hb.send(target="ctrl-demo", text="go", wait=True, timeout_ms=500, on_submitted=sent_cb.append)
+                self.assertEqual(len(sent_cb), 1)
+                self.assertEqual(res_sw["status"], "blocked")
+                self.assertEqual(res_sw["state"], "blocked")
+                self.assertNotIn('"error"', lf.read_text(encoding="utf-8"))
+
+    def test_r3_b05r_b09_s06_rex_pre_enter_idle_eof_missed_working_and_first_prompt_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_r3.json"
+            lf = tmp_path / "rex_r3.log"
+            mock_r = tmp_path / "mock-rex-r3"
+            mock_r.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == args[-2]: w['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == args[-2]: b['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': 'ctrl:demo', 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'shell'}]}]})\n"
+                "    save()\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "elif args[:2] == ['window', 'move']: sys.exit(0)\n"
+                "elif args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    mode = st['mode']\n"
+                "    if m == 'program_status':\n"
+                "        if mode == 'refreshed_pre_enter':\n"
+                "            if st.get('entered'): recs = [{'state': 'working', 'updated_at': 't2'}]\n"
+                "            elif st.get('pasted'): recs = [{'state': 'idle', 'updated_at': 't1'}]\n"
+                "            else: recs = [{'state': 'idle', 'updated_at': 't0'}]\n"
+                "        elif mode == 'startup_idle_eof':\n"
+                "            recs = [{'state': 'idle', 'updated_at': 't0'}] if st.get('entered') else []\n"
+                "        elif mode == 'startup_idle_delayed_dialog':\n"
+                "            recs = [{'state': 'idle', 'updated_at': 't0'}] if st.get('entered') else []\n"
+                "        elif mode == 'missed_working_event':\n"
+                "            if not st.get('entered'): recs = []\n"
+                "            else:\n"
+                "                n = st.get('ps_after_enter', 0)\n"
+                "                st['ps_after_enter'] = n + 1\n"
+                "                save()\n"
+                "                recs = [{'state': 'working', 'updated_at': 'w1'}] if n == 0 else [{'state': 'idle', 'updated_at': 'i2'}]\n"
+                "        elif mode == 'first_prompt_error':\n"
+                "            if st.get('entered'): recs = [{'state': 'error', 'updated_at': 'e1'}]\n"
+                "            else: recs = [{'state': 'idle', 'updated_at': 't0'}]\n"
+                "        elif mode == 'first_prompt_timeout':\n"
+                "            if st.get('entered'): recs = [{'state': 'working', 'updated_at': 'w1'}]\n"
+                "            else: recs = [{'state': 'idle', 'updated_at': 't0'}]\n"
+                "        else:\n"
+                "            recs = []\n"
+                "        print(json.dumps({'records': recs}))\n"
+                "    elif m == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'codex', 'pid': 55}}))\n"
+                "    elif m == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "elif args[:1] == ['capture']:\n"
+                "    mode = st['mode']\n"
+                "    if mode == 'startup_idle_delayed_dialog' and st.get('entered_at') and (time.time() - st['entered_at']) >= 0.12:\n"
+                "        print('Approve action?\\nYes, proceed')\n"
+                "    else:\n"
+                "        print('ready >')\n"
+                "elif args[:1] == ['send']:\n"
+                "    st['pasted'] = True\n"
+                "    save()\n"
+                "elif args[:1] == ['send-key']:\n"
+                "    st['entered'] = True\n"
+                "    st['entered_at'] = time.time()\n"
+                "    save()\n"
+                "elif args[:1] == ['events']:\n"
+                "    mode = st['mode']\n"
+                "    def emit(s_val, upd):\n"
+                "        sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "            'type': 'block_event', 'payload': {'block_id': 'block:b2', 'name': 'program_status_changed',\n"
+                "            'payload': {'record': {'state': s_val, 'updated_at': upd}}}}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    for _ in range(80):\n"
+                "        if json.loads(sf.read_text(encoding='utf-8')).get('entered'): break\n"
+                "        time.sleep(0.01)\n"
+                "    if json.loads(sf.read_text(encoding='utf-8')).get('entered'):\n"
+                "        if mode == 'refreshed_pre_enter':\n"
+                "            emit('idle', 't1'); time.sleep(0.02); emit('working', 't2'); time.sleep(0.02); emit('blocked', 't3'); time.sleep(1.0)\n"
+                "        elif mode == 'startup_idle_eof':\n"
+                "            emit('idle', 't0'); time.sleep(0.03)\n"
+                "        elif mode == 'startup_idle_delayed_dialog':\n"
+                "            emit('idle', 't0'); time.sleep(1.5)\n"
+                "        elif mode == 'missed_working_event':\n"
+                "            time.sleep(0.04); emit('idle', 'i2'); time.sleep(1.0)\n"
+                "        elif mode == 'first_prompt_error':\n"
+                "            emit('error', 'e1'); time.sleep(1.0)\n"
+                "        elif mode == 'first_prompt_timeout':\n"
+                "            emit('working', 'w1'); time.sleep(1.0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_r.chmod(mock_r.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b1",
+                "REX_BIN": str(mock_r),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_PASTE_SETTLE_SEC": "0",
+                "BSTACK_REPORT_SETTLE_SEC": "0",
+            }
+            init = lambda m: {
+                "mode": m,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }
+
+            # 1. B05-R: refreshed pre-Enter idle(t1) + working(t2) + blocked(t3) WITHOUT report file -> exit 2, 1 Enter
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("refreshed_pre_enter")), encoding="utf-8")
+            r1 = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r1.returncode, 2, r1.stdout + r1.stderr)
+            self.assertEqual(json.loads(r1.stdout)["status"], "blocked")
+            self.assertEqual(sum(1 for ln in lf.read_text(encoding="utf-8").splitlines() if json.loads(ln)[:1] == ["send-key"]), 1)
+
+            # 2. B05-R: no baseline -> ignored startup idle NOT accepted on EOF even with stale report file
+            stale_rp = tmp_path / "stale.md"
+            stale_rp.write_text("old report\n", encoding="utf-8")
+            sf.write_text(json.dumps(init("startup_idle_eof")), encoding="utf-8")
+            r2 = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--report-file", str(stale_rp), "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r2.returncode, 1)
+            self.assertIn("ALREADY SUBMITTED", r2.stderr)
+
+            # 3. B05-R: ignored startup idle keeps screen polling active so delayed approval returns exit 2
+            sf.write_text(json.dumps(init("startup_idle_delayed_dialog")), encoding="utf-8")
+            r3 = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1200", "--json"],
+                env,
+            )
+            self.assertEqual(r3.returncode, 2, r3.stdout + r3.stderr)
+            self.assertEqual(json.loads(r3.stdout)["status"], "blocked")
+
+            # 4. B05-R: fresh working snapshot + missed working event + newer idle event & live idle -> completed (exit 0)
+            sf.write_text(json.dumps(init("missed_working_event")), encoding="utf-8")
+            r4 = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "1000", "--json"],
+                env,
+            )
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            d4 = json.loads(r4.stdout)
+            self.assertEqual(d4["status"], "completed")
+            self.assertEqual(d4["state"], "idle")
+
+            # 5. B09: --first-prompt returning OSC error MUST NOT send boot command (1 send, 1 Enter, exit 1)
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("first_prompt_error")), encoding="utf-8")
+            r5 = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "first", "--json"],
+                env,
+            )
+            self.assertEqual(r5.returncode, 1)
+            self.assertIn("first_prompt_submitted=true", r5.stderr)
+            self.assertIn("submitted=false", r5.stderr)
+            self.assertIn("window:w2/block:b2", r5.stderr)
+            c5 = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in c5 if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in c5 if c[:1] == ["send-key"]), 1)
+
+            # 6. S06: --first-prompt wait timeout after Enter reports first_prompt_submitted=true and boot withheld
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps(init("first_prompt_timeout")), encoding="utf-8")
+            r6 = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "first", "--timeout", "200", "--json"],
+                env,
+            )
+            self.assertEqual(r6.returncode, 1)
+            self.assertIn("first_prompt_submitted=true", r6.stderr)
+            self.assertIn("submitted=false", r6.stderr)
+            c6 = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for c in c6 if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in c6 if c[:1] == ["send-key"]), 1)
+
+    def test_r3_b02_rex_malformed_empty_ls_and_concurrent_post_create_owner_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "rex_b02_r3.json"
+            lf = tmp_path / "rex_b02_r3.log"
+            mock_r = tmp_path / "mock-rex-b02-r3"
+            mock_r.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save(): sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['whoami', '--json']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'window_id': 'window:w1', 'block_id': 'block:b1'}))\n"
+                "elif args[:2] == ['window', 'ls']:\n"
+                "    st['ls_calls'] = st.get('ls_calls', 0) + 1\n"
+                "    save()\n"
+                "    if st.get('empty_on_ls_call') == st['ls_calls']:\n"
+                "        print('{}')\n"
+                "    else:\n"
+                "        print(json.dumps({'session_id': 'session:s1', 'label': 'demo', 'windows': st['windows']}))\n"
+                "elif args[:2] == ['window', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        if w['window_id'] == args[-2]: w['label'] = args[-1]\n"
+                "    save()\n"
+                "elif args[:2] == ['block', 'rename']:\n"
+                "    for w in st['windows']:\n"
+                "        for b in w['layers'][0]['blocks']:\n"
+                "            if b['block_id'] == args[-2]: b['label'] = args[-1]\n"
+                "    if st.get('inject_dup_after_rename') and args[-2] == 'block:b2':\n"
+                "        st['windows'].append({'window_id': 'window:w3', 'label': 'ctrl:demo', 'focused_block_id': 'block:b3',\n"
+                "                              'layers': [{'blocks': [{'block_id': 'block:b3', 'label': 'ctrl-demo'}]}]})\n"
+                "    save()\n"
+                "elif args[:2] == ['window', 'new']:\n"
+                "    st['windows'].append({'window_id': 'window:w2', 'label': 'ctrl:demo', 'focused_block_id': 'block:b2',\n"
+                "                          'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'shell'}]}]})\n"
+                "    save()\n"
+                "    print(json.dumps({'window_id': 'window:w2', 'block_ids': ['block:b2']}))\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_r.chmod(mock_r.stat().st_mode | stat.S_IXUSR)
+            env = {"REX_BLOCK": "block:b1", "REX_BIN": str(mock_r), "BSTACK_REX_SEND_DELAY": "0"}
+
+            # 1. Malformed '{}' window ls right before create rejects launch and rolls back cleanly
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "empty_on_ls_call": 2,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }), encoding="utf-8")
+            r_empty = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"],
+                env,
+            )
+            self.assertEqual(r_empty.returncode, 1)
+            self.assertIn("Malformed rex window ls", r_empty.stderr)
+            self.assertNotIn('"window", "new"', lf.read_text(encoding="utf-8"))
+            w1_after = json.loads(sf.read_text(encoding="utf-8"))["windows"][0]
+            self.assertEqual(w1_after["label"], "ctrl:demo")
+            self.assertEqual(w1_after["layers"][0]["blocks"][0]["label"], "ctrl-demo")
+
+            # 2. Concurrent competing owner appearing right after create withholds ALL prompt input
+            lf.write_text("", encoding="utf-8")
+            sf.write_text(json.dumps({
+                "inject_dup_after_rename": True,
+                "windows": [{"window_id": "window:w1", "label": "ctrl:demo", "focused_block_id": "block:b1",
+                             "layers": [{"blocks": [{"block_id": "block:b1", "label": "ctrl-demo"}]}]}],
+            }), encoding="utf-8")
+            r_dup = self.run_host(
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--json"],
+                env,
+            )
+            self.assertEqual(r_dup.returncode, 1)
+            self.assertIn("withholding prompt delivery", r_dup.stderr)
+            self.assertIn("window:w2/block:b2", r_dup.stderr)
+            dup_log = lf.read_text(encoding="utf-8")
+            self.assertNotIn('"send"', dup_log)
+            self.assertNotIn('"send-key"', dup_log)
+
 
 if __name__ == "__main__":
     unittest.main()

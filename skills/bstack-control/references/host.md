@@ -94,12 +94,19 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
    - **Directory trust dialogs & failure safety:** never bypass a trust or approval prompt.
      If `bstack-host handoff` exits `2` (`status=blocked`), the rename succeeded and the fresh
      `ctrl:<base>` tab is waiting for owner approval — tell the owner to approve it directly
-     in `ctrl:<base>` (do not roll back or send keys). Check `submitted`, `draft_pasted`, and
-     `prompt_stage` for recovery after owner approval:
-     - `submitted=false, draft_pasted=false`: approving the dialog alone does **not** deliver
-       the withheld prompt(s); inspect `<returned-pane-id>` via `bstack-host read` and send
-       any withheld `--first-prompt` and `/bstack-control <role>` (or `/skill:bstack-control
-       <role>` for `pi`) only if missing.
+     in `ctrl:<base>` (do not roll back or send keys). Check `submitted`,
+     `first_prompt_submitted`, `draft_pasted`, `prompt_stage`, and `delivery_stage` for
+     recovery after owner approval:
+     - `submitted=false, draft_pasted=false` (and no `first_prompt_submitted=true`): approving
+       the dialog alone does **not** deliver the withheld prompt(s); inspect `<returned-pane-id>`
+       via `bstack-host read` and send any withheld `--first-prompt` and `/bstack-control <role>`
+       (or `/skill:bstack-control <role>` for `pi`) only if missing.
+     - `first_prompt_submitted=true, submitted=false` (including if `--first-prompt` later
+       timed out or errored after Enter): the optional `--first-prompt` was already submitted,
+       while the boot prompt (`/bstack-control <role>` / `/skill:bstack-control <role>`) is
+       still withheld. Inspect `<returned-pane-id>` via `bstack-host read`, do not replay the
+       first prompt or blindly close the fresh tab, and send only the boot prompt once the
+       first prompt has settled.
      - `draft_pasted=true, submitted=false`: text was pasted into the input box right before
        Enter was withheld; inspect `<returned-pane-id>` after approval and submit the pending
        draft (or send only what is missing) without duplicating text.

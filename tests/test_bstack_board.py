@@ -1316,6 +1316,111 @@ class TestBstackBoard(unittest.TestCase):
         live_micro = [{"host": "rex", "name": "ctrl-microservice", "label": "Window 1", "state": "idle", "pane_id": "b_m", "tab_id": "wm", "workspace_id": "sm"}]
         self.assertIsNone(board._find_project_ctrl_session(pe_svc, st_svc, live_micro, catalog_project_names=["service"]))
 
+    def test_r3_b06_ambiguous_sanitized_names_truncation_and_numeric_legacy_base(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws_dot = tmp_path / "api.v2_workspace"
+            ws_dash = tmp_path / "api-v2_workspace"
+            (ws_dot / "control").mkdir(parents=True)
+            (ws_dash / "control").mkdir(parents=True)
+            pe_dot = board.ProjectEntry(name="api.v2", workspace=ws_dot, checkout=None)
+            pe_dash = board.ProjectEntry(name="api-v2", workspace=ws_dash, checkout=None)
+            st_dot = board.StatusDoc(title="Status: api.v2", needs_you=["approve dot"])
+            st_dash = board.StatusDoc(title="Status: api-v2", needs_you=["approve dash"])
+
+            # 1. Generic Window 1 / ctrl-api-v2 (and legacy ctrl-api-v2-2) must bind NEITHER api.v2 nor api-v2
+            for generic_name in ("ctrl-api-v2", "ctrl-api-v2-2", "api-v2-ctrl"):
+                with self.subTest(generic_name=generic_name):
+                    live_amb = [{
+                        "host": "rex", "name": generic_name, "label": "Window 1",
+                        "state": "idle", "pane_id": "b_amb", "tab_id": "w1", "workspace_id": "s1",
+                    }]
+                    snap_amb = board.BoardSnapshot(
+                        role="chief", cwd=tmp_path, collected_at="12:00", disk="100 GB",
+                        status=board.StatusDoc(title="Status: chief"), archive=[],
+                        live_sessions=live_amb,
+                        projects=[(pe_dot, st_dot, [], []), (pe_dash, st_dash, [], [])],
+                    )
+                    proj_cards = {c.title: c for g in board._build_chief_projects_section(snap_amb, 60).groups for c in g.cards}
+                    self.assertIsNone(proj_cards["api.v2"].focus_target)
+                    self.assertIsNone(proj_cards["api-v2"].focus_target)
+                    needs_groups = {g.label.split(" (", 1)[0]: g.cards for g in board._build_chief_needs_section(snap_amb, 60).groups}
+                    self.assertIsNone(needs_groups["api.v2"][0].focus_target)
+                    self.assertIsNone(needs_groups["api-v2"][0].focus_target)
+
+            # 2. Lossless ctrl:api.v2 and ctrl:api.v2-2 uniquely select ONLY api.v2
+            for exact_lbl in ("ctrl:api.v2", "ctrl:api.v2-2"):
+                live_lbl = [{
+                    "host": "rex", "name": "ctrl-api-v2", "label": exact_lbl,
+                    "state": "idle", "pane_id": "b_dot", "tab_id": "w1", "workspace_id": "s1",
+                }]
+                snap_lbl = board.BoardSnapshot(
+                    role="chief", cwd=tmp_path, collected_at="12:00", disk="100 GB",
+                    status=board.StatusDoc(title="Status: chief"), archive=[],
+                    live_sessions=live_lbl,
+                    projects=[(pe_dot, st_dot, [], []), (pe_dash, st_dash, [], [])],
+                )
+                proj_cards = {c.title: c for g in board._build_chief_projects_section(snap_lbl, 60).groups for c in g.cards}
+                self.assertEqual(proj_cards["api.v2"].focus_target["pane_id"], "b_dot")
+                self.assertIsNone(proj_cards["api-v2"].focus_target)
+
+            # 3. Verified project-specific control/status.md pane ID still resolves ONLY its owning project
+            (ws_dot / "control" / "status.md").write_text("Coordinator pane: block:b_owned\n", encoding="utf-8")
+            live_owned = [{
+                "host": "rex", "name": "ctrl-api-v2", "label": "Window 1",
+                "state": "idle", "pane_id": "block:b_owned", "tab_id": "w1", "workspace_id": "s1",
+            }]
+            self.assertEqual(
+                board._find_project_ctrl_session(pe_dot, st_dot, live_owned, catalog_project_names=["api.v2", "api-v2"])["pane_id"],
+                "block:b_owned",
+            )
+            self.assertIsNone(
+                board._find_project_ctrl_session(pe_dash, st_dash, live_owned, catalog_project_names=["api.v2", "api-v2"])
+            )
+
+            # 4. Two long project names sharing the same 32-char sanitized prefix stay unbound on generic window
+            long_a = "very-long-platform-service-alpha-one"
+            long_b = "very-long-platform-service-alpha-two"
+            pe_la = board.ProjectEntry(name=long_a, workspace=None, checkout=None)
+            pe_lb = board.ProjectEntry(name=long_b, workspace=None, checkout=None)
+            trunc_name = board.lib.sanitize_agent_name(f"ctrl:{long_a}", "ctrl-long").lower()
+            self.assertEqual(trunc_name, board.lib.sanitize_agent_name(f"ctrl:{long_b}", "ctrl-long").lower())
+            live_trunc_generic = [{
+                "host": "rex", "name": trunc_name, "label": "Window 1",
+                "state": "idle", "pane_id": "b_tr", "tab_id": "w1", "workspace_id": "s1",
+            }]
+            self.assertIsNone(board._find_project_ctrl_session(pe_la, st_dot, live_trunc_generic, catalog_project_names=[long_a, long_b]))
+            self.assertIsNone(board._find_project_ctrl_session(pe_lb, st_dash, live_trunc_generic, catalog_project_names=[long_a, long_b]))
+            live_trunc_typed = [{
+                "host": "rex", "name": trunc_name, "label": f"ctrl:{long_a}",
+                "state": "idle", "pane_id": "b_tr", "tab_id": "w1", "workspace_id": "s1",
+            }]
+            self.assertEqual(
+                board._find_project_ctrl_session(pe_la, st_dot, live_trunc_typed, catalog_project_names=[long_a, long_b])["pane_id"],
+                "b_tr",
+            )
+            self.assertIsNone(board._find_project_ctrl_session(pe_lb, st_dash, live_trunc_typed, catalog_project_names=[long_a, long_b]))
+
+            # 5. Numeric project base preserved in legacy lookup: ctrl:service-2026-2 -> service-2026 (NOT service)
+            pe_svc = board.ProjectEntry(name="service", workspace=None, checkout=None)
+            pe_s26 = board.ProjectEntry(name="service-2026", workspace=None, checkout=None)
+            for live_case in (
+                [{"host": "rex", "name": "ctrl-service-2026-2", "label": "ctrl:service-2026-2", "state": "idle", "pane_id": "b_s26_2", "tab_id": "w1", "workspace_id": "s1"}],
+                [{"host": "rex", "name": "ctrl-service-2026-2", "label": "Window 1", "state": "idle", "pane_id": "b_s26_2", "tab_id": "w1", "workspace_id": "s1"}],
+            ):
+                snap_num = board.BoardSnapshot(
+                    role="chief", cwd=tmp_path, collected_at="12:00", disk="100 GB",
+                    status=board.StatusDoc(title="Status: chief"), archive=[],
+                    live_sessions=live_case,
+                    projects=[(pe_svc, st_dot, [], []), (pe_s26, st_dash, [], [])],
+                )
+                pc = {c.title: c for g in board._build_chief_projects_section(snap_num, 60).groups for c in g.cards}
+                self.assertIsNone(pc["service"].focus_target)
+                self.assertEqual(pc["service-2026"].focus_target["pane_id"], "b_s26_2")
+                ng = {g.label.split(" (", 1)[0]: g.cards for g in board._build_chief_needs_section(snap_num, 60).groups}
+                self.assertIsNone(ng["service"][0].focus_target)
+                self.assertEqual(ng["service-2026"][0].focus_target["pane_id"], "b_s26_2")
+
 
 if __name__ == "__main__":
     unittest.main()
