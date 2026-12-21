@@ -1592,6 +1592,112 @@ class TestBstackReview(unittest.TestCase):
             self.assertIn("tab_closed=false", r3.stdout)
             self.assertNotIn('"window", "close"', lf3.read_text(encoding="utf-8"))
 
+    def test_rex_resume_unsubmitted_error_preserves_pending_draft_without_verifying_or_repasting(self) -> None:
+        """Regression test for Astra B6: bstack-review --resume handles unsubmitted error dict without closing or re-pasting."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            base, cand = make_test_repo(repo)
+            out_dir = tmp_path / "out-unsub"
+            out_dir.mkdir()
+            (out_dir / "review-state.json").write_text(
+                json.dumps({
+                    "run_id": "rev-unsub123",
+                    "host": "rex",
+                    "repo_dir": str(repo),
+                    "base_sha": base,
+                    "candidate_sha": cand,
+                    "before_head": cand,
+                    "before_status": "",
+                    "workspace_id": "session:s1",
+                    "tab_id": "window:w2",
+                    "pane_id": "block:b2",
+                    "label": "rev:unsub",
+                    "agent_name": "rev-unsub",
+                    "runner": "codex",
+                    "report_path": str(out_dir / "report.md"),
+                    "notes_path": str(out_dir / "notes.md"),
+                    "delivery": "Read prompt.md and write report.md.",
+                    "status": "blocked",
+                    "delivery_state": "not_sent",
+                    "submitted": False,
+                    "keep_tab": False,
+                }),
+                encoding="utf-8",
+            )
+            lf = tmp_path / "unsub.log"
+            sf = tmp_path / "unsub.state"
+            sf.write_text(json.dumps({"pasted": False}), encoding="utf-8")
+            mr = tmp_path / "mr-unsub"
+            mr.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"lf = Path({str(lf)!r})\n"
+                f"sf = Path({str(sf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh: fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w2', 'label': 'rev:unsub', "
+                "'focused_block_id': 'block:b2', 'layers': [{'blocks': [{'block_id': 'block:b2', 'label': 'rev-unsub'}]}]}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    if m == 'program_status':\n"
+                "        print(json.dumps({'records': [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]}))\n"
+                "    elif m == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': True}]}))\n"
+                "    elif m == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'codex', 'pid': 99}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    if st.get('pasted'):\n"
+                "        print('────────\\n› [Pasted Content 400 chars]\\n────────')\n"
+                "    else:\n"
+                "        print('────────\\n› Ask Codex to do anything\\n────────')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['send']:\n"
+                "    st['pasted'] = True; sf.write_text(json.dumps(st), encoding='utf-8'); sys.exit(0)\n"
+                "if args[:1] in (['send-key'], ['events']):\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mr.chmod(mr.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BIN": str(mr),
+                "REX_BLOCK": "block:b0",
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_SUBMIT_CONFIRM_SEC": "0.05",
+                "BSTACK_REX_ENTER_RETRY_DELAY": "0",
+                "BSTACK_REX_ENTER_RETRIES": "1",
+            }
+            r1 = self.run_review(["--resume", str(out_dir)], env=env)
+            self.assertEqual(r1.returncode, 1, r1.stdout + r1.stderr)
+            self.assertIn("status=error", r1.stdout)
+            self.assertIn("state=unsubmitted", r1.stdout)
+            self.assertIn("submitted=false", r1.stdout)
+            self.assertIn("draft_pasted=true", r1.stdout)
+            self.assertIn("delivery_state=delivery_pending", r1.stdout)
+            self.assertNotIn("status=partial", r1.stdout)
+            self.assertNotIn('"window", "close"', lf.read_text(encoding="utf-8"))
+            saved = json.loads((out_dir / "review-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "failed")
+            self.assertEqual(saved["delivery_state"], "delivery_pending")
+            self.assertFalse(saved["submitted"])
+            self.assertTrue(saved["draft_pasted"])
+
+            # Next --resume while pane is still idle must refuse to re-paste
+            lf.write_text("", encoding="utf-8")
+            r2 = self.run_review(["--resume", str(out_dir)], env=env)
+            self.assertEqual(r2.returncode, 1)
+            self.assertIn("delivery_state=delivery_pending", r2.stdout)
+            self.assertNotIn('"send"', lf.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

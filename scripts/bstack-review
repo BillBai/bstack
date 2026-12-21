@@ -782,26 +782,70 @@ def _resume_review(out_dir_arg: str, timeout_ms: int | None, keep_tab_override: 
                 notes_path=notes_path,
             )
             return 1
+        if res.get("status") == "error":
+            err_state = str(res.get("state") or "error")
+            draft_pasted = bool(res.get("draft_pasted", False))
+            text_typed = bool(res.get("text_typed", draft_pasted))
+            st["status"] = "failed"
+            st["submitted"] = False
+            st["draft_pasted"] = draft_pasted
+            st["delivery_state"] = "delivery_pending" if draft_pasted else "not_sent"
+            _save_state(state_file, st)
+            print("status=error")
+            print(f"state={err_state}")
+            print("submitted=false")
+            print(f"draft_pasted={'true' if draft_pasted else 'false'}")
+            print(f"text_typed={'true' if text_typed else 'false'}")
+            print(f"delivery_state={st['delivery_state']}")
+            print(f"out_dir={out_dir}")
+            print(f"report_path={report_path}")
+            if run_id:
+                print(f"run_id={run_id}")
+            note = str(res.get("note") or f"Review prompt delivery failed ({err_state}).")
+            print(f"[FAIL] {note}", file=sys.stderr)
+            _print_failure_diagnostics(
+                backend=backend,
+                target=pane_id,
+                workspace_id=workspace_id,
+                notes_path=notes_path,
+            )
+            return 1
         if res.get("status") != "blocked" and str(res.get("state") or "") != "blocked":
             res, allow_auto_close = _revalidate_after_wait(res)
 
     end_state = str(res.get("state") or "")
     if res.get("status") == "blocked" or end_state == "blocked":
+        draft_pasted = bool(res.get("draft_pasted", False))
         if res.get("submitted") or st.get("delivery_state") == "delivered":
             st["delivery_state"] = "delivered"
             st["submitted"] = True
+            st["draft_pasted"] = False
+        elif draft_pasted:
+            st["delivery_state"] = "delivery_pending"
+            st["submitted"] = False
+            st["draft_pasted"] = True
         else:
             st["delivery_state"] = "not_sent"
             st["submitted"] = False
+            st["draft_pasted"] = False
         st["status"] = "blocked"
         _save_state(state_file, st)
         print("status=blocked")
         print(f"label={label}")
         print(f"agent_name={agent_name}")
-        print(
-            f"next_action=Approve the dialog in tab '{label}', then run: "
-            f"bstack-review --resume {shlex.quote(str(out_dir))}"
-        )
+        if draft_pasted and not st["submitted"]:
+            print("submitted=false")
+            print("draft_pasted=true")
+            print("text_typed=true")
+            print(
+                f"next_action=Approve the dialog in tab '{label}', inspect/submit the pending draft without re-pasting, "
+                f"then run: bstack-review --resume {shlex.quote(str(out_dir))}"
+            )
+        else:
+            print(
+                f"next_action=Approve the dialog in tab '{label}', then run: "
+                f"bstack-review --resume {shlex.quote(str(out_dir))}"
+            )
         return 2
 
     if res.get("submitted"):
@@ -1212,8 +1256,15 @@ def main(argv: list[str]) -> int:
 
         if res.get("status") == "blocked":
             submitted_now = bool(res.get("submitted", False))
+            draft_pasted = bool(res.get("draft_pasted", False))
             state_payload["submitted"] = submitted_now
-            state_payload["delivery_state"] = "delivered" if submitted_now else "not_sent"
+            state_payload["draft_pasted"] = draft_pasted and not submitted_now
+            if submitted_now:
+                state_payload["delivery_state"] = "delivered"
+            elif draft_pasted:
+                state_payload["delivery_state"] = "delivery_pending"
+            else:
+                state_payload["delivery_state"] = "not_sent"
             state_payload["status"] = "blocked"
             _save_state(state_file, state_payload)
             print("status=blocked")
@@ -1224,10 +1275,19 @@ def main(argv: list[str]) -> int:
             print(f"out_dir={out_dir}")
             print(f"report_path={report_path}")
             print(f"run_id={run_id}")
-            print(
-                f"next_action=Approve the trust/approval dialog in tab '{label}', then run: "
-                f"bstack-review --resume {shlex.quote(str(out_dir))}"
-            )
+            if draft_pasted and not submitted_now:
+                print("submitted=false")
+                print("draft_pasted=true")
+                print("text_typed=true")
+                print(
+                    f"next_action=Approve the trust/approval dialog in tab '{label}', inspect/submit the pending draft "
+                    f"without re-pasting, then run: bstack-review --resume {shlex.quote(str(out_dir))}"
+                )
+            else:
+                print(
+                    f"next_action=Approve the trust/approval dialog in tab '{label}', then run: "
+                    f"bstack-review --resume {shlex.quote(str(out_dir))}"
+                )
             return 2
 
         if args.no_wait:

@@ -101,9 +101,12 @@ def _env_float(env: dict[str, str], key: str, default: float) -> float:
     if raw is None or raw == "":
         return default
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError as exc:
         raise BstackError(f"Invalid numeric value for {key}: '{raw}'") from exc
+    if not math.isfinite(val):
+        raise BstackError(f"Invalid non-finite value for {key}: '{raw}'")
+    return val
 
 
 def format_workspace_label(label: str) -> str:
@@ -3820,17 +3823,7 @@ class RexBackend:
         self.paste_settle_s = _env_float(self.env, "BSTACK_REX_PASTE_SETTLE_SEC", 0.5)
         self.submit_confirm_s = _env_float(self.env, "BSTACK_REX_SUBMIT_CONFIRM_SEC", 1.0)
         self.enter_retry_delay_s = _env_float(self.env, "BSTACK_REX_ENTER_RETRY_DELAY", 0.3)
-        enter_retries_raw = _env_float(self.env, "BSTACK_REX_ENTER_RETRIES", 2.0)
-        for _k, _v in (
-            ("BSTACK_REX_SEND_DELAY", self.send_delay_s),
-            ("BSTACK_REX_PASTE_SETTLE_SEC", self.paste_settle_s),
-            ("BSTACK_REX_SUBMIT_CONFIRM_SEC", self.submit_confirm_s),
-            ("BSTACK_REX_ENTER_RETRY_DELAY", self.enter_retry_delay_s),
-            ("BSTACK_REX_ENTER_RETRIES", enter_retries_raw),
-        ):
-            if not math.isfinite(_v):
-                raise BstackError(f"Invalid non-finite value for {_k}: '{_v}'")
-        self.enter_retries = max(0, int(enter_retries_raw))
+        self.enter_retries = max(0, int(_env_float(self.env, "BSTACK_REX_ENTER_RETRIES", 2.0)))
 
     def ensure_available(self) -> None:
         if not shutil.which(self.bin) and not Path(self.bin).is_file():
@@ -3906,8 +3899,10 @@ class RexBackend:
             return False, None
         return True, records[0]
 
-    def _block_program_status(self, block_id: str, session_id: str = "") -> dict[str, Any] | None:
-        _, record = self._query_block_program_status(block_id, session_id)
+    def _block_program_status(
+        self, block_id: str, session_id: str = "", *, timeout_s: float | None = None
+    ) -> dict[str, Any] | None:
+        _, record = self._query_block_program_status(block_id, session_id, timeout_s=timeout_s)
         return record
 
     def _block_process(
@@ -3935,14 +3930,20 @@ class RexBackend:
         except json.JSONDecodeError:
             return {}
 
-    def _block_bracketed_paste(self, block_id: str, session_id: str = "") -> bool:
-        res = _run([self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "modes"], check=False)
+    def _block_bracketed_paste(
+        self, block_id: str, session_id: str = "", *, timeout_s: float | None = None
+    ) -> bool:
+        res = _run(
+            [self.bin, "block", "call", *self._session_arg(session_id), "-b", block_id, "modes"],
+            check=False,
+            timeout_s=timeout_s,
+        )
         if res.returncode != 0 or not res.stdout.strip():
             return False
         try:
             for m in json.loads(res.stdout).get("modes") or []:
                 if isinstance(m, dict) and m.get("name") == "bracketed_paste":
-                    return bool(m.get("set"))
+                    return m.get("set") is True
         except json.JSONDecodeError:
             pass
         return False
@@ -4345,10 +4346,12 @@ class RexBackend:
 
     @staticmethod
     def _format_send_payload(text: str, *, bracketed_paste: bool) -> str:
-        """Wrap non-empty text in DECSET 2004 bracketed paste when supported, stripping embedded markers."""
-        if not bracketed_paste or not text:
+        """Normalize line endings and wrap non-empty text in DECSET 2004 bracketed paste when supported."""
+        if not text:
             return text
         sanitized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if not bracketed_paste:
+            return sanitized
         sanitized = sanitized.replace(BRACKETED_PASTE_START, "").replace(BRACKETED_PASTE_END, "")
         return f"{BRACKETED_PASTE_START}{sanitized}{BRACKETED_PASTE_END}"
 
@@ -4453,12 +4456,63 @@ class RexBackend:
         max_attempts = 1 + max(0, self.enter_retries)
         attempts = 1
 
+        def _rem_probe_timeout() -> float | None:
+            if deadline is None:
+                return None
+            rem = deadline - time.monotonic()
+            return max(0.05, rem)
+
+        def _deadline_expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
         def _is_fresh_transition(st_val: str, upd_val: str) -> bool:
             if upd_val and upd_val in ignored_upds:
                 return False
             if st_val in ("working", "blocked", "error", "exited"):
                 return True
             return bool(upd_val and upd_val != baseline_upd)
+
+        def _classify_blocked_event(
+            detail: str,
+            *,
+            buffered_events: list[dict[str, Any]],
+            attempt_no: int,
+        ) -> dict[str, Any]:
+            """Always verify whether the pasted draft is still unsubmitted before treating blocked as submitted."""
+            if _deadline_expired():
+                return {
+                    "outcome": "capture_failed",
+                    "state": "capture_failed",
+                    "detail": "deadline expired before verifying blocked draft state",
+                    "enter_attempts": attempt_no,
+                }
+            try:
+                cap_ok, tail, _ = self._capture_dialog_tail_checked(
+                    block_id, session_id, timeout_s=_rem_probe_timeout()
+                )
+            except BstackError as exc:
+                return {
+                    "outcome": "capture_failed",
+                    "state": "capture_failed",
+                    "detail": str(exc),
+                    "enter_attempts": attempt_no,
+                }
+            draft_stuck = cap_ok and bool(tail) and self._draft_visible_in_tail(text, pre_paste_tail, tail)
+            if draft_stuck:
+                return {
+                    "outcome": "blocked_unsubmitted",
+                    "state": "blocked",
+                    "detail": detail,
+                    "enter_attempts": attempt_no,
+                }
+            if for_wait and buffered_events:
+                stream.prepend_events(buffered_events)
+            return {
+                "outcome": "blocked_after_submit",
+                "state": "blocked",
+                "detail": detail,
+                "enter_attempts": attempt_no,
+            }
 
         def _drain_stream_for_confirmation(buffered: list[dict[str, Any]]) -> tuple[str, str]:
             while True:
@@ -4478,7 +4532,7 @@ class RexBackend:
                     upd = str(rec.get("updated_at") or "")
                     if _is_fresh_transition(st, upd):
                         if st == "blocked":
-                            return "blocked_after_submit", "blocked"
+                            return "blocked_event", "blocked"
                         return "confirmed", st
             return "", ""
 
@@ -4489,13 +4543,22 @@ class RexBackend:
             if deadline is not None:
                 rem = deadline - now
                 if rem <= 0:
-                    return {"outcome": "unconfirmed_clear", "enter_attempts": attempts}
+                    if for_wait:
+                        return {"outcome": "unconfirmed_clear", "enter_attempts": attempts}
+                    return {
+                        "outcome": "capture_failed",
+                        "state": "capture_failed",
+                        "detail": "deadline expired during post-Enter submission confirmation",
+                        "enter_attempts": attempts,
+                    }
                 win_s = min(win_s, max(0.05, rem * 0.4) if for_wait else rem)
             win_deadline = now + win_s
             next_snap_at = now + min(0.2, max(0.05, win_s * 0.5))
 
             if stream.eof and attempts > 1 and self.enter_retry_delay_s > 0:
                 settle_pause = min(0.2, win_s)
+                if deadline is not None:
+                    settle_pause = min(settle_pause, max(0.0, deadline - time.monotonic()))
                 if settle_pause > 0:
                     time.sleep(settle_pause)
 
@@ -4519,10 +4582,12 @@ class RexBackend:
                             st = str(rec.get("state") or "")
                             upd = str(rec.get("updated_at") or "")
                             if _is_fresh_transition(st, upd):
+                                if st == "blocked":
+                                    return _classify_blocked_event(
+                                        "program_status=blocked", buffered_events=buffered, attempt_no=attempts
+                                    )
                                 if for_wait and buffered:
                                     stream.prepend_events(buffered)
-                                if st == "blocked" and not for_wait:
-                                    return {"outcome": "blocked_after_submit", "state": "blocked", "enter_attempts": attempts}
                                 return {"outcome": "confirmed", "state": st, "enter_attempts": attempts}
                 elif stream.eof:
                     break
@@ -4530,24 +4595,55 @@ class RexBackend:
                     now2 = time.monotonic()
                     if now2 >= next_snap_at and now2 < win_deadline:
                         next_snap_at = now2 + 0.2
-                        snap = self._block_program_status(block_id, session_id)
+                        try:
+                            snap = self._block_program_status(
+                                block_id, session_id, timeout_s=_rem_probe_timeout()
+                            )
+                        except BstackError as exc:
+                            return {
+                                "outcome": "capture_failed",
+                                "state": "capture_failed",
+                                "detail": str(exc),
+                                "enter_attempts": attempts,
+                            }
                         if snap:
                             s_st = str(snap.get("state") or "")
                             s_upd = str(snap.get("updated_at") or "")
                             if _is_fresh_transition(s_st, s_upd):
+                                if s_st == "blocked":
+                                    return _classify_blocked_event(
+                                        "program_status=blocked", buffered_events=buffered, attempt_no=attempts
+                                    )
                                 if for_wait and buffered:
                                     stream.prepend_events(buffered)
-                                if s_st == "blocked" and not for_wait:
-                                    return {"outcome": "blocked_after_submit", "state": "blocked", "enter_attempts": attempts}
                                 return {"outcome": "confirmed", "state": s_st, "enter_attempts": attempts}
 
-            blk_state, blk_detail, post_ps, post_tail = self._is_blocked_with_status_and_tail(block_id, session_id)
+            if _deadline_expired():
+                if for_wait:
+                    if buffered:
+                        stream.prepend_events(buffered)
+                    return {"outcome": "unconfirmed_clear", "enter_attempts": attempts}
+                return {
+                    "outcome": "capture_failed",
+                    "state": "capture_failed",
+                    "detail": "deadline expired during post-Enter submission confirmation",
+                    "enter_attempts": attempts,
+                }
+            try:
+                blk_state, blk_detail, post_ps, post_tail = self._is_blocked_with_status_and_tail(
+                    block_id, session_id, timeout_s=_rem_probe_timeout()
+                )
+            except BstackError as exc:
+                return {
+                    "outcome": "capture_failed",
+                    "state": "capture_failed",
+                    "detail": str(exc),
+                    "enter_attempts": attempts,
+                }
             post_st = str(post_ps.get("state") or "") if post_ps else ""
             post_upd = str(post_ps.get("updated_at") or "") if post_ps else ""
 
             if post_ps and _is_fresh_transition(post_st, post_upd):
-                if for_wait and buffered:
-                    stream.prepend_events(buffered)
                 if blk_state == "blocked" or post_st == "blocked":
                     draft_stuck = bool(post_tail) and self._draft_visible_in_tail(text, pre_paste_tail, post_tail)
                     if draft_stuck:
@@ -4557,18 +4653,20 @@ class RexBackend:
                             "detail": blk_detail,
                             "enter_attempts": attempts,
                         }
+                    if for_wait and buffered:
+                        stream.prepend_events(buffered)
                     return {
                         "outcome": "blocked_after_submit",
                         "state": "blocked",
                         "detail": blk_detail,
                         "enter_attempts": attempts,
                     }
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
                 return {"outcome": "confirmed", "state": post_st, "enter_attempts": attempts}
 
             if blk_state == "blocked":
                 draft_stuck = bool(post_tail) and self._draft_visible_in_tail(text, pre_paste_tail, post_tail)
-                if for_wait and buffered:
-                    stream.prepend_events(buffered)
                 if draft_stuck and post_upd == baseline_upd:
                     return {
                         "outcome": "blocked_unsubmitted",
@@ -4576,6 +4674,8 @@ class RexBackend:
                         "detail": blk_detail,
                         "enter_attempts": attempts,
                     }
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
                 return {
                     "outcome": "blocked_after_submit",
                     "state": "blocked",
@@ -4623,30 +4723,51 @@ class RexBackend:
 
             ev_outcome, ev_st = _drain_stream_for_confirmation(buffered)
             if ev_outcome:
+                if ev_outcome == "blocked_event":
+                    return _classify_blocked_event(
+                        "program_status=blocked", buffered_events=buffered, attempt_no=attempts
+                    )
                 if for_wait and buffered:
                     stream.prepend_events(buffered)
-                if ev_outcome == "blocked_after_submit" and for_wait:
-                    return {"outcome": "confirmed", "state": "blocked", "enter_attempts": attempts}
                 return {"outcome": ev_outcome, "state": ev_st, "enter_attempts": attempts}
 
-            blk2, det2, ps2, tail2 = self._is_blocked_with_status_and_tail(block_id, session_id)
+            if _deadline_expired():
+                return {
+                    "outcome": "unsubmitted",
+                    "state": "unsubmitted",
+                    "observed_state": post_st or pre_st,
+                    "enter_attempts": attempts,
+                }
+            try:
+                blk2, det2, ps2, tail2 = self._is_blocked_with_status_and_tail(
+                    block_id, session_id, timeout_s=_rem_probe_timeout()
+                )
+            except BstackError as exc:
+                return {
+                    "outcome": "capture_failed",
+                    "state": "capture_failed",
+                    "detail": str(exc),
+                    "enter_attempts": attempts,
+                }
             ps2_st = str(ps2.get("state") or "") if ps2 else ""
             ps2_upd = str(ps2.get("updated_at") or "") if ps2 else ""
             if ps2 and _is_fresh_transition(ps2_st, ps2_upd):
-                if for_wait and buffered:
-                    stream.prepend_events(buffered)
                 if blk2 == "blocked" or ps2_st == "blocked":
                     still_stuck = bool(tail2) and self._draft_visible_in_tail(text, pre_paste_tail, tail2)
                     if still_stuck:
                         return {"outcome": "blocked_unsubmitted", "state": "blocked", "detail": det2, "enter_attempts": attempts}
+                    if for_wait and buffered:
+                        stream.prepend_events(buffered)
                     return {"outcome": "blocked_after_submit", "state": "blocked", "detail": det2, "enter_attempts": attempts}
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
                 return {"outcome": "confirmed", "state": ps2_st, "enter_attempts": attempts}
             if blk2 == "blocked":
                 still_stuck = bool(tail2) and self._draft_visible_in_tail(text, pre_paste_tail, tail2)
-                if for_wait and buffered:
-                    stream.prepend_events(buffered)
                 if still_stuck and ps2_upd == baseline_upd:
                     return {"outcome": "blocked_unsubmitted", "state": "blocked", "detail": det2, "enter_attempts": attempts}
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
                 return {"outcome": "blocked_after_submit", "state": "blocked", "detail": det2, "enter_attempts": attempts}
             if blk2 == "unverified":
                 if for_wait and buffered:
@@ -4669,7 +4790,7 @@ class RexBackend:
                         draft_pasted=True,
                     ) from exc
 
-            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
+            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"], timeout_s=_rem_probe_timeout())
             attempts += 1
 
     def _send_line_with_status(
@@ -4688,21 +4809,39 @@ class RexBackend:
     ) -> tuple[str, dict[str, Any] | None, str, set[str], dict[str, Any]]:
         """Send text (with bracketed paste when supported) and Enter with ownership, drain, and post-Enter verification."""
         s_args = self._session_arg(session_id)
+
+        def _rem_step_timeout() -> float | None:
+            if confirm_deadline is None:
+                return None
+            return max(0.05, confirm_deadline - time.monotonic())
+
         if ensure_owner is not None:
             ensure_owner()
-        use_bp = bool(text) and self._block_bracketed_paste(block_id, session_id)
+        use_bp = bool(text) and self._block_bracketed_paste(
+            block_id, session_id, timeout_s=_rem_step_timeout()
+        )
         payload = self._format_send_payload(text, bracketed_paste=use_bp)
-        _run([self.bin, "send", *s_args, "-b", block_id, "--", payload])
+        _run([self.bin, "send", *s_args, "-b", block_id, "--", payload], timeout_s=_rem_step_timeout())
         delay_s = self._pre_enter_delay_s(text, bracketed_paste=use_bp)
+        if delay_s > 0 and confirm_deadline is not None:
+            delay_s = min(delay_s, max(0.0, (confirm_deadline - time.monotonic()) * 0.4))
         if delay_s > 0:
             time.sleep(delay_s)
-        blk_state, blk_detail, pre_enter_ps, _ = self._is_blocked_with_status_and_tail(block_id, session_id)
+        try:
+            blk_state, blk_detail, pre_enter_ps, _ = self._is_blocked_with_status_and_tail(
+                block_id, session_id, timeout_s=_rem_step_timeout()
+            )
+        except BstackError as exc:
+            return "capture_failed", None, str(exc), set(), {}
         if blk_state == "blocked":
             return "blocked", pre_enter_ps, blk_detail, set(), {}
         if blk_state == "unverified":
             return "capture_failed", pre_enter_ps, blk_detail, set(), {}
         if require_settled:
-            cur_ps = self._block_program_status(block_id, session_id)
+            try:
+                cur_ps = self._block_program_status(block_id, session_id, timeout_s=_rem_step_timeout())
+            except BstackError as exc:
+                return "capture_failed", pre_enter_ps, str(exc), set(), {}
             cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
             if cur_ps is not None:
                 pre_enter_ps = cur_ps
@@ -4729,7 +4868,6 @@ class RexBackend:
                     break
                 pre_events.append(ev)
             if pre_events:
-                last_ps_state = ""
                 watermark_idx = -1
                 for idx, ev in enumerate(pre_events):
                     parsed = self._parse_block_event(ev, block_id)
@@ -4739,15 +4877,9 @@ class RexBackend:
                     if ev_name == "child_exited":
                         return "exited", pre_enter_ps, f"exit_code={epay.get('exit_code')}", drained_upds, {}
                     if ev_name == "program_status_changed":
-                        rec = epay.get("record") or {}
-                        st = str(rec.get("state") or "")
-                        upd = str(rec.get("updated_at") or "")
-                        if st:
-                            last_ps_state = st
+                        upd = str((epay.get("record") or {}).get("updated_at") or "")
                         if pre_enter_upd and upd == pre_enter_upd:
                             watermark_idx = idx
-                if last_ps_state == "blocked":
-                    return "blocked", pre_enter_ps, "program_status=blocked", drained_upds, {}
                 drop_until = -1
                 if watermark_idx >= 0:
                     drop_until = watermark_idx
@@ -4761,10 +4893,32 @@ class RexBackend:
                             if upd:
                                 drained_upds.add(upd)
                     remaining = pre_events[drop_until + 1 :]
-                    if remaining:
-                        stream.prepend_events(remaining)
                 else:
-                    stream.prepend_events(pre_events)
+                    remaining = pre_events
+
+                stale_upds: set[str] = set(drained_upds)
+                if before_updated:
+                    stale_upds.add(before_updated)
+                if pre_enter_upd:
+                    stale_upds.add(pre_enter_upd)
+                post_last_state = ""
+                for ev in remaining:
+                    parsed = self._parse_block_event(ev, block_id)
+                    if not parsed or parsed[0] != "program_status_changed":
+                        continue
+                    rec = parsed[1].get("record") or {}
+                    st = str(rec.get("state") or "")
+                    upd = str(rec.get("updated_at") or "")
+                    if upd and upd in stale_upds:
+                        continue
+                    if st:
+                        post_last_state = st
+                if post_last_state == "blocked":
+                    return "blocked", pre_enter_ps, "program_status=blocked", drained_upds, {}
+                if require_settled and post_last_state and post_last_state not in ("idle", "done"):
+                    return f"busy:{post_last_state}", pre_enter_ps, "", drained_upds, {}
+                if remaining:
+                    stream.prepend_events(remaining)
 
         pre_enter_st = str(pre_enter_ps.get("state") or "") if pre_enter_ps else ""
         pre_enter_upd = str(pre_enter_ps.get("updated_at") or "") if pre_enter_ps else ""
@@ -4778,7 +4932,7 @@ class RexBackend:
             local_stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         confirm_stream = stream if stream is not None else local_stream
         try:
-            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
+            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"], timeout_s=_rem_step_timeout())
             if not should_confirm or confirm_stream is None:
                 return "sent", pre_enter_ps, "", drained_upds, {"outcome": "unverified_pass", "enter_attempts": 1}
             ignored_upds: set[str] = set(drained_upds)
@@ -6400,11 +6554,11 @@ class RexBackend:
         return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id, check=check)))
 
     def _is_blocked_with_status_and_tail(
-        self, block_id: str, session_id: str = ""
+        self, block_id: str, session_id: str = "", *, timeout_s: float | None = None
     ) -> tuple[str, str, dict[str, Any] | None, str]:
         """Return (state, detail, ps_record, tail) sampling program_status right after capture."""
-        ok, tail, err = self._capture_dialog_tail_checked(block_id, session_id)
-        ps = self._block_program_status(block_id, session_id)
+        ok, tail, err = self._capture_dialog_tail_checked(block_id, session_id, timeout_s=timeout_s)
+        ps = self._block_program_status(block_id, session_id, timeout_s=timeout_s)
         if ps and str(ps.get("state") or "") == "blocked":
             return "blocked", "program_status=blocked", ps, tail if ok else ""
         if not ok:
@@ -6567,7 +6721,11 @@ class RexBackend:
         require_settled: bool = False,
         ensure_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        blk_state, blk_detail, _, pre_paste_tail = self._is_blocked_with_status_and_tail(block_id, session_id)
+        op_deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
+        init_timeout = max(0.05, op_deadline - time.monotonic()) if op_deadline is not None else None
+        blk_state, blk_detail, _, pre_paste_tail = self._is_blocked_with_status_and_tail(
+            block_id, session_id, timeout_s=init_timeout
+        )
         if blk_state == "blocked":
             return {
                 "host": "rex",
@@ -6586,7 +6744,8 @@ class RexBackend:
 
         if not wait:
             if require_idle or require_settled:
-                cur_ps = self._block_program_status(block_id, session_id)
+                ps_to = max(0.05, op_deadline - time.monotonic()) if op_deadline is not None else None
+                cur_ps = self._block_program_status(block_id, session_id, timeout_s=ps_to)
                 cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
                 if require_settled:
                     if cur_st == "blocked":
@@ -6615,6 +6774,7 @@ class RexBackend:
                 require_settled=require_settled,
                 ensure_owner=ensure_owner,
                 pre_paste_tail=pre_paste_tail,
+                confirm_deadline=op_deadline,
             )
             handled = self._handle_send_line_outcome(
                 block_id=block_id,
@@ -6653,11 +6813,12 @@ class RexBackend:
                 except OSError:
                     pass
 
-        wait_deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
+        wait_deadline = op_deadline
         # Subscribe FIRST, then re-verify not blocked (and still idle/settled when required) before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
-            before_ps = self._block_program_status(block_id, session_id)
+            ps_to2 = max(0.05, wait_deadline - time.monotonic()) if wait_deadline is not None else None
+            before_ps = self._block_program_status(block_id, session_id, timeout_s=ps_to2)
             before_st = str(before_ps.get("state") or "") if before_ps else ""
             if before_st == "blocked":
                 return {
@@ -6670,7 +6831,8 @@ class RexBackend:
                     "draft_pasted": False,
                     "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
                 }
-            cap_ok, cap_tail, cap_err = self._capture_dialog_tail_checked(block_id, session_id)
+            cap_to = max(0.05, wait_deadline - time.monotonic()) if wait_deadline is not None else None
+            cap_ok, cap_tail, cap_err = self._capture_dialog_tail_checked(block_id, session_id, timeout_s=cap_to)
             if not cap_ok:
                 raise BstackError(
                     f"Cannot verify approval screen for Rex block '{block_id}' before sending input: {cap_err}"
@@ -6931,7 +7093,13 @@ class RexBackend:
 
             return "accept", st_val
 
-        cur_snap = self._block_program_status(block_id, session_id)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BstackError(f"Timed out waiting for Rex block '{block_id}' ({until})")
+        cur_snap = self._block_program_status(
+            block_id,
+            session_id,
+            timeout_s=(max(0.05, deadline - time.monotonic()) if deadline is not None else None),
+        )
         if cur_snap:
             cur_state = str(cur_snap.get("state") or "")
             cur_upd = str(cur_snap.get("updated_at") or "")

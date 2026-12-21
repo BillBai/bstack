@@ -7016,11 +7016,20 @@ sys.exit(9)
                 submitted_above_composer,
             )
         )
-        # Non-finite env vars fail cleanly with BstackError (not OverflowError)
-        with self.assertRaises(lib.BstackError):
-            lib.RexBackend(env={"BSTACK_REX_ENTER_RETRIES": "inf"})
-        with self.assertRaises(lib.BstackError):
-            lib.RexBackend(env={"BSTACK_REX_SUBMIT_CONFIRM_SEC": "nan"})
+        # Non-finite env vars fail cleanly with BstackError (not OverflowError), including startup/report-settle
+        for bad_key, bad_val in (
+            ("BSTACK_REX_ENTER_RETRIES", "inf"),
+            ("BSTACK_REX_SUBMIT_CONFIRM_SEC", "nan"),
+            ("BSTACK_REX_STARTUP_TIMEOUT", "inf"),
+            ("BSTACK_REPORT_SETTLE_SEC", "nan"),
+        ):
+            with self.assertRaises(lib.BstackError):
+                lib.RexBackend(env={bad_key: bad_val})
+        # B1: Raw fallback (bracketed_paste=False) also normalizes CRLF/CR to LF
+        self.assertEqual(
+            rb_default._format_send_payload("raw\r\nline\rend", bracketed_paste=False),
+            "raw\nline\nend",
+        )
 
     def test_rex_send_bracketed_paste_modes_post_enter_verify_and_safe_enter_only_retry(self) -> None:
         """End-to-end Rex send tests: bracketed paste vs raw, post-Enter verification, Enter-only retry, blocked guard, unsubmitted, and non-OSC safety."""
@@ -7040,7 +7049,9 @@ sys.exit(9)
                 "    fh.write(json.dumps(args) + '\\n')\n"
                 "st = json.loads(sf.read_text(encoding='utf-8'))\n"
                 "def save():\n"
-                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    tmp_f = sf.with_suffix(f'.{time.time_ns()}.tmp')\n"
+                "    tmp_f.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    tmp_f.replace(sf)\n"
                 "if args[:2] == ['window', 'ls']:\n"
                 "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1',\n"
                 "        'label': 'work:codex', 'focused_block_id': 'block:b1',\n"
@@ -7307,6 +7318,184 @@ sys.exit(9)
             self.assertTrue(d13["draft_pasted"])
             self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send"]), 1)
             self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 3)
+
+            # 14. Strict modes boolean: string "false" must NOT enable bracketed paste, and raw CRLF is normalized
+            reset({"mode": "non_osc", "bracketed_paste": "false"})
+            r14 = self.run_host(["send", "work-codex", "line1\r\nline2\rline3", "--json"], base_env)
+            self.assertEqual(r14.returncode, 0, r14.stdout + r14.stderr)
+            sends14 = [c for c in read_calls() if c[:1] == ["send"]]
+            self.assertEqual(len(sends14), 1)
+            self.assertEqual(sends14[0][-1], "line1\nline2\nline3")
+
+    def test_rex_send_astra_review_regressions_b3_b4_b5(self) -> None:
+        """Regression tests for Astra findings B3 (watermark event ordering/working guard), B4 (event-driven blocked with draft), and B5 (timeout bounding)."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "state.json"
+            lf = tmp_path / "calls.log"
+            mock_rex = tmp_path / "mock-rex-astra"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save():\n"
+                "    tmp_f = sf.with_suffix(f'.{time.time_ns()}.tmp')\n"
+                "    tmp_f.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    tmp_f.replace(sf)\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1',\n"
+                "        'label': 'work:codex', 'focused_block_id': 'block:b1',\n"
+                "        'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-codex'}]}]}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    mode = st['mode']\n"
+                "    if m == 'modes':\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': st.get('bp', True)}]}))\n"
+                "    elif m == 'program_status':\n"
+                "        if mode == 'b3_stale_blocked':\n"
+                "            if st.get('enters', 0) >= 1:\n"
+                "                print(json.dumps({'records': [{'state': 'done', 'app': 'codex', 'updated_at': 't3'}]}))\n"
+                "            else:\n"
+                "                upd = 't1' if st.get('pasted') else 't0'\n"
+                "                print(json.dumps({'records': [{'state': 'idle', 'app': 'codex', 'updated_at': upd}]}))\n"
+                "        elif mode == 'b5_stalled_probe' and st.get('enters', 0) >= 1:\n"
+                "            time.sleep(2.0)\n"
+                "            print(json.dumps({'records': [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]}))\n"
+                "        else:\n"
+                "            print(json.dumps({'records': [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]}))\n"
+                "    elif m == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'codex', 'pid': 77}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    mode = st['mode']\n"
+                "    if not st.get('pasted'):\n"
+                "        print('────────\\n› Ask Codex to do anything\\n────────')\n"
+                "    elif mode == 'b4_event_blocked_stuck':\n"
+                "        print('────────\\n› [Pasted Content 500 chars]\\n────────')\n"
+                "    elif mode == 'b4_event_blocked_clear' and st.get('enters', 0) >= 1:\n"
+                "        print('Approve tool?\\nYes, proceed\\n────────\\n› Ask Codex to do anything\\n────────')\n"
+                "    else:\n"
+                "        print('────────\\n› Ask Codex to do anything\\n────────')\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['send']:\n"
+                "    st['pasted'] = True; save(); sys.exit(0)\n"
+                "if args[:1] == ['send-key']:\n"
+                "    st['enters'] = st.get('enters', 0) + 1; save(); sys.exit(0)\n"
+                "if args[:1] == ['events']:\n"
+                "    mode = st['mode']\n"
+                "    def emit(s_val, upd):\n"
+                "        sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "            'type': 'block_event', 'payload': {'block_id': 'block:b1', 'name': 'program_status_changed',\n"
+                "            'payload': {'record': {'state': s_val, 'updated_at': upd}}}}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    if mode == 'b3_stale_blocked':\n"
+                "        # Emit idle@t1 followed by stale blocked@t0 before Enter, then working@t2 -> done@t3 after Enter\n"
+                "        emit('idle', 't1')\n"
+                "        emit('blocked', 't0')\n"
+                "        for _ in range(100):\n"
+                "            if json.loads(sf.read_text(encoding='utf-8')).get('enters', 0) >= 1:\n"
+                "                emit('working', 't2')\n"
+                "                time.sleep(0.02)\n"
+                "                emit('done', 't3')\n"
+                "                time.sleep(0.5)\n"
+                "                break\n"
+                "            time.sleep(0.01)\n"
+                "    elif mode == 'b3_fresh_working_before_enter':\n"
+                "        emit('working', 't2')\n"
+                "        time.sleep(0.5)\n"
+                "    elif mode in ('b4_event_blocked_stuck', 'b4_event_blocked_clear'):\n"
+                "        for _ in range(100):\n"
+                "            if json.loads(sf.read_text(encoding='utf-8')).get('enters', 0) >= 1:\n"
+                "                emit('blocked', 'b1')\n"
+                "                time.sleep(0.5)\n"
+                "                break\n"
+                "            time.sleep(0.01)\n"
+                "    elif mode == 'b5_stalled_probe':\n"
+                "        time.sleep(2.0)\n"
+                "    sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_SUBMIT_CONFIRM_SEC": "0.6",
+                "BSTACK_REX_ENTER_RETRY_DELAY": "0",
+            }
+
+            def reset(d: dict) -> None:
+                lf.write_text("", encoding="utf-8")
+                sf.write_text(json.dumps(d), encoding="utf-8")
+
+            def read_calls() -> list[list[str]]:
+                return [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines() if line]
+
+            # B3a: stale blocked@t0 after idle@t1 watermark must NOT block Enter
+            reset({"mode": "b3_stale_blocked"})
+            r_b3a = self.run_host(["send", "work-codex", "hello", "--if-settled", "--wait", "--timeout", "2000", "--json"], env)
+            self.assertEqual(r_b3a.returncode, 0, r_b3a.stdout + r_b3a.stderr)
+            d_b3a = json.loads(r_b3a.stdout)
+            self.assertEqual(d_b3a["status"], "settled")
+            self.assertTrue(d_b3a["submitted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # B3b: fresh working@t2 queued before Enter under --if-settled withholds Enter
+            reset({"mode": "b3_fresh_working_before_enter"})
+            r_b3b = self.run_host(
+                ["send", "work-codex", "hello", "--if-settled", "--wait", "--timeout", "2000", "--json"],
+                {**env, "BSTACK_REX_SEND_DELAY": "0.05"},
+            )
+            self.assertEqual(r_b3b.returncode, 1)
+            self.assertIn("state changed to 'working'", r_b3b.stderr)
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 0)
+
+            # B4a: event-driven blocked while pasted draft STILL visible -> submitted=False, draft_pasted=True (both non-wait & --wait)
+            for extra in ([], ["--wait", "--timeout", "2000"]):
+                with self.subTest(b4_stuck_flags=extra):
+                    reset({"mode": "b4_event_blocked_stuck"})
+                    r_b4a = self.run_host(["send", "work-codex", "long draft", "--if-settled", *extra, "--json"], env)
+                    self.assertEqual(r_b4a.returncode, 2, r_b4a.stdout + r_b4a.stderr)
+                    d_b4a = json.loads(r_b4a.stdout)
+                    self.assertEqual(d_b4a["status"], "blocked")
+                    self.assertFalse(d_b4a["submitted"])
+                    self.assertTrue(d_b4a["draft_pasted"])
+                    self.assertTrue(d_b4a["text_typed"])
+                    self.assertEqual(d_b4a["delivery_stage"], "after_enter_unsubmitted")
+
+            # B4b: event-driven blocked when composer cleared -> submitted=True, draft_pasted=False
+            reset({"mode": "b4_event_blocked_clear"})
+            r_b4b = self.run_host(["send", "work-codex", "long draft", "--if-settled", "--wait", "--timeout", "2000", "--json"], env)
+            self.assertEqual(r_b4b.returncode, 2, r_b4b.stdout + r_b4b.stderr)
+            d_b4b = json.loads(r_b4b.stdout)
+            self.assertEqual(d_b4b["status"], "blocked")
+            self.assertTrue(d_b4b["submitted"])
+            self.assertFalse(d_b4b["draft_pasted"])
+
+            # B5: --timeout bounds raw adaptive sleep AND stalled post-Enter probe (does not hang for 2s!)
+            reset({"mode": "b5_stalled_probe", "bp": False})
+            env_b5 = {**env, "BSTACK_REX_SEND_DELAY": "0.1", "BSTACK_REX_SUBMIT_CONFIRM_SEC": "1.0"}
+            t0 = time.monotonic()
+            r_b5 = self.run_host(
+                ["send", "work-codex", "x" * 1200, "--wait", "--timeout", "500", "--json"],
+                env_b5,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(r_b5.returncode, 1, r_b5.stdout + r_b5.stderr)
+            self.assertLess(elapsed, 1.5, f"Expected timeout-bounded exit, took {elapsed:.2f}s")
+            d_b5 = json.loads(r_b5.stdout)
+            self.assertEqual(d_b5["status"], "error")
+            self.assertFalse(d_b5["submitted"])
+            self.assertTrue(d_b5["draft_pasted"])
 
 
 if __name__ == "__main__":
