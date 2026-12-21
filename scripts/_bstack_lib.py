@@ -17,7 +17,7 @@ import shlex
 import shutil
 import subprocess
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -60,6 +60,14 @@ OSC_READY_RUNNERS = frozenset({"claude", "agy"})
 OSC_FG_NAMES = frozenset({"claude", "claude-code", "agy", "antigravity"})
 NON_OSC_READY_RUNNERS = frozenset({"codex", "cursor", "pi"})
 NON_OSC_FG_NAMES = frozenset({"codex", "cursor", "cursor-agent", "agent", "pi"})
+BRACKETED_PASTE_START = "\x1b[200~"
+BRACKETED_PASTE_END = "\x1b[201~"
+_PASTED_PLACEHOLDER_RE = re.compile(
+    r"\[Pasted\s+(?:Content|text)\b[^\]]*\]",
+    re.IGNORECASE,
+)
+_PROMPT_GLYPH_RE = re.compile(r"^[›❯>•$%]\s*")
+_COMPOSER_RULE_RE = re.compile(r"^[─━═]{8,}$")
 
 MODELS_TABLE = """\
 Canonical runners and model identifiers (docs/agents/agent-environment.md):
@@ -3810,6 +3818,19 @@ class RexBackend:
         self.report_settle_s = _env_float(self.env, "BSTACK_REPORT_SETTLE_SEC", 3.0)
         self.send_delay_s = _env_float(self.env, "BSTACK_REX_SEND_DELAY", 0.1)
         self.paste_settle_s = _env_float(self.env, "BSTACK_REX_PASTE_SETTLE_SEC", 0.5)
+        self.submit_confirm_s = _env_float(self.env, "BSTACK_REX_SUBMIT_CONFIRM_SEC", 1.0)
+        self.enter_retry_delay_s = _env_float(self.env, "BSTACK_REX_ENTER_RETRY_DELAY", 0.3)
+        enter_retries_raw = _env_float(self.env, "BSTACK_REX_ENTER_RETRIES", 2.0)
+        for _k, _v in (
+            ("BSTACK_REX_SEND_DELAY", self.send_delay_s),
+            ("BSTACK_REX_PASTE_SETTLE_SEC", self.paste_settle_s),
+            ("BSTACK_REX_SUBMIT_CONFIRM_SEC", self.submit_confirm_s),
+            ("BSTACK_REX_ENTER_RETRY_DELAY", self.enter_retry_delay_s),
+            ("BSTACK_REX_ENTER_RETRIES", enter_retries_raw),
+        ):
+            if not math.isfinite(_v):
+                raise BstackError(f"Invalid non-finite value for {_k}: '{_v}'")
+        self.enter_retries = max(0, int(enter_retries_raw))
 
     def ensure_available(self) -> None:
         if not shutil.which(self.bin) and not Path(self.bin).is_file():
@@ -4322,6 +4343,335 @@ class RexBackend:
                 if blabel and blabel.lower() == name.lower():
                     raise BstackError(f"Rex pane/agent '{name}' already exists in this session.")
 
+    @staticmethod
+    def _format_send_payload(text: str, *, bracketed_paste: bool) -> str:
+        """Wrap non-empty text in DECSET 2004 bracketed paste when supported, stripping embedded markers."""
+        if not bracketed_paste or not text:
+            return text
+        sanitized = text.replace("\r\n", "\n").replace("\r", "\n")
+        sanitized = sanitized.replace(BRACKETED_PASTE_START, "").replace(BRACKETED_PASTE_END, "")
+        return f"{BRACKETED_PASTE_START}{sanitized}{BRACKETED_PASTE_END}"
+
+    def _pre_enter_delay_s(self, text: str, *, bracketed_paste: bool) -> float:
+        """Compute adaptive pre-Enter settle delay while respecting explicit 0s override."""
+        if self.send_delay_s <= 0:
+            return 0.0
+        nbytes = len(text.encode("utf-8"))
+        has_nl = "\n" in text or "\r" in text
+        if bracketed_paste:
+            if nbytes >= 512 or has_nl:
+                adaptive = 0.15 + 0.05 * (nbytes // 1024)
+                return max(self.send_delay_s, min(0.5, adaptive))
+            return self.send_delay_s
+        if nbytes >= 256 or has_nl:
+            adaptive = 0.35 + 0.05 * (nbytes // 512)
+            return max(self.send_delay_s, min(1.0, adaptive))
+        return self.send_delay_s
+
+    @staticmethod
+    def _extract_composer_lines(tail: str) -> list[str]:
+        """Isolate the framed composer input region when Unicode box rules are present."""
+        raw_lines = tail.splitlines()
+        rule_idxs = [i for i, ln in enumerate(raw_lines) if _COMPOSER_RULE_RE.match(ln.strip())]
+        if len(rule_idxs) >= 2:
+            region = raw_lines[rule_idxs[-2] + 1 : rule_idxs[-1]]
+        elif len(rule_idxs) == 1:
+            region = raw_lines[: rule_idxs[-1]]
+        else:
+            region = raw_lines
+        return [ln.strip() for ln in region if ln.strip()]
+
+    @classmethod
+    def _draft_visible_in_tail(cls, text: str, baseline_tail: str, candidate_tail: str) -> bool:
+        """Return True when candidate_tail's composer region visibly contains a newly pasted unsubmitted draft."""
+        if not text or not candidate_tail.strip():
+            return False
+        text_compact = re.sub(r"\s+", "", text)
+        base_counts = Counter(cls._extract_composer_lines(baseline_tail))
+        cand_lines = cls._extract_composer_lines(candidate_tail)
+        cand_counts = Counter(cand_lines)
+        new_bodies: list[str] = []
+        for ln, cnt in cand_counts.items():
+            if cnt <= base_counts.get(ln, 0):
+                continue
+            if _PASTED_PLACEHOLDER_RE.search(ln):
+                return True
+            if not text_compact:
+                continue
+            has_prompt = bool(_PROMPT_GLYPH_RE.match(ln))
+            body = _PROMPT_GLYPH_RE.sub("", ln).strip() if has_prompt else ln
+            body_compact = re.sub(r"\s+", "", body)
+            if not body_compact:
+                continue
+            new_bodies.append(body_compact)
+            if body_compact == text_compact:
+                return True
+            if len(body_compact) >= 6 and body_compact in text_compact:
+                return True
+            if has_prompt:
+                lead = re.split(r"\s{2,}", body, maxsplit=1)[0]
+                lead_compact = re.sub(r"\s+", "", lead)
+                if lead_compact and (
+                    lead_compact == text_compact
+                    or (len(lead_compact) >= 6 and lead_compact in text_compact)
+                ):
+                    return True
+        if "\n" in text or "\r" in text:
+            raw_lines = [
+                re.sub(r"\s+", "", ln)
+                for ln in text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+                if ln.strip()
+            ]
+            if len(raw_lines) >= 2 and new_bodies:
+                new_body_set = set(new_bodies)
+                if all(rl in new_body_set for rl in raw_lines[-3:]):
+                    return True
+        return False
+
+    def _confirm_enter_submission(
+        self,
+        *,
+        block_id: str,
+        session_id: str,
+        text: str,
+        pre_paste_tail: str,
+        pre_enter_ps: dict[str, Any] | None,
+        stream: _RexEventStream,
+        ignored_upds: set[str],
+        require_settled: bool = False,
+        ensure_owner: Callable[[], None] | None = None,
+        deadline: float | None = None,
+        for_wait: bool = False,
+    ) -> dict[str, Any]:
+        """Verify Enter transitioned an OSC-settled block and retry Enter-only (never re-pasting) if stuck."""
+        pre_st = str(pre_enter_ps.get("state") or "") if pre_enter_ps else ""
+        baseline_upd = str(pre_enter_ps.get("updated_at") or "") if pre_enter_ps else ""
+        if self.submit_confirm_s <= 0 or pre_st not in ("idle", "done") or not baseline_upd:
+            return {"outcome": "unverified_pass", "enter_attempts": 1}
+
+        s_args = self._session_arg(session_id)
+        max_attempts = 1 + max(0, self.enter_retries)
+        attempts = 1
+
+        def _is_fresh_transition(st_val: str, upd_val: str) -> bool:
+            if upd_val and upd_val in ignored_upds:
+                return False
+            if st_val in ("working", "blocked", "error", "exited"):
+                return True
+            return bool(upd_val and upd_val != baseline_upd)
+
+        def _drain_stream_for_confirmation(buffered: list[dict[str, Any]]) -> tuple[str, str]:
+            while True:
+                ev = stream.next_event(0.0)
+                if ev is None:
+                    break
+                buffered.append(ev)
+                parsed = self._parse_block_event(ev, block_id)
+                if not parsed:
+                    continue
+                ev_name, epay = parsed
+                if ev_name == "child_exited":
+                    return "confirmed", "exited"
+                if ev_name == "program_status_changed":
+                    rec = epay.get("record") or {}
+                    st = str(rec.get("state") or "")
+                    upd = str(rec.get("updated_at") or "")
+                    if _is_fresh_transition(st, upd):
+                        if st == "blocked":
+                            return "blocked_after_submit", "blocked"
+                        return "confirmed", st
+            return "", ""
+
+        while True:
+            buffered: list[dict[str, Any]] = []
+            now = time.monotonic()
+            win_s = self.submit_confirm_s
+            if deadline is not None:
+                rem = deadline - now
+                if rem <= 0:
+                    return {"outcome": "unconfirmed_clear", "enter_attempts": attempts}
+                win_s = min(win_s, max(0.05, rem * 0.4) if for_wait else rem)
+            win_deadline = now + win_s
+            next_snap_at = now + min(0.2, max(0.05, win_s * 0.5))
+
+            if stream.eof and attempts > 1 and self.enter_retry_delay_s > 0:
+                settle_pause = min(0.2, win_s)
+                if settle_pause > 0:
+                    time.sleep(settle_pause)
+
+            while True:
+                now = time.monotonic()
+                if now >= win_deadline:
+                    break
+                poll_s = min(0.05, max(0.005, win_deadline - now))
+                ev = stream.next_event(poll_s)
+                if ev is not None:
+                    buffered.append(ev)
+                    parsed = self._parse_block_event(ev, block_id)
+                    if parsed:
+                        ev_name, epay = parsed
+                        if ev_name == "child_exited":
+                            if for_wait and buffered:
+                                stream.prepend_events(buffered)
+                            return {"outcome": "confirmed", "state": "exited", "enter_attempts": attempts}
+                        if ev_name == "program_status_changed":
+                            rec = epay.get("record") or {}
+                            st = str(rec.get("state") or "")
+                            upd = str(rec.get("updated_at") or "")
+                            if _is_fresh_transition(st, upd):
+                                if for_wait and buffered:
+                                    stream.prepend_events(buffered)
+                                if st == "blocked" and not for_wait:
+                                    return {"outcome": "blocked_after_submit", "state": "blocked", "enter_attempts": attempts}
+                                return {"outcome": "confirmed", "state": st, "enter_attempts": attempts}
+                elif stream.eof:
+                    break
+                else:
+                    now2 = time.monotonic()
+                    if now2 >= next_snap_at and now2 < win_deadline:
+                        next_snap_at = now2 + 0.2
+                        snap = self._block_program_status(block_id, session_id)
+                        if snap:
+                            s_st = str(snap.get("state") or "")
+                            s_upd = str(snap.get("updated_at") or "")
+                            if _is_fresh_transition(s_st, s_upd):
+                                if for_wait and buffered:
+                                    stream.prepend_events(buffered)
+                                if s_st == "blocked" and not for_wait:
+                                    return {"outcome": "blocked_after_submit", "state": "blocked", "enter_attempts": attempts}
+                                return {"outcome": "confirmed", "state": s_st, "enter_attempts": attempts}
+
+            blk_state, blk_detail, post_ps, post_tail = self._is_blocked_with_status_and_tail(block_id, session_id)
+            post_st = str(post_ps.get("state") or "") if post_ps else ""
+            post_upd = str(post_ps.get("updated_at") or "") if post_ps else ""
+
+            if post_ps and _is_fresh_transition(post_st, post_upd):
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                if blk_state == "blocked" or post_st == "blocked":
+                    draft_stuck = bool(post_tail) and self._draft_visible_in_tail(text, pre_paste_tail, post_tail)
+                    if draft_stuck:
+                        return {
+                            "outcome": "blocked_unsubmitted",
+                            "state": "blocked",
+                            "detail": blk_detail,
+                            "enter_attempts": attempts,
+                        }
+                    return {
+                        "outcome": "blocked_after_submit",
+                        "state": "blocked",
+                        "detail": blk_detail,
+                        "enter_attempts": attempts,
+                    }
+                return {"outcome": "confirmed", "state": post_st, "enter_attempts": attempts}
+
+            if blk_state == "blocked":
+                draft_stuck = bool(post_tail) and self._draft_visible_in_tail(text, pre_paste_tail, post_tail)
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                if draft_stuck and post_upd == baseline_upd:
+                    return {
+                        "outcome": "blocked_unsubmitted",
+                        "state": "blocked",
+                        "detail": blk_detail,
+                        "enter_attempts": attempts,
+                    }
+                return {
+                    "outcome": "blocked_after_submit",
+                    "state": "blocked",
+                    "detail": blk_detail,
+                    "enter_attempts": attempts,
+                }
+
+            if blk_state == "unverified":
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                return {
+                    "outcome": "capture_failed",
+                    "state": "capture_failed",
+                    "detail": blk_detail,
+                    "enter_attempts": attempts,
+                }
+
+            draft_stuck = self._draft_visible_in_tail(text, pre_paste_tail, post_tail)
+            if not draft_stuck:
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                return {"outcome": "unconfirmed_clear", "enter_attempts": attempts}
+
+            if attempts >= max_attempts:
+                return {
+                    "outcome": "unsubmitted",
+                    "state": "unsubmitted",
+                    "observed_state": post_st or pre_st,
+                    "enter_attempts": attempts,
+                }
+
+            backoff_s = max(0.0, self.enter_retry_delay_s) * attempts
+            if deadline is not None:
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.05:
+                    return {
+                        "outcome": "unsubmitted",
+                        "state": "unsubmitted",
+                        "observed_state": post_st or pre_st,
+                        "enter_attempts": attempts,
+                    }
+                backoff_s = min(backoff_s, max(0.0, rem_after * 0.25))
+            if backoff_s > 0:
+                time.sleep(backoff_s)
+
+            ev_outcome, ev_st = _drain_stream_for_confirmation(buffered)
+            if ev_outcome:
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                if ev_outcome == "blocked_after_submit" and for_wait:
+                    return {"outcome": "confirmed", "state": "blocked", "enter_attempts": attempts}
+                return {"outcome": ev_outcome, "state": ev_st, "enter_attempts": attempts}
+
+            blk2, det2, ps2, tail2 = self._is_blocked_with_status_and_tail(block_id, session_id)
+            ps2_st = str(ps2.get("state") or "") if ps2 else ""
+            ps2_upd = str(ps2.get("updated_at") or "") if ps2 else ""
+            if ps2 and _is_fresh_transition(ps2_st, ps2_upd):
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                if blk2 == "blocked" or ps2_st == "blocked":
+                    still_stuck = bool(tail2) and self._draft_visible_in_tail(text, pre_paste_tail, tail2)
+                    if still_stuck:
+                        return {"outcome": "blocked_unsubmitted", "state": "blocked", "detail": det2, "enter_attempts": attempts}
+                    return {"outcome": "blocked_after_submit", "state": "blocked", "detail": det2, "enter_attempts": attempts}
+                return {"outcome": "confirmed", "state": ps2_st, "enter_attempts": attempts}
+            if blk2 == "blocked":
+                still_stuck = bool(tail2) and self._draft_visible_in_tail(text, pre_paste_tail, tail2)
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                if still_stuck and ps2_upd == baseline_upd:
+                    return {"outcome": "blocked_unsubmitted", "state": "blocked", "detail": det2, "enter_attempts": attempts}
+                return {"outcome": "blocked_after_submit", "state": "blocked", "detail": det2, "enter_attempts": attempts}
+            if blk2 == "unverified":
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                return {"outcome": "capture_failed", "state": "capture_failed", "detail": det2, "enter_attempts": attempts}
+            if require_settled and ps2_st not in ("idle", "done"):
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                return {"outcome": "confirmed", "state": ps2_st, "enter_attempts": attempts}
+            if not self._draft_visible_in_tail(text, pre_paste_tail, tail2):
+                if for_wait and buffered:
+                    stream.prepend_events(buffered)
+                return {"outcome": "unconfirmed_clear", "enter_attempts": attempts}
+            if ensure_owner is not None:
+                try:
+                    ensure_owner()
+                except _OwnershipLostError as exc:
+                    raise _OwnershipLostError(
+                        f"{exc} (pasted draft remained unsubmitted before Enter retry; draft_pasted=true, submitted=false)",
+                        draft_pasted=True,
+                    ) from exc
+
+            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
+            attempts += 1
+
     def _send_line_with_status(
         self,
         block_id: str,
@@ -4332,28 +4682,34 @@ class RexBackend:
         ensure_owner: Callable[[], None] | None = None,
         stream: _RexEventStream | None = None,
         before_updated: str = "",
-    ) -> tuple[str, dict[str, Any] | None, str, set[str]]:
-        """Send text and Enter with pre-paste & pre-Enter ownership checks and event-stream boundary drain (B02 + B05-R)."""
+        pre_paste_tail: str = "",
+        confirm_deadline: float | None = None,
+        for_wait: bool = False,
+    ) -> tuple[str, dict[str, Any] | None, str, set[str], dict[str, Any]]:
+        """Send text (with bracketed paste when supported) and Enter with ownership, drain, and post-Enter verification."""
         s_args = self._session_arg(session_id)
         if ensure_owner is not None:
             ensure_owner()
-        _run([self.bin, "send", *s_args, "-b", block_id, "--", text])
-        if self.send_delay_s > 0:
-            time.sleep(self.send_delay_s)
-        blk_state, blk_detail, pre_enter_ps = self._is_blocked_with_status(block_id, session_id)
+        use_bp = bool(text) and self._block_bracketed_paste(block_id, session_id)
+        payload = self._format_send_payload(text, bracketed_paste=use_bp)
+        _run([self.bin, "send", *s_args, "-b", block_id, "--", payload])
+        delay_s = self._pre_enter_delay_s(text, bracketed_paste=use_bp)
+        if delay_s > 0:
+            time.sleep(delay_s)
+        blk_state, blk_detail, pre_enter_ps, _ = self._is_blocked_with_status_and_tail(block_id, session_id)
         if blk_state == "blocked":
-            return "blocked", pre_enter_ps, blk_detail, set()
+            return "blocked", pre_enter_ps, blk_detail, set(), {}
         if blk_state == "unverified":
-            return "capture_failed", pre_enter_ps, blk_detail, set()
+            return "capture_failed", pre_enter_ps, blk_detail, set(), {}
         if require_settled:
             cur_ps = self._block_program_status(block_id, session_id)
             cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
             if cur_ps is not None:
                 pre_enter_ps = cur_ps
             if cur_st == "blocked":
-                return "blocked", pre_enter_ps, "program_status=blocked", set()
+                return "blocked", pre_enter_ps, "program_status=blocked", set(), {}
             if cur_st not in ("idle", "done"):
-                return f"busy:{cur_st or 'none'}", pre_enter_ps, "", set()
+                return f"busy:{cur_st or 'none'}", pre_enter_ps, "", set(), {}
         if ensure_owner is not None:
             try:
                 ensure_owner()
@@ -4381,7 +4737,7 @@ class RexBackend:
                         continue
                     ev_name, epay = parsed
                     if ev_name == "child_exited":
-                        return "exited", pre_enter_ps, f"exit_code={epay.get('exit_code')}", drained_upds
+                        return "exited", pre_enter_ps, f"exit_code={epay.get('exit_code')}", drained_upds, {}
                     if ev_name == "program_status_changed":
                         rec = epay.get("record") or {}
                         st = str(rec.get("state") or "")
@@ -4391,7 +4747,7 @@ class RexBackend:
                         if pre_enter_upd and upd == pre_enter_upd:
                             watermark_idx = idx
                 if last_ps_state == "blocked":
-                    return "blocked", pre_enter_ps, "program_status=blocked", drained_upds
+                    return "blocked", pre_enter_ps, "program_status=blocked", drained_upds, {}
                 drop_until = -1
                 if watermark_idx >= 0:
                     drop_until = watermark_idx
@@ -4410,8 +4766,46 @@ class RexBackend:
                 else:
                     stream.prepend_events(pre_events)
 
-        _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
-        return "sent", pre_enter_ps, "", drained_upds
+        pre_enter_st = str(pre_enter_ps.get("state") or "") if pre_enter_ps else ""
+        pre_enter_upd = str(pre_enter_ps.get("updated_at") or "") if pre_enter_ps else ""
+        should_confirm = bool(
+            self.submit_confirm_s > 0
+            and pre_enter_st in ("idle", "done")
+            and pre_enter_upd
+        )
+        local_stream: _RexEventStream | None = None
+        if should_confirm and stream is None:
+            local_stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
+        confirm_stream = stream if stream is not None else local_stream
+        try:
+            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"])
+            if not should_confirm or confirm_stream is None:
+                return "sent", pre_enter_ps, "", drained_upds, {"outcome": "unverified_pass", "enter_attempts": 1}
+            ignored_upds: set[str] = set(drained_upds)
+            if before_updated:
+                ignored_upds.add(before_updated)
+            if pre_enter_upd:
+                ignored_upds.add(pre_enter_upd)
+            confirm_info = self._confirm_enter_submission(
+                block_id=block_id,
+                session_id=session_id,
+                text=text,
+                pre_paste_tail=pre_paste_tail,
+                pre_enter_ps=pre_enter_ps,
+                stream=confirm_stream,
+                ignored_upds=ignored_upds,
+                require_settled=require_settled,
+                ensure_owner=ensure_owner,
+                deadline=confirm_deadline,
+                for_wait=for_wait,
+            )
+            outcome = str(confirm_info.get("outcome") or "confirmed")
+            if outcome in ("confirmed", "unconfirmed_clear", "unverified_pass"):
+                return "sent", pre_enter_ps, "", drained_upds, confirm_info
+            return outcome, pre_enter_ps, str(confirm_info.get("detail") or ""), drained_upds, confirm_info
+        finally:
+            if local_stream is not None:
+                local_stream.close()
 
     def _send_line(
         self,
@@ -4422,7 +4816,7 @@ class RexBackend:
         require_settled: bool = False,
     ) -> str:
         """Send text and Enter unless a trust/approval dialog, capture error, or resumed work intervenes before Enter."""
-        line_res, _, _, _ = self._send_line_with_status(
+        line_res, _, _, _, _ = self._send_line_with_status(
             block_id, text, session_id, require_settled=require_settled
         )
         return line_res
@@ -4992,6 +5386,12 @@ class RexBackend:
                     "name": name,
                     "role": role,
                 }
+            if fp_res.get("status") == "error":
+                raise BstackError(
+                    f"Coordinator '{name}' first prompt delivery failed ({fp_res.get('state')}) in Rex session "
+                    f"'{ws_label}' ({window_id}/{block_id}); draft_pasted={str(bool(fp_res.get('draft_pasted'))).lower()}, "
+                    f"submitted=false: {fp_res.get('note', '')}"
+                )
             if not fp_wait and self.send_delay_s > 0:
                 time.sleep(min(1.0, self.send_delay_s * 5))
         role_res = self._send_to_block(block_id=block_id, session_id=session_id, text=skill_cmd, wait=False)
@@ -5008,6 +5408,12 @@ class RexBackend:
                 "name": name,
                 "role": role,
             }
+        if role_res.get("status") == "error":
+            raise BstackError(
+                f"Coordinator '{name}' boot prompt delivery failed ({role_res.get('state')}) in Rex session "
+                f"'{ws_label}' ({window_id}/{block_id}); draft_pasted={str(bool(role_res.get('draft_pasted'))).lower()}, "
+                f"submitted=false: {role_res.get('note', '')}"
+            )
 
         return {
             "host": "rex",
@@ -5993,19 +6399,26 @@ class RexBackend:
     def _has_trust_dialog(self, block_id: str, session_id: str = "", *, check: bool = False) -> bool:
         return bool(TRUST_DIALOG_RE.search(self._capture_dialog_tail(block_id, session_id, check=check)))
 
+    def _is_blocked_with_status_and_tail(
+        self, block_id: str, session_id: str = ""
+    ) -> tuple[str, str, dict[str, Any] | None, str]:
+        """Return (state, detail, ps_record, tail) sampling program_status right after capture."""
+        ok, tail, err = self._capture_dialog_tail_checked(block_id, session_id)
+        ps = self._block_program_status(block_id, session_id)
+        if ps and str(ps.get("state") or "") == "blocked":
+            return "blocked", "program_status=blocked", ps, tail if ok else ""
+        if not ok:
+            return "unverified", err or "rex capture failed", ps, ""
+        if TRUST_DIALOG_RE.search(tail):
+            return "blocked", "trust/approval dialog detected", ps, tail
+        return "clear", "", ps, tail
+
     def _is_blocked_with_status(
         self, block_id: str, session_id: str = ""
     ) -> tuple[str, str, dict[str, Any] | None]:
         """Return (state, detail, ps_record) sampling program_status right after capture (minimizing pre-Enter window)."""
-        ok, tail, err = self._capture_dialog_tail_checked(block_id, session_id)
-        ps = self._block_program_status(block_id, session_id)
-        if ps and str(ps.get("state") or "") == "blocked":
-            return "blocked", "program_status=blocked", ps
-        if not ok:
-            return "unverified", err or "rex capture failed", ps
-        if TRUST_DIALOG_RE.search(tail):
-            return "blocked", "trust/approval dialog detected", ps
-        return "clear", "", ps
+        st, detail, ps, _ = self._is_blocked_with_status_and_tail(block_id, session_id)
+        return st, detail, ps
 
     def _is_blocked_checked(self, block_id: str, session_id: str = "") -> tuple[str, str]:
         """Return (state, detail) where state is 'blocked', 'clear', or 'unverified'."""
@@ -6017,6 +6430,127 @@ class RexBackend:
         if check_capture and st == "unverified":
             raise BstackError(f"Rex capture failed for '{block_id}': {detail}")
         return st == "blocked"
+
+    def _handle_send_line_outcome(
+        self,
+        *,
+        block_id: str,
+        session_id: str,
+        line_res: str,
+        line_detail: str,
+        confirm_info: dict[str, Any],
+        require_settled: bool,
+        on_submitted: Callable[[dict[str, Any]], None] | None,
+    ) -> dict[str, Any] | None:
+        """Convert non-'sent' outcomes from _send_line_with_status into structured returns or errors."""
+        attempts = int(confirm_info.get("enter_attempts") or 1)
+        if line_res == "exited":
+            raise BstackError(
+                f"Rex block '{block_id}' exited before Enter ({line_detail}); text pasted, Enter withheld."
+            )
+        if line_res == "blocked":
+            return {
+                "host": "rex",
+                "target": block_id,
+                "status": "blocked",
+                "state": "blocked",
+                "submitted": False,
+                "delivery_stage": "pasted_before_enter",
+                "draft_pasted": True,
+                "text_typed": True,
+                "note": (
+                    "Target pane became blocked after pasting text and before Enter "
+                    "(draft_pasted=true, submitted=false); approve the dialog directly in Rex."
+                ),
+            }
+        if line_res == "blocked_unsubmitted":
+            return {
+                "host": "rex",
+                "target": block_id,
+                "status": "blocked",
+                "state": "blocked",
+                "submitted": False,
+                "delivery_stage": "after_enter_unsubmitted",
+                "draft_pasted": True,
+                "text_typed": True,
+                "enter_attempts": attempts,
+                "note": (
+                    "Target pane became blocked while pasted draft remained unsubmitted "
+                    "(draft_pasted=true, submitted=false); approve the dialog directly in Rex and inspect the pane."
+                ),
+            }
+        if line_res == "blocked_after_submit":
+            if on_submitted is not None:
+                on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
+            out_blk: dict[str, Any] = {
+                "host": "rex",
+                "target": block_id,
+                "status": "blocked",
+                "state": "blocked",
+                "submitted": True,
+                "delivery_stage": "after_submit",
+                "draft_pasted": False,
+                "note": (
+                    "Target pane paused on a trust/approval prompt after submitting text; "
+                    "approve it directly in Rex."
+                ),
+            }
+            if attempts > 1:
+                out_blk["enter_attempts"] = attempts
+            return out_blk
+        if line_res == "unsubmitted":
+            obs_st = str(confirm_info.get("observed_state") or "idle")
+            return {
+                "host": "rex",
+                "target": block_id,
+                "status": "error",
+                "state": "unsubmitted",
+                "submitted": False,
+                "delivery_stage": "after_enter_unsubmitted",
+                "draft_pasted": True,
+                "text_typed": True,
+                "enter_attempts": attempts,
+                "note": (
+                    f"Pasted text remained unsubmitted in Rex block '{block_id}' after {attempts} Enter "
+                    f"attempt(s) (program_status stayed '{obs_st}'); inspect the pane and press Enter "
+                    "directly without re-pasting."
+                ),
+            }
+        if line_res == "capture_failed":
+            after_enter = bool(confirm_info)
+            stage = "after_enter_unconfirmed" if after_enter else "pasted_before_enter"
+            if require_settled or after_enter:
+                out_cf: dict[str, Any] = {
+                    "host": "rex",
+                    "target": block_id,
+                    "status": "error",
+                    "state": "capture_failed",
+                    "submitted": False,
+                    "delivery_stage": stage,
+                    "draft_pasted": True,
+                    "text_typed": True,
+                    "note": (
+                        "Dialog/submission check failed after Enter (text may still be unsubmitted in the input box); "
+                        "inspect the pane before retrying."
+                        if after_enter
+                        else "Dialog check failed before Enter (text may already be in the input box); "
+                        "inspect the pane before retrying."
+                    ),
+                }
+                if after_enter and attempts > 1:
+                    out_cf["enter_attempts"] = attempts
+                return out_cf
+            raise BstackError(
+                f"Cannot verify approval screen for Rex block '{block_id}' before sending Enter "
+                f"(text pasted, Enter withheld): {line_detail}"
+            )
+        if line_res.startswith("busy:"):
+            obs = line_res.split(":", 1)[1]
+            raise BstackError(
+                f"Refusing to press Enter in Rex block '{block_id}': state changed to '{obs}' after typing text; "
+                "inspect any partial draft in the pane before retrying."
+            )
+        return None
 
     def _send_to_block(
         self,
@@ -6033,7 +6567,7 @@ class RexBackend:
         require_settled: bool = False,
         ensure_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
-        blk_state, blk_detail = self._is_blocked_checked(block_id, session_id)
+        blk_state, blk_detail, _, pre_paste_tail = self._is_blocked_with_status_and_tail(block_id, session_id)
         if blk_state == "blocked":
             return {
                 "host": "rex",
@@ -6074,53 +6608,39 @@ class RexBackend:
                     raise BstackError(
                         f"Refusing to send to Rex block '{block_id}': expected idle state, observed '{cur_st or 'none'}'."
                     )
-            line_res, _, line_detail, _ = self._send_line_with_status(
-                block_id, text, session_id, require_settled=require_settled, ensure_owner=ensure_owner
+            line_res, _, line_detail, _, confirm_info = self._send_line_with_status(
+                block_id,
+                text,
+                session_id,
+                require_settled=require_settled,
+                ensure_owner=ensure_owner,
+                pre_paste_tail=pre_paste_tail,
             )
-            if line_res == "blocked":
-                return {
-                    "host": "rex",
-                    "target": block_id,
-                    "status": "blocked",
-                    "state": "blocked",
-                    "submitted": False,
-                    "delivery_stage": "pasted_before_enter",
-                    "draft_pasted": True,
-                    "text_typed": True,
-                    "note": (
-                        "Target pane became blocked after pasting text and before Enter "
-                        "(draft_pasted=true, submitted=false); approve the dialog directly in Rex."
-                    ),
-                }
-            if line_res == "capture_failed":
-                if require_settled:
-                    return {
-                        "host": "rex",
-                        "target": block_id,
-                        "status": "error",
-                        "state": "capture_failed",
-                        "submitted": False,
-                        "delivery_stage": "pasted_before_enter",
-                        "draft_pasted": True,
-                        "text_typed": True,
-                        "note": (
-                            "Dialog check failed before Enter (text may already be in the input box); "
-                            "inspect the pane before retrying."
-                        ),
-                    }
-                raise BstackError(
-                    f"Cannot verify approval screen for Rex block '{block_id}' before sending Enter "
-                    f"(text pasted, Enter withheld): {line_detail}"
-                )
-            if line_res.startswith("busy:"):
-                obs = line_res.split(":", 1)[1]
-                raise BstackError(
-                    f"Refusing to press Enter in Rex block '{block_id}': state changed to '{obs}' after typing text; "
-                    "inspect any partial draft in the pane before retrying."
-                )
+            handled = self._handle_send_line_outcome(
+                block_id=block_id,
+                session_id=session_id,
+                line_res=line_res,
+                line_detail=line_detail,
+                confirm_info=confirm_info,
+                require_settled=require_settled,
+                on_submitted=on_submitted,
+            )
+            if handled is not None:
+                return handled
             if on_submitted is not None:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
-            return {"host": "rex", "target": block_id, "status": "sent", "submitted": True, "delivery_stage": "after_submit", "draft_pasted": False}
+            out_sent: dict[str, Any] = {
+                "host": "rex",
+                "target": block_id,
+                "status": "sent",
+                "submitted": True,
+                "delivery_stage": "after_submit",
+                "draft_pasted": False,
+            }
+            attempts = int(confirm_info.get("enter_attempts") or 1)
+            if attempts > 1:
+                out_sent["enter_attempts"] = attempts
+            return out_sent
 
         initial_report_sig: tuple[int, int] | None = None
         if report_file:
@@ -6133,6 +6653,7 @@ class RexBackend:
                 except OSError:
                     pass
 
+        wait_deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
         # Subscribe FIRST, then re-verify not blocked (and still idle/settled when required) before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
@@ -6174,7 +6695,7 @@ class RexBackend:
                     f"Refusing to send to Rex block '{block_id}': expected idle state before send, observed '{before_st or 'none'}'."
                 )
             before_updated = str(before_ps.get("updated_at") or "") if before_ps else ""
-            line_res, pre_enter_ps, line_detail, drained_upds = self._send_line_with_status(
+            line_res, pre_enter_ps, line_detail, drained_upds, confirm_info = self._send_line_with_status(
                 block_id,
                 text,
                 session_id,
@@ -6182,52 +6703,21 @@ class RexBackend:
                 ensure_owner=ensure_owner,
                 stream=stream,
                 before_updated=before_updated,
+                pre_paste_tail=cap_tail,
+                confirm_deadline=wait_deadline,
+                for_wait=True,
             )
-            if line_res == "exited":
-                raise BstackError(
-                    f"Rex block '{block_id}' exited before Enter ({line_detail}); text pasted, Enter withheld."
-                )
-            if line_res == "blocked":
-                return {
-                    "host": "rex",
-                    "target": block_id,
-                    "status": "blocked",
-                    "state": "blocked",
-                    "submitted": False,
-                    "delivery_stage": "pasted_before_enter",
-                    "draft_pasted": True,
-                    "text_typed": True,
-                    "note": (
-                        "Target pane became blocked after pasting text and before Enter "
-                        "(draft_pasted=true, submitted=false); approve the dialog directly in Rex."
-                    ),
-                }
-            if line_res == "capture_failed":
-                if require_settled:
-                    return {
-                        "host": "rex",
-                        "target": block_id,
-                        "status": "error",
-                        "state": "capture_failed",
-                        "submitted": False,
-                        "delivery_stage": "pasted_before_enter",
-                        "draft_pasted": True,
-                        "text_typed": True,
-                        "note": (
-                            "Dialog check failed before Enter (text may already be in the input box); "
-                            "inspect the pane before retrying."
-                        ),
-                    }
-                raise BstackError(
-                    f"Cannot verify approval screen for Rex block '{block_id}' before sending Enter "
-                    f"(text pasted, Enter withheld): {line_detail}"
-                )
-            if line_res.startswith("busy:"):
-                obs = line_res.split(":", 1)[1]
-                raise BstackError(
-                    f"Refusing to press Enter in Rex block '{block_id}': state changed to '{obs}' after typing text; "
-                    "inspect any partial draft in the pane before retrying."
-                )
+            handled = self._handle_send_line_outcome(
+                block_id=block_id,
+                session_id=session_id,
+                line_res=line_res,
+                line_detail=line_detail,
+                confirm_info=confirm_info,
+                require_settled=require_settled,
+                on_submitted=on_submitted,
+            )
+            if handled is not None:
+                return handled
             if on_submitted is not None:
                 on_submitted({"host": "rex", "workspace_id": session_id, "pane_id": block_id})
             ignore_updated_ats: set[str] = set(drained_upds)
@@ -6237,12 +6727,15 @@ class RexBackend:
             if pre_enter_updated:
                 ignore_updated_ats.add(pre_enter_updated)
             advanced_baseline = pre_enter_updated if (pre_enter_updated and pre_enter_updated != before_updated) else ""
+            rem_timeout_ms = timeout_ms
+            if wait_deadline is not None:
+                rem_timeout_ms = max(1, int((wait_deadline - time.monotonic()) * 1000))
             res = self._wait_on_stream(
                 stream=stream,
                 block_id=block_id,
                 session_id=session_id,
                 until="settled",
-                timeout_ms=timeout_ms,
+                timeout_ms=rem_timeout_ms,
                 report_file=report_file,
                 ignore_updated_at=before_updated,
                 ignore_updated_ats=ignore_updated_ats,
@@ -6253,7 +6746,7 @@ class RexBackend:
                 pre_enter_baseline_upd=advanced_baseline,
             )
             st = str(res["state"])
-            return {
+            out_wait: dict[str, Any] = {
                 "host": "rex",
                 "target": block_id,
                 "status": "blocked" if st == "blocked" else "settled",
@@ -6262,6 +6755,10 @@ class RexBackend:
                 "delivery_stage": "after_submit",
                 "draft_pasted": False,
             }
+            attempts = int(confirm_info.get("enter_attempts") or 1)
+            if attempts > 1:
+                out_wait["enter_attempts"] = attempts
+            return out_wait
         finally:
             stream.close()
 

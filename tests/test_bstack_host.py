@@ -287,7 +287,7 @@ class TestBstackHost(unittest.TestCase):
             self.assertIn("DISABLE_AUTO_UPDATE=true", calls)
             self.assertIn("--interactive", calls)
             self.assertIn("--keep-open", calls)
-            self.assertIn('"--", "- fix the bug"', calls)
+            self.assertIn(json.dumps(["--", "\x1b[200~- fix the bug\x1b[201~"])[1:-1], calls)
             self.assertIn('"rename", "-s", "block:b0", "block:b2", "work-worker"', calls)
 
             # Now test list/read/close with the created window present
@@ -3014,7 +3014,7 @@ sys.exit(9)
 
             calls1 = [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(c[:2] == ["window", "move"] and "window:w2" in c and "--before" in c and "window:w1" in c for c in calls1))
-            self.assertTrue(any(c[:1] == ["send"] and "/bstack-control chief" in c for c in calls1))
+            self.assertTrue(any(c[:1] == ["send"] and "\x1b[200~/bstack-control chief\x1b[201~" in c for c in calls1))
 
             # 2. Second handoff from fresh ctrl:chief while ctrl:chief-old is still open -> -old-2
             st_after_1["whoami_window"] = "window:w2"
@@ -3074,7 +3074,7 @@ sys.exit(9)
             self.assertEqual(d3["retired_label"], "ctrl:tater-old")
             self.assertEqual(d3["retired_name"], "ctrl-tater-old")
             calls_all = [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines()]
-            self.assertTrue(any(c[:1] == ["send"] and "/skill:bstack-control control" in c for c in calls_all))
+            self.assertTrue(any(c[:1] == ["send"] and "\x1b[200~/skill:bstack-control control\x1b[201~" in c for c in calls_all))
 
             # 4. Standalone `bstack-host rename` on Rex + offline dry-run fallback
             rn = self.run_host(
@@ -6926,6 +6926,387 @@ sys.exit(9)
             )
             turns2, _ = lib.parse_transcript_turns(compact, "agy", turns=1)
             self.assertEqual(turns2, [("assistant", "Safe compact text")])
+
+    def test_rex_send_bracketed_paste_sanitization_adaptive_delay_and_draft_detector(self) -> None:
+        """Unit tests for Fix 1 (bracketed paste wrapping, sanitization, adaptive delay) and draft detection helpers."""
+        rb_default = lib.RexBackend(env={"BSTACK_REX_SEND_DELAY": "0.1"})
+        rb_zero = lib.RexBackend(env={"BSTACK_REX_SEND_DELAY": "0"})
+        rb_high = lib.RexBackend(env={"BSTACK_REX_SEND_DELAY": "0.8"})
+
+        # 1. Payload formatting: wraps when bracketed_paste=True, sanitizes embedded markers & CR/CRLF; raw when False
+        self.assertEqual(
+            rb_default._format_send_payload("hello\r\nworld\r!", bracketed_paste=True),
+            "\x1b[200~hello\nworld\n!\x1b[201~",
+        )
+        self.assertEqual(
+            rb_default._format_send_payload("a\x1b[201~INJECT\x1b[200~b", bracketed_paste=True),
+            "\x1b[200~aINJECTb\x1b[201~",
+        )
+        self.assertEqual(
+            rb_default._format_send_payload("raw\nline", bracketed_paste=False),
+            "raw\nline",
+        )
+        self.assertEqual(rb_default._format_send_payload("", bracketed_paste=True), "")
+
+        # 2. Adaptive pre-Enter delay: preserves explicit 0s and larger overrides, scales for long/multiline payloads
+        self.assertEqual(rb_zero._pre_enter_delay_s("x" * 2000 + "\n", bracketed_paste=True), 0.0)
+        self.assertEqual(rb_zero._pre_enter_delay_s("x" * 2000 + "\n", bracketed_paste=False), 0.0)
+        self.assertAlmostEqual(rb_default._pre_enter_delay_s("short", bracketed_paste=True), 0.1)
+        self.assertGreater(rb_default._pre_enter_delay_s("a\nb", bracketed_paste=True), 0.1)
+        self.assertGreater(rb_default._pre_enter_delay_s("中" * 400, bracketed_paste=True), 0.1)
+        self.assertLessEqual(rb_default._pre_enter_delay_s("中" * 10000, bracketed_paste=True), 0.5)
+        self.assertGreaterEqual(rb_default._pre_enter_delay_s("中" * 200, bracketed_paste=False), 0.35)
+        self.assertLessEqual(rb_default._pre_enter_delay_s("中" * 10000, bracketed_paste=False), 1.0)
+        self.assertEqual(rb_high._pre_enter_delay_s("short", bracketed_paste=True), 0.8)
+
+        # 3. Draft visibility detector: catches raw text, folded paste tokens, short multiline; ignores modals & static screens
+        base_codex = "────────\n› Ask Codex to do anything\n────────"
+        self.assertTrue(
+            lib.RexBackend._draft_visible_in_tail(
+                "测试中文长段落" * 80,
+                base_codex,
+                "────────\n› [Pasted Content 560 chars]\n────────",
+            )
+        )
+        self.assertTrue(
+            lib.RexBackend._draft_visible_in_tail(
+                "line1\nline2\nline3",
+                "❯ ",
+                "❯ [Pasted text #1 +2 lines]\n  paste again to expand",
+            )
+        )
+        self.assertTrue(
+            lib.RexBackend._draft_visible_in_tail(
+                "测试长文本ABC123，" * 20,
+                base_codex,
+                "  测试长文本ABC123，测试长文本ABC123，测\n  试长文本ABC123，\n\n────────",
+            )
+        )
+        self.assertTrue(
+            lib.RexBackend._draft_visible_in_tail(
+                "A\nB\nC",
+                base_codex,
+                "› A\n  B\n  C\n────────",
+            )
+        )
+        # Local slash command (/status) replaced by modal that mentions /status in help prose must NOT false-match
+        self.assertFalse(
+            lib.RexBackend._draft_visible_in_tail(
+                "/status",
+                base_codex,
+                "  >_ Session status\n  Limits: refresh requested; run /status again shortly.\n  esc close",
+            )
+        )
+        self.assertFalse(
+            lib.RexBackend._draft_visible_in_tail("Continue.", "clean prompt", "clean prompt")
+        )
+        # Submitted message echoed ABOVE the empty framed composer (e.g. agy Turn 1 before OSC working) must NOT trigger retry
+        submitted_above_composer = (
+            "  测试长文本ABC123，测试长文本ABC123，\n\n"
+            "⣷  Generating...\n"
+            "────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved\n"
+            "────────────────────\n"
+            "Hydrogen (Low)"
+        )
+        self.assertFalse(
+            lib.RexBackend._draft_visible_in_tail(
+                "测试长文本ABC123，" * 20,
+                "────────────────────\n>\n────────────────────\nHydrogen (Low)",
+                submitted_above_composer,
+            )
+        )
+        # Non-finite env vars fail cleanly with BstackError (not OverflowError)
+        with self.assertRaises(lib.BstackError):
+            lib.RexBackend(env={"BSTACK_REX_ENTER_RETRIES": "inf"})
+        with self.assertRaises(lib.BstackError):
+            lib.RexBackend(env={"BSTACK_REX_SUBMIT_CONFIRM_SEC": "nan"})
+
+    def test_rex_send_bracketed_paste_modes_post_enter_verify_and_safe_enter_only_retry(self) -> None:
+        """End-to-end Rex send tests: bracketed paste vs raw, post-Enter verification, Enter-only retry, blocked guard, unsubmitted, and non-OSC safety."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "state.json"
+            lf = tmp_path / "calls.log"
+            mock_rex = tmp_path / "mock-rex-submit"
+            mock_rex.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(sf)!r})\n"
+                f"lf = Path({str(lf)!r})\n"
+                "args = sys.argv[1:]\n"
+                "with lf.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(args) + '\\n')\n"
+                "st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "def save():\n"
+                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "if args[:2] == ['window', 'ls']:\n"
+                "    print(json.dumps({'session_id': 'session:s1', 'windows': [{'window_id': 'window:w1',\n"
+                "        'label': 'work:codex', 'focused_block_id': 'block:b1',\n"
+                "        'layers': [{'blocks': [{'block_id': 'block:b1', 'label': 'work-codex'}]}]}]}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['block', 'call']:\n"
+                "    m = args[-1]\n"
+                "    mode = st['mode']\n"
+                "    if m == 'modes':\n"
+                "        bp = st.get('bracketed_paste', True)\n"
+                "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': bp}]}))\n"
+                "    elif m == 'program_status':\n"
+                "        if mode == 'non_osc':\n"
+                "            recs = []\n"
+                "        elif mode == 'already_working':\n"
+                "            recs = [{'state': 'working', 'app': 'codex', 'updated_at': 'w0'}]\n"
+                "        elif mode == 'fast_turn_done':\n"
+                "            upd = 't2' if st.get('enters', 0) >= 1 else 't0'\n"
+                "            recs = [{'state': 'done', 'app': 'codex', 'updated_at': upd}]\n"
+                "        elif mode == 'retry_succeeds':\n"
+                "            if st.get('enters', 0) >= 2:\n"
+                "                recs = [{'state': 'working', 'app': 'codex', 'updated_at': 't1'}]\n"
+                "            else:\n"
+                "                recs = [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]\n"
+                "        elif mode == 'retry_wait_succeeds':\n"
+                "            if st.get('enters', 0) >= 2:\n"
+                "                recs = [{'state': 'working', 'app': 'codex', 'updated_at': 't1'}]\n"
+                "            else:\n"
+                "                recs = [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]\n"
+                "        elif mode == 'transitions_during_backoff':\n"
+                "            # First post-enter check still idle, next check (after backoff) is working\n"
+                "            if st.get('enters', 0) >= 1:\n"
+                "                c = st.get('ps_post', 0)\n"
+                "                st['ps_post'] = c + 1; save()\n"
+                "                if c >= 1:\n"
+                "                    recs = [{'state': 'working', 'app': 'codex', 'updated_at': 't1'}]\n"
+                "                else:\n"
+                "                    recs = [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]\n"
+                "            else:\n"
+                "                recs = [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]\n"
+                "        elif mode == 'blocked_before_retry_ps':\n"
+                "            if st.get('enters', 0) >= 1:\n"
+                "                recs = [{'state': 'blocked', 'app': 'codex', 'updated_at': 't0'}]\n"
+                "            else:\n"
+                "                recs = [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]\n"
+                "        else:\n"
+                "            recs = [{'state': 'idle', 'app': 'codex', 'updated_at': 't0'}]\n"
+                "        print(json.dumps({'records': recs}))\n"
+                "    elif m == 'process':\n"
+                "        print(json.dumps({'last_exit': None, 'foreground': {'name': 'codex', 'pid': 77}}))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['capture']:\n"
+                "    mode = st['mode']\n"
+                "    if not st.get('pasted'):\n"
+                "        print('────────\\n› Ask Codex to do anything\\n────────')\n"
+                "    elif mode == 'blocked_before_retry_dialog' and st.get('enters', 0) >= 1:\n"
+                "        print('› [Pasted Content 500 chars]\\nApprove command?\\nYes, proceed')\n"
+                "    elif mode == 'blocked_before_retry_ps' and st.get('enters', 0) >= 1:\n"
+                "        print('› [Pasted Content 500 chars]\\n────────')\n"
+                "    elif mode == 'blocked_after_submit' and st.get('enters', 0) >= 1:\n"
+                "        print('Approve action?\\nYes, proceed')\n"
+                "    elif mode == 'capture_fail_post_enter' and st.get('enters', 0) >= 1:\n"
+                "        sys.stderr.write('capture failed post enter\\n')\n"
+                "        sys.exit(1)\n"
+                "    elif mode == 'slash_modal' and st.get('enters', 0) >= 1:\n"
+                "        print('>_ Session status\\nLimits: refresh requested; run /status again shortly.\\nesc close')\n"
+                "    elif mode == 'slash_modal':\n"
+                "        print('────────\\n› /status\\n────────')\n"
+                "    elif mode in ('retry_succeeds', 'retry_wait_succeeds', 'transitions_during_backoff') and st.get('enters', 0) >= 2:\n"
+                "        print('• Working (1s)\\n────────\\n› Ask Codex to do anything\\n────────')\n"
+                "    elif mode == 'non_osc':\n"
+                "        print('› ' + st.get('raw_text', ''))\n"
+                "    else:\n"
+                "        # Simulate pasted draft visibly stuck in composer box (folded or literal)\n"
+                "        print(st.get('stuck_screen', '────────\\n› [Pasted Content 500 chars]\\n────────'))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['send']:\n"
+                "    st['pasted'] = True\n"
+                "    st['raw_text'] = args[-1]\n"
+                "    save()\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['send-key']:\n"
+                "    st['enters'] = st.get('enters', 0) + 1\n"
+                "    save()\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['events']:\n"
+                "    mode = st['mode']\n"
+                "    def emit(s_val, upd):\n"
+                "        sys.stdout.write(json.dumps({'type': 'session_event', 'payload': {'event': {\n"
+                "            'type': 'block_event', 'payload': {'block_id': 'block:b1', 'name': 'program_status_changed',\n"
+                "            'payload': {'record': {'state': s_val, 'updated_at': upd}}}}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    if mode == 'retry_wait_succeeds':\n"
+                "        for _ in range(100):\n"
+                "            if json.loads(sf.read_text(encoding='utf-8')).get('enters', 0) >= 2:\n"
+                "                emit('working', 't1')\n"
+                "                time.sleep(0.02)\n"
+                "                emit('done', 't2')\n"
+                "                time.sleep(0.5)\n"
+                "                break\n"
+                "            time.sleep(0.01)\n"
+                "    sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            base_env = {
+                "REX_BLOCK": "block:b0",
+                "REX_BIN": str(mock_rex),
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_SUBMIT_CONFIRM_SEC": "0.08",
+                "BSTACK_REX_ENTER_RETRY_DELAY": "0",
+                "BSTACK_REX_ENTER_RETRIES": "2",
+            }
+
+            def reset(state_dict: dict) -> None:
+                lf.write_text("", encoding="utf-8")
+                sf.write_text(json.dumps(state_dict), encoding="utf-8")
+
+            def read_calls() -> list[list[str]]:
+                return [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines() if line]
+
+            # 1. Bracketed paste enabled + Enter swallowed once -> retries Enter-only (NEVER re-pastes!) -> confirmed sent
+            long_msg = "请总结以下内容：\n1. " + ("中文长文本测试ABC123，" * 30)
+            reset({"mode": "retry_succeeds", "bracketed_paste": True})
+            r1 = self.run_host(["send", "work-codex", long_msg, "--if-settled", "--json"], base_env)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertEqual(d1["status"], "sent")
+            self.assertTrue(d1["submitted"])
+            self.assertFalse(d1["draft_pasted"])
+            self.assertEqual(d1["enter_attempts"], 2)
+            c1 = read_calls()
+            sends1 = [c for c in c1 if c[:1] == ["send"]]
+            keys1 = [c for c in c1 if c[:1] == ["send-key"]]
+            self.assertEqual(len(sends1), 1, "Text must NEVER be pasted twice on Enter retry")
+            self.assertEqual(sends1[0][-1], f"\x1b[200~{long_msg}\x1b[201~")
+            self.assertEqual(len(keys1), 2)
+
+            # 2. Persistent unsubmitted draft after all Enter retries -> honest exit 1, submitted=False, draft_pasted=True, text_typed=True
+            reset({"mode": "always_stuck", "bracketed_paste": True})
+            r2 = self.run_host(["send", "work-codex", long_msg, "--if-settled", "--json"], base_env)
+            self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+            d2 = json.loads(r2.stdout)
+            self.assertEqual(d2["status"], "error")
+            self.assertEqual(d2["state"], "unsubmitted")
+            self.assertFalse(d2["submitted"])
+            self.assertTrue(d2["draft_pasted"])
+            self.assertTrue(d2["text_typed"])
+            self.assertEqual(d2["delivery_stage"], "after_enter_unsubmitted")
+            self.assertEqual(d2["enter_attempts"], 3)
+            self.assertIn("without re-pasting", d2["note"])
+            c2 = read_calls()
+            self.assertEqual(sum(1 for c in c2 if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in c2 if c[:1] == ["send-key"]), 3)
+
+            # 3. Blocked guard before retry (dialog on screen while draft stuck) -> exit 2, ZERO retry Enters
+            reset({"mode": "blocked_before_retry_dialog", "bracketed_paste": True})
+            r3 = self.run_host(["send", "work-codex", long_msg, "--if-settled", "--json"], base_env)
+            self.assertEqual(r3.returncode, 2, r3.stdout + r3.stderr)
+            d3 = json.loads(r3.stdout)
+            self.assertEqual(d3["status"], "blocked")
+            self.assertFalse(d3["submitted"])
+            self.assertTrue(d3["draft_pasted"])
+            self.assertTrue(d3["text_typed"])
+            c3 = read_calls()
+            self.assertEqual(sum(1 for c in c3 if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in c3 if c[:1] == ["send-key"]), 1)
+
+            # 4. Blocked guard via program_status=blocked while draft stuck -> exit 2, ZERO retry Enters
+            reset({"mode": "blocked_before_retry_ps", "bracketed_paste": True})
+            r4 = self.run_host(["send", "work-codex", long_msg, "--if-settled", "--json"], base_env)
+            self.assertEqual(r4.returncode, 2, r4.stdout + r4.stderr)
+            d4 = json.loads(r4.stdout)
+            self.assertEqual(d4["status"], "blocked")
+            self.assertFalse(d4["submitted"])
+            self.assertTrue(d4["draft_pasted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # 5. Blocked AFTER submission (draft cleared, approval dialog shown) -> exit 2, submitted=True, draft_pasted=False, ZERO retry Enters
+            reset({"mode": "blocked_after_submit", "bracketed_paste": True})
+            r5 = self.run_host(["send", "work-codex", long_msg, "--if-settled", "--json"], base_env)
+            self.assertEqual(r5.returncode, 2, r5.stdout + r5.stderr)
+            d5 = json.loads(r5.stdout)
+            self.assertEqual(d5["status"], "blocked")
+            self.assertTrue(d5["submitted"])
+            self.assertFalse(d5["draft_pasted"])
+            self.assertEqual(d5["delivery_stage"], "after_submit")
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # 6. Capture failure post-Enter -> exit 1, ZERO retry Enters, draft_pasted=True, submitted=False
+            reset({"mode": "capture_fail_post_enter", "bracketed_paste": True})
+            r6 = self.run_host(["send", "work-codex", long_msg, "--if-settled", "--json"], base_env)
+            self.assertEqual(r6.returncode, 1, r6.stdout + r6.stderr)
+            d6 = json.loads(r6.stdout)
+            self.assertEqual(d6["status"], "error")
+            self.assertEqual(d6["state"], "capture_failed")
+            self.assertFalse(d6["submitted"])
+            self.assertTrue(d6["draft_pasted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # 7. Transition arriving during pre-retry recheck cancels Enter #2 -> single Enter only
+            reset({"mode": "transitions_during_backoff", "bracketed_paste": True})
+            r7 = self.run_host(["send", "work-codex", long_msg, "--if-settled", "--json"], base_env)
+            self.assertEqual(r7.returncode, 0, r7.stdout + r7.stderr)
+            d7 = json.loads(r7.stdout)
+            self.assertEqual(d7["status"], "sent")
+            self.assertTrue(d7["submitted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # 8. Fast turn (idle@t0 -> done@t2 without catching working) confirms with 1 Enter
+            reset({"mode": "fast_turn_done", "bracketed_paste": True})
+            r8 = self.run_host(["send", "work-codex", "Quick question", "--if-settled", "--json"], base_env)
+            self.assertEqual(r8.returncode, 0, r8.stdout + r8.stderr)
+            self.assertTrue(json.loads(r8.stdout)["submitted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # 9. Local slash command (/status) stays idle@t0 while modal mentions /status -> ZERO retry Enters
+            reset({"mode": "slash_modal", "bracketed_paste": True})
+            r9 = self.run_host(["send", "work-codex", "/status", "--if-settled", "--json"], base_env)
+            self.assertEqual(r9.returncode, 0, r9.stdout + r9.stderr)
+            self.assertTrue(json.loads(r9.stdout)["submitted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # 10. Non-OSC runner (shell/cursor/pi, bracketed_paste=False) -> raw text (no escape codes!), 1 Enter only
+            reset({"mode": "non_osc", "bracketed_paste": False})
+            r10 = self.run_host(["send", "work-codex", "- echo hello", "--json"], base_env)
+            self.assertEqual(r10.returncode, 0, r10.stdout + r10.stderr)
+            self.assertTrue(json.loads(r10.stdout)["submitted"])
+            c10 = read_calls()
+            sends10 = [c for c in c10 if c[:1] == ["send"]]
+            self.assertEqual(len(sends10), 1)
+            self.assertEqual(sends10[0][-2:], ["--", "- echo hello"])
+            self.assertNotIn("\x1b[200~", sends10[0][-1])
+            self.assertEqual(sum(1 for c in c10 if c[:1] == ["send-key"]), 1)
+
+            # 11. Already-working pane without --if-settled -> skips settled-exit verification, 1 Enter only
+            reset({"mode": "already_working", "bracketed_paste": True})
+            r11 = self.run_host(["send", "work-codex", "queue note", "--json"], base_env)
+            self.assertEqual(r11.returncode, 0, r11.stdout + r11.stderr)
+            self.assertTrue(json.loads(r11.stdout)["submitted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 1)
+
+            # 12. --wait path: swallowed Enter #1 recovers on Enter-only retry #2 and settles to done (1 send, 2 Enters)
+            reset({"mode": "retry_wait_succeeds", "bracketed_paste": True})
+            r12 = self.run_host(["send", "work-codex", long_msg, "--wait", "--timeout", "3000", "--json"], base_env)
+            self.assertEqual(r12.returncode, 0, r12.stdout + r12.stderr)
+            d12 = json.loads(r12.stdout)
+            self.assertEqual(d12["status"], "settled")
+            self.assertEqual(d12["state"], "done")
+            self.assertTrue(d12["submitted"])
+            self.assertEqual(d12["enter_attempts"], 2)
+            c12 = read_calls()
+            self.assertEqual(sum(1 for c in c12 if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in c12 if c[:1] == ["send-key"]), 2)
+
+            # 13. --wait path: permanently unsubmitted fails fast with exit 1 instead of hanging until timeout
+            reset({"mode": "always_stuck", "bracketed_paste": True})
+            r13 = self.run_host(["send", "work-codex", long_msg, "--wait", "--timeout", "5000", "--json"], base_env)
+            self.assertEqual(r13.returncode, 1, r13.stdout + r13.stderr)
+            d13 = json.loads(r13.stdout)
+            self.assertEqual(d13["status"], "error")
+            self.assertEqual(d13["state"], "unsubmitted")
+            self.assertFalse(d13["submitted"])
+            self.assertTrue(d13["draft_pasted"])
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send"]), 1)
+            self.assertEqual(sum(1 for c in read_calls() if c[:1] == ["send-key"]), 3)
 
 
 if __name__ == "__main__":

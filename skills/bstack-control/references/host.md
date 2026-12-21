@@ -97,10 +97,11 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
      in `ctrl:<base>` (do not roll back or send keys). Check `submitted`,
      `first_prompt_submitted`, `draft_pasted`, `prompt_stage`, and `delivery_stage` for
      recovery after owner approval:
-     - `draft_pasted=true, submitted=false`: text was pasted into the input box right before
-       Enter was withheld (takes precedence even if `first_prompt_submitted=true` for a
-       pending boot draft); inspect `<returned-pane-id>` after approval and submit the pending
-       draft (or send only what is missing) without duplicating text.
+     - `draft_pasted=true, submitted=false`: text was pasted into the input box before Enter
+       was withheld or remained unsubmitted after bounded Enter-only retries (takes precedence
+       even if `first_prompt_submitted=true` for a pending boot draft); inspect
+       `<returned-pane-id>` after approval and submit the pending draft (or send only what is
+       missing) without duplicating text.
      - `first_prompt_submitted=true, submitted=false, draft_pasted=false` (including if
        `--first-prompt` later timed out or errored after Enter): the optional `--first-prompt`
        was already submitted, while the boot prompt (`/bstack-control <role>` /
@@ -225,8 +226,14 @@ bstack-host board status
   `bstack-host send <name> "<text>"` when relaying into an interactive session that should
   only receive input while `idle` or `done` (refuses without sending if the session resumed
   `working` or if the dialog check fails before typing; if a dialog or capture failure
-  intervenes before Enter, withholds Enter and reports `submitted: false` and
-  `text_typed: true`).
+  intervenes before Enter, withholds Enter and reports `submitted: false`, `draft_pasted:
+  true`, and `text_typed: true`). On Rex, `bstack-host send` wraps payloads in DECSET 2004
+  bracketed paste when the pane enables it, verifies post-Enter OSC transition for settled
+  live-status panes, and performs bounded Enter-only retries (never re-pasting text, and
+  re-checking not `blocked` before every retry); if the pasted draft still remains
+  unsubmitted in the input box, it exits `1` with `status: "error"`, `state: "unsubmitted"`,
+  `submitted: false`, `draft_pasted: true`, and `text_typed: true` so callers can inspect
+  the pane and submit directly without duplicating text.
 - **Read a screen or transcript:**
   - `bstack-host read <name> --lines 40` (or `--mode visible` while actively streaming) for
     live status, trust/approval dialogs, and in-flight output. Keep line counts modest so

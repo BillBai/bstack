@@ -110,8 +110,9 @@ for `<topic>` (`<one-line summary of the main work item>`):
      `bstack-host send <anchor-name-or-pane-id> "<message>" --if-settled --json` (omitting
      `--if-settled` only on explicit interruption), and verify `status == "sent"` and
      `submitted == true` in the JSON output before confirming or watching (if `submitted` is
-     `false` with `text_typed: true` or refused as busy, inspect the pane for any partial
-     draft before retrying). Once confirmed sent, reply in 1–2 lines and — if the capability
+     `false` with `draft_pasted: true` / `text_typed: true`, such as `blocked`,
+     `capture_failed`, or `unsubmitted`, or if refused as busy, inspect the pane for any
+     pending draft before retrying without re-pasting). Once confirmed sent, reply in 1–2 lines and — if the capability
      gate passes — start one background wait (`--until settled --settle-debounce 15`, restoring
      continuous follow afterward if it was enabled).
 

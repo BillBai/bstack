@@ -172,9 +172,10 @@ Choose the branch from the owner's argument:
      `bstack-host send <resolved-target> "<message>" --if-settled --json` for ordinary relays
      (omitting `--if-settled` only when the owner explicitly authorized interrupting a
      `working` pane). Verify `status == "sent"` and `submitted == true` in the JSON output
-     before confirming or starting a watch; if `submitted` is `false` (for example `blocked`
-     or `capture_failed` with `text_typed: true`) or `--if-settled` refuses because `<target>`
-     resumed `working`, inspect the pane for any partial draft before retrying. Once confirmed
-     sent, reply in 1–2 short lines and — if the capability gate passes — launch one background
+     before confirming or starting a watch; if `submitted` is `false` (for example `blocked`,
+     `capture_failed`, or `unsubmitted` with `draft_pasted: true` and `text_typed: true`) or
+     `--if-settled` refuses because `<target>` resumed `working`, inspect the pane for any
+     pending draft before retrying (never blindly re-paste when `draft_pasted: true`). Once
+     confirmed sent, reply in 1–2 short lines and — if the capability gate passes — launch one background
      `bstack-host wait <resolved-target> --until settled --settle-debounce 15` (restoring
      continuous follow afterward if it was enabled).
