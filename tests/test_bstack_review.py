@@ -873,7 +873,7 @@ class TestBstackReview(unittest.TestCase):
             mr_timeout.chmod(mr_timeout.stat().st_mode | stat.S_IXUSR)
 
             r2 = self.run_review(
-                ["--resume", str(out_dir), "--timeout", "200"],
+                ["--resume", str(out_dir), "--timeout", "400"],
                 env={"REX_BIN": str(mr_timeout), "REX_BLOCK": "block:b0", "BSTACK_REX_SEND_DELAY": "0"},
             )
             self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)

@@ -4431,6 +4431,18 @@ class RexBackend:
                     return True
         return False
 
+    @staticmethod
+    def _remaining_timeout_strict(
+        deadline: float | None, *, block_id: str, stage: str
+    ) -> float | None:
+        """Return positive remaining seconds before deadline, or raise BstackError if already expired."""
+        if deadline is None:
+            return None
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise BstackError(f"Timed out ({stage}) for Rex block '{block_id}'")
+        return rem
+
     def _confirm_enter_submission(
         self,
         *,
@@ -4459,8 +4471,7 @@ class RexBackend:
         def _rem_probe_timeout() -> float | None:
             if deadline is None:
                 return None
-            rem = deadline - time.monotonic()
-            return max(0.05, rem)
+            return deadline - time.monotonic()
 
         def _deadline_expired() -> bool:
             return deadline is not None and time.monotonic() >= deadline
@@ -4595,9 +4606,12 @@ class RexBackend:
                     now2 = time.monotonic()
                     if now2 >= next_snap_at and now2 < win_deadline:
                         next_snap_at = now2 + 0.2
+                        snap_to = _rem_probe_timeout()
+                        if snap_to is not None and snap_to <= 0:
+                            break
                         try:
                             snap = self._block_program_status(
-                                block_id, session_id, timeout_s=_rem_probe_timeout()
+                                block_id, session_id, timeout_s=snap_to
                             )
                         except BstackError as exc:
                             return {
@@ -4790,7 +4804,15 @@ class RexBackend:
                         draft_pasted=True,
                     ) from exc
 
-            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"], timeout_s=_rem_probe_timeout())
+            retry_key_to = _rem_probe_timeout()
+            if retry_key_to is not None and retry_key_to <= 0:
+                return {
+                    "outcome": "unsubmitted",
+                    "state": "unsubmitted",
+                    "observed_state": post_st or pre_st,
+                    "enter_attempts": attempts,
+                }
+            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"], timeout_s=retry_key_to)
             attempts += 1
 
     def _send_line_with_status(
@@ -4810,37 +4832,50 @@ class RexBackend:
         """Send text (with bracketed paste when supported) and Enter with ownership, drain, and post-Enter verification."""
         s_args = self._session_arg(session_id)
 
-        def _rem_step_timeout() -> float | None:
+        def _rem_pre_paste(stage: str) -> float | None:
+            return self._remaining_timeout_strict(confirm_deadline, block_id=block_id, stage=stage)
+
+        def _rem_post_paste() -> float | None:
             if confirm_deadline is None:
                 return None
-            return max(0.05, confirm_deadline - time.monotonic())
+            return confirm_deadline - time.monotonic()
 
         if ensure_owner is not None:
             ensure_owner()
         use_bp = bool(text) and self._block_bracketed_paste(
-            block_id, session_id, timeout_s=_rem_step_timeout()
+            block_id, session_id, timeout_s=_rem_pre_paste("before send")
         )
         payload = self._format_send_payload(text, bracketed_paste=use_bp)
-        _run([self.bin, "send", *s_args, "-b", block_id, "--", payload], timeout_s=_rem_step_timeout())
+        _run([self.bin, "send", *s_args, "-b", block_id, "--", payload], timeout_s=_rem_pre_paste("before send"))
         delay_s = self._pre_enter_delay_s(text, bracketed_paste=use_bp)
         if delay_s > 0 and confirm_deadline is not None:
             delay_s = min(delay_s, max(0.0, (confirm_deadline - time.monotonic()) * 0.4))
         if delay_s > 0:
             time.sleep(delay_s)
+        pre_blk_to = _rem_post_paste()
+        if pre_blk_to is not None and pre_blk_to <= 0:
+            return "timeout_before_enter", None, "deadline expired before pre-Enter dialog check", set(), {}
         try:
             blk_state, blk_detail, pre_enter_ps, _ = self._is_blocked_with_status_and_tail(
-                block_id, session_id, timeout_s=_rem_step_timeout()
+                block_id, session_id, timeout_s=pre_blk_to
             )
         except BstackError as exc:
+            if "timed out" in str(exc).lower():
+                return "timeout_before_enter", None, str(exc), set(), {}
             return "capture_failed", None, str(exc), set(), {}
         if blk_state == "blocked":
             return "blocked", pre_enter_ps, blk_detail, set(), {}
         if blk_state == "unverified":
             return "capture_failed", pre_enter_ps, blk_detail, set(), {}
         if require_settled:
+            settled_to = _rem_post_paste()
+            if settled_to is not None and settled_to <= 0:
+                return "timeout_before_enter", pre_enter_ps, "deadline expired before pre-Enter status check", set(), {}
             try:
-                cur_ps = self._block_program_status(block_id, session_id, timeout_s=_rem_step_timeout())
+                cur_ps = self._block_program_status(block_id, session_id, timeout_s=settled_to)
             except BstackError as exc:
+                if "timed out" in str(exc).lower():
+                    return "timeout_before_enter", pre_enter_ps, str(exc), set(), {}
                 return "capture_failed", pre_enter_ps, str(exc), set(), {}
             cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
             if cur_ps is not None:
@@ -4927,12 +4962,18 @@ class RexBackend:
             and pre_enter_st in ("idle", "done")
             and pre_enter_upd
         )
+        enter_to = _rem_post_paste()
+        if enter_to is not None and enter_to <= 0:
+            return "timeout_before_enter", pre_enter_ps, "deadline expired before sending Enter", set(), {}
         local_stream: _RexEventStream | None = None
         if should_confirm and stream is None:
             local_stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         confirm_stream = stream if stream is not None else local_stream
         try:
-            _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"], timeout_s=_rem_step_timeout())
+            try:
+                _run([self.bin, "send-key", *s_args, "-b", block_id, "enter"], timeout_s=enter_to)
+            except BstackError as exc:
+                return "timeout_before_enter", pre_enter_ps, str(exc), drained_upds, {}
             if not should_confirm or confirm_stream is None:
                 return "sent", pre_enter_ps, "", drained_upds, {"outcome": "unverified_pass", "enter_attempts": 1}
             ignored_upds: set[str] = set(drained_upds)
@@ -6670,6 +6711,21 @@ class RexBackend:
                     "directly without re-pasting."
                 ),
             }
+        if line_res == "timeout_before_enter":
+            return {
+                "host": "rex",
+                "target": block_id,
+                "status": "error",
+                "state": "timeout",
+                "submitted": False,
+                "delivery_stage": "pasted_before_enter",
+                "draft_pasted": True,
+                "text_typed": True,
+                "note": (
+                    f"Operation timed out after pasting text and before sending Enter ({line_detail}); "
+                    "inspect the pane and submit or clear the pending draft without re-pasting."
+                ),
+            }
         if line_res == "capture_failed":
             after_enter = bool(confirm_info)
             stage = "after_enter_unconfirmed" if after_enter else "pasted_before_enter"
@@ -6721,8 +6777,10 @@ class RexBackend:
         require_settled: bool = False,
         ensure_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        if timeout_ms is not None and timeout_ms <= 0:
+            raise BstackError(f"--timeout must be > 0 ms (got {timeout_ms})")
         op_deadline = (time.monotonic() + timeout_ms / 1000.0) if timeout_ms is not None else None
-        init_timeout = max(0.05, op_deadline - time.monotonic()) if op_deadline is not None else None
+        init_timeout = self._remaining_timeout_strict(op_deadline, block_id=block_id, stage="before send")
         blk_state, blk_detail, _, pre_paste_tail = self._is_blocked_with_status_and_tail(
             block_id, session_id, timeout_s=init_timeout
         )
@@ -6744,7 +6802,7 @@ class RexBackend:
 
         if not wait:
             if require_idle or require_settled:
-                ps_to = max(0.05, op_deadline - time.monotonic()) if op_deadline is not None else None
+                ps_to = self._remaining_timeout_strict(op_deadline, block_id=block_id, stage="before send")
                 cur_ps = self._block_program_status(block_id, session_id, timeout_s=ps_to)
                 cur_st = str(cur_ps.get("state") or "") if cur_ps else ""
                 if require_settled:
@@ -6814,10 +6872,11 @@ class RexBackend:
                     pass
 
         wait_deadline = op_deadline
+        self._remaining_timeout_strict(wait_deadline, block_id=block_id, stage="before send")
         # Subscribe FIRST, then re-verify not blocked (and still idle/settled when required) before sending
         stream = _RexEventStream([self.bin, "events", "-s", session_id or block_id, "--json"])
         try:
-            ps_to2 = max(0.05, wait_deadline - time.monotonic()) if wait_deadline is not None else None
+            ps_to2 = self._remaining_timeout_strict(wait_deadline, block_id=block_id, stage="before send")
             before_ps = self._block_program_status(block_id, session_id, timeout_s=ps_to2)
             before_st = str(before_ps.get("state") or "") if before_ps else ""
             if before_st == "blocked":
@@ -6831,7 +6890,7 @@ class RexBackend:
                     "draft_pasted": False,
                     "note": "Target pane is blocked on a trust/approval prompt; approve it directly in Rex.",
                 }
-            cap_to = max(0.05, wait_deadline - time.monotonic()) if wait_deadline is not None else None
+            cap_to = self._remaining_timeout_strict(wait_deadline, block_id=block_id, stage="before send")
             cap_ok, cap_tail, cap_err = self._capture_dialog_tail_checked(block_id, session_id, timeout_s=cap_to)
             if not cap_ok:
                 raise BstackError(
@@ -7095,10 +7154,13 @@ class RexBackend:
 
         if deadline is not None and time.monotonic() >= deadline:
             raise BstackError(f"Timed out waiting for Rex block '{block_id}' ({until})")
+        cur_snap_to = (deadline - time.monotonic()) if deadline is not None else None
+        if cur_snap_to is not None and cur_snap_to <= 0:
+            raise BstackError(f"Timed out waiting for Rex block '{block_id}' ({until})")
         cur_snap = self._block_program_status(
             block_id,
             session_id,
-            timeout_s=(max(0.05, deadline - time.monotonic()) if deadline is not None else None),
+            timeout_s=cur_snap_to,
         )
         if cur_snap:
             cur_state = str(cur_snap.get("state") or "")

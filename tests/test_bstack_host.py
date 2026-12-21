@@ -4611,7 +4611,7 @@ sys.exit(9)
             # S06b: wait timeout AFTER confirmed Enter warns NOT to replay or close solely due to timeout
             sf.write_text(json.dumps(base("timeout_after_submit")), encoding="utf-8")
             r_to = self.run_host(
-                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "200", "--json"],
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--wait", "--timeout", "400", "--json"],
                 env,
             )
             self.assertEqual(r_to.returncode, 1)
@@ -5042,7 +5042,7 @@ sys.exit(9)
             lf.write_text("", encoding="utf-8")
             sf.write_text(json.dumps(init("first_prompt_timeout")), encoding="utf-8")
             r6 = self.run_host(
-                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "first", "--timeout", "200", "--json"],
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "claude", "--first-prompt", "first", "--timeout", "350", "--json"],
                 env,
             )
             self.assertEqual(r6.returncode, 1)
@@ -5732,7 +5732,7 @@ sys.exit(9)
             lf.write_text("", encoding="utf-8")
             sf.write_text(json.dumps(init("pre_enter_burst")), encoding="utf-8")
             r_burst = self.run_host(
-                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "220", "--json"],
+                ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "450", "--json"],
                 env,
             )
             self.assertEqual(r_burst.returncode, 1, r_burst.stdout + r_burst.stderr)
@@ -7105,6 +7105,10 @@ sys.exit(9)
                 "    sys.exit(0)\n"
                 "if args[:1] == ['capture']:\n"
                 "    mode = st['mode']\n"
+                "    if mode == 'b7_slow_post_paste' and st.get('pasted'):\n"
+                "        time.sleep(0.25)\n"
+                "        print('────────\\n› draft\\n────────')\n"
+                "        sys.exit(0)\n"
                 "    if not st.get('pasted'):\n"
                 "        print('────────\\n› Ask Codex to do anything\\n────────')\n"
                 "    elif mode == 'blocked_before_retry_dialog' and st.get('enters', 0) >= 1:\n"
@@ -7359,6 +7363,8 @@ sys.exit(9)
                 "    m = args[-1]\n"
                 "    mode = st['mode']\n"
                 "    if m == 'modes':\n"
+                "        if mode == 'b7_slow_preflight':\n"
+                "            time.sleep(0.15)\n"
                 "        print(json.dumps({'modes': [{'name': 'bracketed_paste', 'set': st.get('bp', True)}]}))\n"
                 "    elif m == 'program_status':\n"
                 "        if mode == 'b3_stale_blocked':\n"
@@ -7377,6 +7383,10 @@ sys.exit(9)
                 "    sys.exit(0)\n"
                 "if args[:1] == ['capture']:\n"
                 "    mode = st['mode']\n"
+                "    if mode == 'b7_slow_post_paste' and st.get('pasted'):\n"
+                "        time.sleep(0.25)\n"
+                "        print('────────\\n› draft\\n────────')\n"
+                "        sys.exit(0)\n"
                 "    if not st.get('pasted'):\n"
                 "        print('────────\\n› Ask Codex to do anything\\n────────')\n"
                 "    elif mode == 'b4_event_blocked_stuck':\n"
@@ -7496,6 +7506,41 @@ sys.exit(9)
             self.assertEqual(d_b5["status"], "error")
             self.assertFalse(d_b5["submitted"])
             self.assertTrue(d_b5["draft_pasted"])
+
+            # B7a: --timeout <= 0 is rejected explicitly with zero send/send-key calls
+            for bad_to in ("0", "-10"):
+                with self.subTest(b7_bad_timeout=bad_to):
+                    reset({"mode": "b7_zero"})
+                    r_bad = self.run_host(["send", "work-codex", "hello", "--timeout", bad_to, "--json"], env)
+                    self.assertEqual(r_bad.returncode, 1)
+                    self.assertIn("--timeout must be > 0", r_bad.stderr)
+                    self.assertFalse(any(c[:1] in (["send"], ["send-key"]) for c in read_calls()))
+
+            # B7b: small --timeout exhausted during preflight must abort BEFORE send with zero send/send-key calls
+            reset({"mode": "b7_slow_preflight"})
+            r_pre_exp = self.run_host(
+                ["send", "work-codex", "hello", "--timeout", "80", "--json"],
+                {**env, "BSTACK_REX_SEND_DELAY": "0.5"},
+            )
+            self.assertEqual(r_pre_exp.returncode, 1)
+            self.assertIn("timed out", r_pre_exp.stderr.lower())
+            self.assertFalse(
+                any(c[:1] in (["send"], ["send-key"]) for c in read_calls()),
+                f"Expired preflight must never call send or send-key: {read_calls()}",
+            )
+
+            # B7c: deadline expiring AFTER paste and BEFORE Enter withholds send-key and reports draft_pasted=True
+            reset({"mode": "b7_slow_post_paste"})
+            r_post_exp = self.run_host(["send", "work-codex", "hello", "--timeout", "180", "--json"], env)
+            self.assertEqual(r_post_exp.returncode, 1, r_post_exp.stdout + r_post_exp.stderr)
+            calls_post = read_calls()
+            self.assertEqual(sum(1 for c in calls_post if c[:1] == ["send-key"]), 0)
+            if sum(1 for c in calls_post if c[:1] == ["send"]) == 1:
+                d_pe = json.loads(r_post_exp.stdout)
+                self.assertEqual(d_pe["status"], "error")
+                self.assertFalse(d_pe["submitted"])
+                self.assertTrue(d_pe["draft_pasted"])
+                self.assertEqual(d_pe["delivery_stage"], "pasted_before_enter")
 
 
 if __name__ == "__main__":

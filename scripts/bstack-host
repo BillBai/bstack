@@ -325,6 +325,9 @@ def main(argv: list[str]) -> int:
             _emit({"host": "none", "status": "skipped", "reason": "no supported terminal host detected"}, args.json)
             return 0
 
+        if getattr(args, "timeout", None) is not None and args.timeout <= 0:
+            raise lib.BstackError(f"--timeout must be > 0 ms (got {args.timeout})")
+
         backend = lib.get_backend(args.host)
 
         if args.cmd == "spawn":
