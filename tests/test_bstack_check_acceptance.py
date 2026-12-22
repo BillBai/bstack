@@ -236,6 +236,33 @@ class TestBstackCheckAcceptance(unittest.TestCase):
                             else:
                                 self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
 
+    def test_pstack_change_md_clean_and_pending_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = Path(tmp) / "pstack-clean"
+            clean.mkdir()
+            (clean / "change.md").write_text(
+                "**Status:** in progress (2026-12-22)\n"
+                "**Stage:** Gate 2 acceptance\n\n"
+                "## Why\nStreamline parser.\n\n## Verification\nAll suites passed.\n",
+                encoding="utf-8",
+            )
+            res_ok = self.run_checker(clean)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertIn("[PASS] pending owner confirmation: 0 found", res_ok.stdout)
+            self.assertIn("[PASS] incomplete tickets: 0 found", res_ok.stdout)
+
+            pending = Path(tmp) / "pstack-pending"
+            pending.mkdir()
+            (pending / "change.md").write_text(
+                "**Status:** in progress\n**Stage:** Gate 2\n\n"
+                "Fallback timeout defaults to 30s (pending\nowner confirmation).\n",
+                encoding="utf-8",
+            )
+            res_fail = self.run_checker(pending)
+            self.assertEqual(res_fail.returncode, 1, res_fail.stdout + res_fail.stderr)
+            self.assertIn("[FAIL] pending owner confirmation: 1 found", res_fail.stdout)
+            self.assertIn("change.md:4:", res_fail.stdout)
+
     def test_missing_directory_returns_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             res = self.run_checker(Path(tmp) / "does-not-exist")

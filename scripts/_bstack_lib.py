@@ -509,7 +509,12 @@ def build_runner_args(
 
 
 def skill_invocation(runner: str, skill: str, arg: str = "") -> str:
-    prefix = f"/skill:{skill}" if runner == "pi" else f"/{skill}"
+    if runner == "pi":
+        prefix = f"/skill:{skill}"
+    elif runner == "codex":
+        prefix = f"${skill}"
+    else:
+        prefix = f"/{skill}"
     return f"{prefix} {arg}".strip()
 
 

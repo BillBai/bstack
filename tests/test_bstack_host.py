@@ -7542,6 +7542,307 @@ sys.exit(9)
                 self.assertTrue(d_pe["draft_pasted"])
                 self.assertEqual(d_pe["delivery_stage"], "pasted_before_enter")
 
+    def test_skill_invocation_per_runner_and_spawn_help(self) -> None:
+        # 1. Canonical runner skill-invocation mapping across all five runners
+        self.assertEqual(lib.skill_invocation("claude", "bstack-control", "control"), "/bstack-control control")
+        self.assertEqual(lib.skill_invocation("codex", "bstack-control", "control"), "$bstack-control control")
+        self.assertEqual(lib.skill_invocation("agy", "bstack-control", "control"), "/bstack-control control")
+        self.assertEqual(lib.skill_invocation("cursor", "bstack-control", "control"), "/bstack-control control")
+        self.assertEqual(lib.skill_invocation("pi", "bstack-control", "control"), "/skill:bstack-control control")
+
+        # 2. CLI help clarifies --prompt vs --first-prompt even on narrow terminals (COLUMNS=96)
+        help_res = self.run_host(["spawn", "--help"], {"COLUMNS": "96"})
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        norm_help = re.sub(r"\s+", " ", help_res.stdout)
+        self.assertIn("/skill-name or $skill-name", norm_help)
+        self.assertIn("do not put entry skills here", norm_help)
+
+    def test_spawn_native_skill_prompts_herdr_and_rex(self) -> None:
+        # 1. Dry-run across Herdr and Rex preserves runner-native triggers intact without --first-prompt
+        cases = [
+            ("herdr", "claude", "opus", "high", "/pstack:poteto-mode Read /tmp/brief.md and follow it."),
+            ("rex", "codex", "gpt-6.3-astra", "high", "$pstack:poteto-mode Read /tmp/brief.md and follow it."),
+            ("rex", "codex", "gpt-6.3-astra", "high", "$grill-with-docs Read /tmp/brief.md and follow it."),
+            ("rex", "agy", "gemini-4-neon", "high", "/poteto-mode Read /tmp/brief.md and follow it."),
+            ("rex", "pi", "prov/claude-opus-5.6", "high", "/skill:poteto-mode Read /tmp/brief.md and follow it."),
+        ]
+        for host, runner, model, effort, prompt in cases:
+            with self.subTest(host=host, runner=runner, prompt=prompt):
+                r = self.run_host(
+                    [
+                        "spawn",
+                        "--host", host,
+                        "--type", "work",
+                        "--label", "skill-test",
+                        "--cwd", "/tmp",
+                        "--runner", runner,
+                        "--model", model,
+                        "--effort", effort,
+                        "--prompt", prompt,
+                        "--dry-run",
+                        "--json",
+                    ],
+                    {},
+                )
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                data = json.loads(r.stdout)
+                joined = "\n".join(data["planned_commands"])
+                self.assertIn(prompt, joined)
+
+        # Coordinator boot uses $bstack-control on Codex (never /bstack-control)
+        coord_dr = self.run_host(
+            [
+                "open-coordinator",
+                "--host", "rex",
+                "--cwd", "/tmp",
+                "--label", "demo",
+                "--runner", "codex",
+                "--model", "gpt-6.3-astra",
+                "--effort", "high",
+                "--role", "control",
+                "--dry-run",
+                "--json",
+            ],
+            {},
+        )
+        self.assertEqual(coord_dr.returncode, 0, coord_dr.stdout + coord_dr.stderr)
+        coord_cmds = "\n".join(json.loads(coord_dr.stdout)["planned_commands"])
+        self.assertIn("$bstack-control control", coord_cmds)
+        self.assertNotIn("/bstack-control control", coord_cmds)
+
+        # 2. Live stateful mock Rex spawn verifies ordered bracketed paste -> Enter -> working transition
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "state.json"
+            lf = tmp_path / "rex.log"
+            mock_rex = tmp_path / "rex"
+            mock_rex.write_text(
+                f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+sf = Path({str(sf)!r})
+lf = Path({str(lf)!r})
+args = sys.argv[1:]
+with lf.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+st = json.loads(sf.read_text(encoding="utf-8"))
+
+if args[:2] == ["window", "new"]:
+    st["created"] = True
+    sf.write_text(json.dumps(st), encoding="utf-8")
+    print(json.dumps({{"window_id": "window:w2", "block_ids": ["block:b2"]}}))
+    sys.exit(0)
+if args[:2] == ["window", "ls"]:
+    wins = [{{"window_id": "window:w2", "label": "work:demo", "focused_block_id": "block:b2",
+              "layers": [{{"blocks": [{{"block_id": "block:b2", "label": "work-demo"}}]}}]}}] if st.get("created") else []
+    print(json.dumps({{"session_id": "session:s1", "windows": wins}}))
+    sys.exit(0)
+if args[:2] == ["block", "rename"]:
+    sys.exit(0)
+if args[:2] == ["block", "call"] and args[-1] == "process":
+    print(json.dumps({{"last_exit": None, "foreground_process": {{"name": st["runner"]}}}}))
+    sys.exit(0)
+if args[:2] == ["block", "call"] and args[-1] == "modes":
+    print(json.dumps({{"modes": [{{"name": "bracketed_paste", "set": True}}]}}))
+    sys.exit(0)
+if args[:1] == ["capture"]:
+    print("❯ " if st.get("entered") else "❯ ready")
+    sys.exit(0)
+if args[:2] == ["block", "call"] and args[-1] == "program_status":
+    if st.get("entered"):
+        print(json.dumps({{"records": [{{"state": "working", "updated_at": "2026-12-22T00:00:02Z"}}]}}))
+    else:
+        print(json.dumps({{"records": [{{"state": "idle", "updated_at": "2026-12-22T00:00:01Z"}}]}}))
+    sys.exit(0)
+if args[:1] == ["events"]:
+    if st.get("entered"):
+        print(json.dumps({{"payload": {{"event": {{"type": "block_event", "payload": {{"block_id": "block:b2",
+            "name": "program_status_changed", "payload": {{"record": {{"state": "working", "updated_at": "2026-12-22T00:00:02Z"}}}}}}}}}}}}))
+    else:
+        print(json.dumps({{"payload": {{"event": {{"type": "block_event", "payload": {{"block_id": "block:b2",
+            "name": "program_status_changed", "payload": {{"record": {{"state": "idle", "updated_at": "2026-12-22T00:00:01Z"}}}}}}}}}}}}))
+    sys.exit(0)
+if args[:1] == ["send"]:
+    st["pasted"] = True
+    sf.write_text(json.dumps(st), encoding="utf-8")
+    sys.exit(0)
+if args[:1] == ["send-key"]:
+    st["entered"] = True
+    sf.write_text(json.dumps(st), encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+
+            for runner, model, prompt in (
+                ("claude", "opus", "/pstack:poteto-mode Read /tmp/brief.md and follow it."),
+                ("codex", "gpt-6.3-astra", "$pstack:poteto-mode Read /tmp/brief.md and follow it."),
+            ):
+                with self.subTest(live_rex_runner=runner):
+                    sf.write_text(json.dumps({"runner": runner, "created": False, "pasted": False, "entered": False}), encoding="utf-8")
+                    lf.write_text("", encoding="utf-8")
+                    env = {
+                        "REX_BIN": str(mock_rex),
+                        "REX_BLOCK": "block:b0",
+                        "BSTACK_HOST": "rex",
+                        "BSTACK_REX_SEND_DELAY": "0",
+                        "BSTACK_REX_SUBMIT_CONFIRM_SEC": "0.15",
+                    }
+                    res = self.run_host(
+                        [
+                            "spawn",
+                            "--type", "work",
+                            "--label", "pstack-demo",
+                            "--cwd", str(tmp_path),
+                            "--runner", runner,
+                            "--model", model,
+                            "--effort", "high",
+                            "--prompt", prompt,
+                            "--json",
+                        ],
+                        env,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    out = json.loads(res.stdout)
+                    self.assertEqual(out["status"], "launched")
+                    self.assertTrue(out["submitted"])
+                    self.assertNotIn("first_prompt_submitted", out)
+                    calls = [json.loads(line) for line in lf.read_text(encoding="utf-8").splitlines() if line]
+                    send_idxs = [
+                        i for i, c in enumerate(calls)
+                        if c[:1] == ["send"] and "-b" in c and "block:b2" in c and f"\x1b[200~{prompt}\x1b[201~" in c
+                    ]
+                    key_idxs = [
+                        i for i, c in enumerate(calls)
+                        if c[:1] == ["send-key"] and "-b" in c and "block:b2" in c and "enter" in c
+                    ]
+                    self.assertEqual(len(send_idxs), 1, f"Expected 1 paste on block:b2: {calls}")
+                    self.assertEqual(len(key_idxs), 1, f"Expected 1 Enter on block:b2: {calls}")
+                    self.assertLess(send_idxs[0], key_idxs[0])
+
+    def test_spawn_blocked_recovery_states_rex(self) -> None:
+        """Verify spawn reports distinct delivery flags for startup, pasted-before-Enter, and post-submit blocks (B3)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sf = tmp_path / "state.json"
+            lf = tmp_path / "rex.log"
+            mock_rex = tmp_path / "rex"
+            mock_rex.write_text(
+                f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+sf = Path({str(sf)!r})
+lf = Path({str(lf)!r})
+args = sys.argv[1:]
+with lf.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+st = json.loads(sf.read_text(encoding="utf-8"))
+mode = st["mode"]
+
+if args[:2] == ["window", "new"]:
+    st["created"] = True
+    sf.write_text(json.dumps(st), encoding="utf-8")
+    print(json.dumps({{"window_id": "window:w2", "block_ids": ["block:b2"]}}))
+    sys.exit(0)
+if args[:2] == ["window", "ls"]:
+    print(json.dumps({{"session_id": "session:s1", "windows": []}}))
+    sys.exit(0)
+if args[:2] == ["block", "rename"]:
+    sys.exit(0)
+if args[:2] == ["block", "call"] and args[-1] == "process":
+    print(json.dumps({{"last_exit": None, "foreground_process": {{"name": "claude"}}}}))
+    sys.exit(0)
+if args[:2] == ["block", "call"] and args[-1] == "modes":
+    print(json.dumps({{"modes": [{{"name": "bracketed_paste", "set": True}}]}}))
+    sys.exit(0)
+if args[:1] == ["capture"]:
+    if mode == "startup_blocked":
+        print("Do you trust the files in this folder?")
+    elif mode == "pasted_before_enter" and st.get("pasted"):
+        print("Do you trust the files in this folder?")
+    elif mode == "after_submit" and st.get("entered"):
+        print("Yes, proceed?")
+    else:
+        print("❯ ready")
+    sys.exit(0)
+if args[:2] == ["block", "call"] and args[-1] == "program_status":
+    if mode == "startup_blocked":
+        print(json.dumps({{"records": [{{"state": "blocked", "updated_at": "2026-12-22T00:00:01Z"}}]}}))
+    elif mode == "pasted_before_enter" and st.get("pasted"):
+        print(json.dumps({{"records": [{{"state": "blocked", "updated_at": "2026-12-22T00:00:02Z"}}]}}))
+    elif mode == "after_submit" and st.get("entered"):
+        print(json.dumps({{"records": [{{"state": "blocked", "updated_at": "2026-12-22T00:00:02Z"}}]}}))
+    else:
+        print(json.dumps({{"records": [{{"state": "idle", "updated_at": "2026-12-22T00:00:01Z"}}]}}))
+    sys.exit(0)
+if args[:1] == ["events"]:
+    state_val = "idle"
+    upd = "2026-12-22T00:00:01Z"
+    if mode == "startup_blocked":
+        state_val = "blocked"
+    elif mode == "after_submit" and st.get("entered"):
+        state_val = "blocked"
+        upd = "2026-12-22T00:00:02Z"
+    print(json.dumps({{"payload": {{"event": {{"type": "block_event", "payload": {{"block_id": "block:b2",
+        "name": "program_status_changed", "payload": {{"record": {{"state": state_val, "updated_at": upd}}}}}}}}}}}}))
+    sys.exit(0)
+if args[:1] == ["send"]:
+    st["pasted"] = True
+    sf.write_text(json.dumps(st), encoding="utf-8")
+    sys.exit(0)
+if args[:1] == ["send-key"]:
+    st["entered"] = True
+    sf.write_text(json.dumps(st), encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            mock_rex.chmod(mock_rex.stat().st_mode | stat.S_IXUSR)
+            env = {
+                "REX_BIN": str(mock_rex),
+                "REX_BLOCK": "block:b0",
+                "BSTACK_HOST": "rex",
+                "BSTACK_REX_SEND_DELAY": "0",
+                "BSTACK_REX_SUBMIT_CONFIRM_SEC": "0.15",
+            }
+            expectations = [
+                ("startup_blocked", False, False, "startup", "startup"),
+                ("pasted_before_enter", False, True, "boot_prompt", "pasted_before_enter"),
+                ("after_submit", True, False, "boot_prompt", "after_submit"),
+            ]
+            for mode, exp_submitted, exp_pasted, exp_pstage, exp_dstage in expectations:
+                with self.subTest(blocked_mode=mode):
+                    sf.write_text(json.dumps({"mode": mode, "created": False, "pasted": False, "entered": False}), encoding="utf-8")
+                    lf.write_text("", encoding="utf-8")
+                    res = self.run_host(
+                        [
+                            "spawn",
+                            "--type", "work",
+                            "--label", "blk-demo",
+                            "--cwd", str(tmp_path),
+                            "--runner", "claude",
+                            "--model", "opus",
+                            "--effort", "high",
+                            "--prompt", "/pstack:poteto-mode Read /tmp/brief.md and follow it.",
+                            "--json",
+                        ],
+                        env,
+                    )
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    out = json.loads(res.stdout)
+                    self.assertEqual(out["status"], "blocked")
+                    self.assertEqual(out["submitted"], exp_submitted)
+                    self.assertEqual(out["draft_pasted"], exp_pasted)
+                    self.assertEqual(out["prompt_stage"], exp_pstage)
+                    self.assertEqual(out["delivery_stage"], exp_dstage)
+
 
 if __name__ == "__main__":
     unittest.main()

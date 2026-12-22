@@ -108,7 +108,15 @@ Choose the branch from the owner's argument:
    - Cross-check against architecture/plan docs and real code (blind spots, scope drift, or
      over-engineering; if a brief limits Turn 1 to specific sources, label any claim outside
      those sources as unverified until checked on demand);
-   - A short, concrete **suggested reply** the owner can send into `<target>`.
+   - A short, concrete **suggested reply** the owner can send into `<target>`. Whenever the
+     suggested reply enters a stage requiring a `disable-model-invocation` entry skill
+     (`poteto-mode`, `grill-with-docs`, `to-spec`, `to-tickets`, `implement`,
+     `implement-spec`, `bstack-imp-crew`), place the runner-appropriate trigger directly at
+     the very beginning of the suggested reply matching `<target>`'s runner syntax — Claude
+     Code `/pstack:poteto-mode` / `/to-spec` (using plugin prefix where registered), Codex
+     `$pstack:poteto-mode` / `$to-spec` (`$` mention, never `/` slash), `agy`/Cursor
+     `/poteto-mode` / `/to-spec`, `pi` `/skill:<name>` — so the owner can paste it verbatim
+     or relay it with "发过去".
    - **First-turn timing race (active harnesses + live-status targets only):** if `<target>`
      was `working` when Turn 1 began, re-check its live state once before ending Turn 1 — if
      it already finished (`done`/`idle`) while you were reading files, refresh
@@ -156,7 +164,10 @@ Choose the branch from the owner's argument:
      `working` again (never blindly while `idle`/`done` just because external CI is pending).
      Otherwise give a tight 3-part reply: status / what changed -> plain-language unpacking &
      cross-check -> concrete suggested reply (carrying forward any standing owner preferences
-     noted earlier, without "standing by" filler).
+     noted earlier, prepending `<target>`'s native skill trigger — `/skill-name`,
+     `$skill-name` on Codex, or `/skill:<name>` on `pi` — directly at the start whenever the
+     reply advances into a stage requiring an entry skill, and omitting "standing by"
+     filler).
 5. **Safe relay ergonomics.** Always stay strictly read-only over repository/worktree
    files, and never run `bstack-host send <target>` unless the owner explicitly asks you to
    relay a message. Saying "发过去" (or equivalent) authorizes relaying your **last

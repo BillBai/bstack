@@ -67,32 +67,74 @@ model IDs accepted by installed CLIs with `agy models`, `agent models`, or `pi -
 - **Task routing:** the owner picks the main session's primary agent at start (never
   hardcode one in project docs). Use native **subagents** for same-family subtasks; use
   target-family native agents (or owner-selected Cursor CLI / `pi`) for cross-family
-  reviews, `/bstack-imp-crew` external waves, `/bstack-drive` sessions, and `/bstack-pair`
-  read-only side-by-side companions.
-- **`/poteto-mode` delegation:** map subagent roles via `/setup-pstack`
-  (`~/.claude/rules/pstack-models.md` or `~/.cursor/rules/pstack-models.mdc`) or the
-  Large/Medium tiers above.
-- **Review selection (always owner-confirmed):** never auto-start a review stage or pick a
-  reviewer silently. Before each review stage
-  ([review-and-landing.md](../guide/workflow/review-and-landing.md#code-review)), present
-  eligible Large/XL candidates respecting disabled-family policy, recommend a cross-family
-  reviewer (for `/bstack-imp-crew`, avoid the family that actually wrote the majority of
-  code), and note practical tradeoffs. Confirmed models carry into a targeted Round 2 up
-  to the 2-round hard cap.
+  reviews, `pstack` cross-vendor seats, `/bstack-imp-crew` external waves, `/bstack-drive`
+  sessions, and `/bstack-pair` read-only side-by-side companions.
+- **External cross-family review selection (always owner-confirmed):** Matt's built-in
+  same-family `code-review` runs automatically inside `/implement` and `/implement-spec`.
+  For optional **Spec Design Review** and **post-implementation cross-family Expert
+  review**, never auto-start the stage or pick a reviewer silently. Ask the owner whether
+  to run it and which eligible runner(s), model(s), and effort(s) to use
+  ([review-and-landing.md](../guide/workflow/review-and-landing.md#code-review)),
+  respecting disabled-family policy, preferring a family other than the
+  author/implementer's (for `/bstack-imp-crew`, avoid the family that actually wrote the
+  majority of code), and noting practical tradeoffs. Confirmed models carry into a
+  targeted Round 2 up to the 2-round hard cap. If the owner explicitly declines a proposed
+  review, record `Skipped by owner` in `review.md` or `change.md` (when an on-demand Spec
+  Design Review was never proposed, no `review.md` entry is needed).
 - **`pi` permission:** selecting a `pi` model during review confirmation authorizes it;
   for ad-hoc lookups or unexpected fallbacks from another harness, ask before the first
   `pi` run. When `pi` stands in for an unavailable native harness, record the reason and
-  actual model/effort in `review.md` or `task.md`.
+  actual model/effort in `review.md` or `change.md`.
+
+## pstack harness mapping
+
+`pstack` skills use Cursor tool and slug names natively. Across active primary harnesses,
+map `pstack` roles and cross-vendor seats as follows (respecting any disabled-family
+project policy in [Runner availability and project policy](#runner-availability-and-project-policy)):
+
+| Harness | Same-family subagents (`poteto-agent`, `swarm`, `how`, `why`) | Model & effort configuration | Cross-vendor seats (`arena` cross-judge, cross-family `interrogate`, `show-me-your-work` trail audit) |
+| --- | --- | --- | --- |
+| **Claude Code** | Follow `pstack`'s bundled `docs/harness/claude-code.md` (`Agent` tool, `isolation: "worktree"`). | `~/.claude/rules/pstack-models.md` (via `/pstack:setup-pstack`): routine `feature`, `refactoring`, `judgment and prose`, and `swarm workers` default to `opus high`; escalate to `opus xhigh` for high-risk logic, concurrency/ABI boundaries, library swaps, or hard bugs; `bug-fix`/`perf-issue`/`hillclimb`/`interrogate` keep `opus xhigh`; `fable high` in panels. | Dispatch non-Claude seats via `bstack-host` / `bstack-review` to Codex or `agy`. |
+| **Codex** | Native Codex subagents in isolated worktrees. | OpenAI Large/Medium tiers above (`gpt-6.3-astra` at `high` for routine slices, `xhigh` for high-risk slices and adversarial reviews; `gpt-6.2-sol` for light work); ignore Cursor `.mdc` slugs. | Dispatch non-OpenAI seats via `bstack-host` / `bstack-review` to eligible primary harnesses. |
+| **`agy`** | Native `invoke_subagent` (isolated `branch` / `share` workspace where needed). | Gemini Large/Medium tiers (`Gemini Neon (High)` / `Gemini Carbon (High)` for routine slices, `Gemini Neon (XHigh)` for high-risk slices and adversarial reviews); ignore Cursor `.mdc` slugs. | Dispatch non-Gemini seats via `bstack-host` / `bstack-review` to eligible primary harnesses. |
+
+**Default effort rule across every harness:** routine implementation, mechanical
+refactoring, and prose/documentation default to **`high`**; high-risk tasks and
+adversarial reviews (`interrogate`, `bug-fix`, `perf-issue`, `hillclimb`) keep
+**`xhigh`** (or the model/runner's highest supported effort when `xhigh` is unavailable —
+for example `high` for `gemini-4-carbon` on `agy`, or `max` on `pi`). Projects that forbid
+a family (for example a no-Claude project) drop that family's row and override `pstack`'s
+built-in defaults exclusively with eligible families. Note that the no-manual-disk-read
+rule applies to invoking top-level `disable-model-invocation` entry skills; once
+`poteto-mode` is natively active, follow its bundled harness adapter and child-agent
+instructions normally.
+
+**Cross-vendor approval & transcript boundary:** never auto-launch any cross-vendor
+`pstack` seat (`arena` cross-judge, cross-family `interrogate`, or `show-me-your-work`
+trail audit) without explicit owner authorization of the runner, model, effort, and data
+scope (at Gate 1 or a human gate), obeying disabled-family policy on every seat. Without
+upfront authorization, keep `decisions.tsv` local and defer any cross-vendor audit to the
+owner at Gate 2. Only when the owner explicitly authorizes a cross-model
+`show-me-your-work` trail audit and parent-transcript sharing, pass both the
+`decisions.tsv` path and the parent session's read-only transcript path via `bstack-host`
+or `bstack-review`.
 
 ## Unavailable models and Codex content-filter fallback
 
 - **Unavailable models:** verify the runner accepts the confirmed model/effort and check
   what it actually ran. Never substitute silently or count a missing run as passed.
 - **Codex content-filter refusal:** do not retry the exact same payload in a loop.
-  1. Split large diffs/prompts into focused per-module or per-file chunks and strip noisy
-     logs, fixtures, or hex/binary dumps.
-  2. If a clean technical chunk still trips the filter, report the refusal and scope to
-     the owner and recommend switching that task/round to another eligible primary family.
+  1. **For an interrupted formal review (Spec Design Review or Expert Code Review):** stop
+     and follow
+     [review-and-landing.md](../guide/workflow/review-and-landing.md#convergence-and-review-records)
+     immediately — preserve partial findings, record required vs optional uncovered scope
+     in `review.md` (or `change.md` `## Verification`), and let the owner decide before
+     dispatching anything else.
+  2. **For upfront input preparation or non-review tasks (or after owner re-scope
+     approval):** split large diffs/prompts into focused per-module or per-file chunks and
+     strip noisy logs, fixtures, or hex/binary dumps; if a clean technical chunk still
+     trips the filter, report the refusal and scope to the owner and recommend switching
+     to another eligible primary family.
 
 ## Dispatching cross-family tasks and reviews
 
@@ -112,7 +154,8 @@ and `bstack-host`:
   `bstack-review` validates the pinned two-dot range, exports `commits.txt`,
   `diff-stat.txt`, and `diff.patch` outside the repo, launches the reviewer in a new
   background tab, and verifies `git status --porcelain`, `HEAD`, and `<out-dir>/report.md`.
-- **Interactive external sessions (`/bstack-imp-crew`, `/bstack-drive`, `/bstack-pair`, coordinators):**
+- **Interactive external sessions (`/bstack-imp-crew`, `/bstack-drive`, `/bstack-pair`,
+  coordinators, and cross-vendor `pstack` seats):**
   use `bstack-host spawn`, `bstack-host pair`, `bstack-host send`, `bstack-host wait`,
   `bstack-host read`, and `bstack-host close` (`bstack-host --help`). For Codex in a linked
   worktree, also pass `--add-dir "$(git rev-parse --git-common-dir)"` so `git commit` works

@@ -64,7 +64,14 @@ for `<topic>` (`<one-line summary of the main work item>`):
      identifiers untranslated);
    - Cross-check against the architecture/plan docs and real code (blind spots, scope drift,
      or over-engineering);
-   - A short, concrete **suggested reply** the owner can send into `<work-topic>`.
+   - A short, concrete **suggested reply** the owner can send into `<work-topic>`. Whenever
+     that reply enters a stage requiring an entry skill (`poteto-mode`, `grill-with-docs`,
+     `to-spec`, `to-tickets`, `implement`, `implement-spec`, `bstack-imp-crew`), place the
+     runner-appropriate trigger directly at the very beginning of the suggested reply
+     matching `<work-topic>`'s runner syntax: Claude Code `/pstack:poteto-mode` /
+     `/to-spec` (using plugin prefix where registered), Codex `$pstack:poteto-mode` /
+     `$to-spec` (`$` mention, not `/`), `agy`/Cursor `/poteto-mode` / `/to-spec`, `pi`
+     `/skill:<name>`.
    - **First-turn auto-watch (capability-gated):** if `<work-topic>` was `working` at the
      start of Turn 1, re-check its live state before ending Turn 1 — if it already finished
      (`done`/`idle`), refresh `--mode transcript --turns 4` and unpack the new turn now. If
@@ -101,8 +108,10 @@ for `<topic>` (`<one-line summary of the main work item>`):
      question), reply in **1 short line** — re-arming a one-shot watch **only** if
      `<work-topic>` is observed `working` again (never solely because CI is pending).
      Otherwise give a tight 3-part reply (status/change -> plain-language unpacking &
-     cross-check -> concrete suggested reply carrying forward any standing owner preferences,
-     without "standing by" filler).
+     cross-check -> concrete suggested reply carrying forward any standing owner preferences
+     and prepending `<work-topic>`'s native skill trigger — `/skill-name`, `$skill-name` on
+     Codex, or `/skill:<name>` on `pi` — whenever advancing into a stage that requires an
+     entry skill, without "standing by" filler).
    - **Safe relay ("发过去"):** "发过去" authorizes relaying your **last unambiguous
      suggested draft** verbatim (if ambiguous or stale, confirm exact text first). Check live
      state first: refuse on `blocked`; warn and confirm on `working` unless the owner
@@ -122,7 +131,7 @@ Keep your first-turn reading strictly limited to these four items (load other do
 demand when checking a specific claim):
 
 1. `<path to AGENTS.local.md>` (owner communication preferences — follow strictly).
-2. `<Current change records: work-docs/<topic>/spec.md, task.md, grill.md, active tickets, or probe findings>`.
+2. `<Current change records: work-docs/<topic>/spec.md, change.md, task.md, grill.md, active tickets, or probe findings>`.
 3. `<Specifically cited design/architecture/plan sections only — do not preload entire historical milestone docs>`.
 4. Live status & latest turns of `<work-topic>`: `bstack-host list`,
    `bstack-host read <anchor-name-or-pane-id> --lines 30`, and

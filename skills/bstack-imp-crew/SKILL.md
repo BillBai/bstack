@@ -45,9 +45,14 @@ only a built-in subagent:
    of diff into context), then merge its branch into the integration branch (using a fresh
    merger on conflicts), fold pending decisions into `spec.md`, and advance to the next
    frontier wave.
-6. **Honor `bstack` gates.** Override `implement-spec` steps 7 and 9:
-   - After all tickets merge and the full local test suite passes, **stop and ask the
-     owner** whether to run code review and which reviewer(s) to use (for Expert Review,
-     avoid the model family that actually implemented most of the code).
+6. **Honor `bstack` gates.** Adapt `implement-spec`'s closing steps for local `work-docs/`
+   repositories:
+   - Skip draft PR / ready-for-review steps; let `implement-spec`'s built-in same-family
+     two-axis `code-review` (`Standards` and `Spec`) run automatically with the base ref
+     and explicit `work-docs/<change>/spec.md` path and apply confirmed fixes.
+   - After all tickets merge, built-in `code-review` finishes, and the full local test
+     suite passes, **stop and ask the owner** whether to run an optional cross-family
+     **Expert review** and which runner(s), model(s), and effort(s) to use (avoiding the
+     model family that actually implemented most of the code).
    - **Keep worktrees, branches, and helper tabs** until the owner approves cleanup
      (`bstack-host close <name>`).

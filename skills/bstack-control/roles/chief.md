@@ -98,7 +98,8 @@ adopt:
 For documents such as monthly reports, self-evaluations, or cross-project summaries:
 
 1. Gather ground truth from each project's `git log` on the main branch, plans, `spec.md` /
-   `task.md` Status lines, `control/status.md`, `control/archive.md`, and `sources.md`.
+   `change.md` / `task.md` Status lines, `control/status.md`, `control/archive.md`, and
+   `sources.md`.
 2. For external or management audiences, translate internal milestone/iteration codes and
    internal package acronyms into plain product and technical outcomes unless the owner asks
    to keep internal IDs.

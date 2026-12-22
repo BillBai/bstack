@@ -3,7 +3,7 @@
 
 Zero-dependency Python 3.12 stdlib TUI (`curses` + macOS `select.kqueue()`).
 Reads existing coordinator state (`status.md`, `archive.md`, `projects.md`),
-live worktree records (`spec.md`/`task.md`, `tickets/*.md`), git commits,
+live worktree records (`spec.md`/`change.md`/`task.md`, `tickets/*.md`), git commits,
 optional repository `progress.md`, and `bstack-host list --all-hosts` with
 zero LLM token cost.
 """
@@ -1067,7 +1067,7 @@ def _read_spec_header(rec_file: Path) -> tuple[str, str]:
 
 
 def _is_spec_closed(spec_status: str, spec_stage: str) -> bool:
-    closed_words = ("landed", "done", "complete", "completed", "closed", "archived", "merged")
+    closed_words = ("landed", "accepted", "done", "complete", "completed", "closed", "archived", "merged")
     for val in (spec_status, spec_stage):
         low = val.strip().lower()
         if any(low == w or low.startswith(w + " ") or low.startswith(w + ".") or low.startswith(w + ",") for w in closed_words):
@@ -1075,10 +1075,19 @@ def _is_spec_closed(spec_status: str, spec_stage: str) -> bool:
     return False
 
 
+CHANGE_RECORD_NAMES = ("spec.md", "change.md", "task.md")
+
+
+def _find_change_record(change_dir: Path) -> Path | None:
+    for rec_name in CHANGE_RECORD_NAMES:
+        cand = change_dir / rec_name
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _parse_change_dir(chosen: Path) -> tuple[str, str, int, int, Path]:
-    spec_file = chosen / "spec.md"
-    task_file = chosen / "task.md"
-    rec_file = spec_file if spec_file.is_file() else (task_file if task_file.is_file() else None)
+    rec_file = _find_change_record(chosen)
     spec_status = ""
     spec_stage = ""
     if rec_file is not None:
@@ -1125,14 +1134,12 @@ def _scan_worktree_tickets_detail(
         if child.name.lower().replace("_", "-") in exact_slugs:
             return (*_parse_change_dir(child), True)
 
-    # Pass 2: scored match on directories with spec.md / task.md
+    # Pass 2: scored match on directories with spec.md / change.md / task.md
     candidates: list[tuple[int, int, float, Path]] = []
     for child in wd.iterdir():
         if not child.is_dir():
             continue
-        spec = child / "spec.md"
-        task = child / "task.md"
-        rec = spec if spec.is_file() else (task if task.is_file() else None)
+        rec = _find_change_record(child)
         if rec is None:
             continue
         cname = child.name.lower()
@@ -3363,7 +3370,7 @@ def _watch_targets(snap: BoardSnapshot) -> list[Path]:
             _add_file_and_dir(plan_file)
         for wt in snap.worktrees:
             if wt.matched_change_dir and wt.matched_change_dir.is_dir():
-                for rec_name in ("spec.md", "task.md"):
+                for rec_name in CHANGE_RECORD_NAMES:
                     if (wt.matched_change_dir / rec_name).is_file():
                         paths.append(wt.matched_change_dir / rec_name)
                 paths.append(wt.matched_change_dir)

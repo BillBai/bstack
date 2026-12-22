@@ -165,7 +165,12 @@ what `<session>` is saying", "how should I reply?"), run two reads — a short l
 check (`bstack-host read <name> --lines 30` for dialogs/progress) and recent transcript turns
 (`bstack-host read <name> --mode transcript --turns 4 --cwd <worktree>`) — plus the relevant
 files, then give a clear, plain-language explanation with concrete examples and a recommended
-reply — still letting the owner decide and answer in the work session's tab (or relaying only
-on the owner's explicit word). For sustained back-and-forth walkthroughs on an active work
-session, offer to attach a read-only side-by-side pair companion
+reply (putting the runner-appropriate skill trigger right at the start whenever the reply
+enters a stage requiring an entry skill — `/pstack:poteto-mode`, `/grill-with-docs`,
+`/to-spec`, `/to-tickets`, `/implement`, `/implement-spec` on Claude Code; `$pstack:poteto-mode`,
+`$grill-with-docs`, `$to-spec`, etc. on Codex; unprefixed `/...` on `agy`/Cursor;
+`/skill:<name>` on `pi`) — still letting the owner
+decide and answer in the work session's tab (or relaying only on the owner's explicit word).
+For sustained back-and-forth walkthroughs on an active work session, offer to attach a
+read-only side-by-side pair companion
 ([../references/sessions.md](../references/sessions.md), "Pair companions").

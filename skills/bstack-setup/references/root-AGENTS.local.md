@@ -22,7 +22,7 @@ containing `@AGENTS.local.md`.
   name, tab, and wait kind); never copy the work session's original question, options, or
   background.
 - When returning to an older session or reporting acceptance for a side branch or
-  lightweight task, open with a one-sentence background summary before presenting results
+  direct small fix, open with a one-sentence background summary before presenting results
   or next steps.
 - When a design or fix keeps getting more convoluted across edits, stop patching and
   dispatch a fresh-context review or re-evaluation to find a simpler design.

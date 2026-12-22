@@ -1558,6 +1558,90 @@ class TestBstackBoard(unittest.TestCase):
             self.assertEqual(ng_sh["demo"][1].focus_target["pane_id"], "block:bw")
             self.assertEqual(ng_sh["demo"][2].focus_target["pane_id"], "block:bc")
 
+    def test_scan_worktree_and_watch_paths_support_change_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            wt = ws / "worktrees" / "demo" / "refactor-cli"
+            ch = wt / "work-docs" / "refactor-cli"
+            ch.mkdir(parents=True)
+            change_file = ch / "change.md"
+            change_file.write_text(
+                "# Change: Refactor CLI\n\n"
+                "**Status:** in progress (2026-12-22)\n"
+                "**Stage:** macro unit 2/3 complete\n",
+                encoding="utf-8",
+            )
+
+            # Exact-slug match parses Status and Stage from change.md
+            st, sg, dn, tot, matched = board.scan_worktree_tickets(wt, slug_hint="refactor-cli")
+            self.assertEqual((st, sg, dn, tot), ("in progress (2026-12-22)", "macro unit 2/3 complete", 0, 0))
+            self.assertEqual(matched, ch)
+
+            # Pass 2 scored lookup finds active change.md with partial hint over competing closed dir (exact_match=False)
+            wt_fuzzy = ws / "worktrees" / "demo" / "cli-branch"
+            ch_old = wt_fuzzy / "work-docs" / "old-cli-cleanup"
+            ch_old.mkdir(parents=True)
+            (ch_old / "change.md").write_text(
+                "**Status:** landed\n**Stage:** landed\n", encoding="utf-8"
+            )
+            ch_fuzzy = wt_fuzzy / "work-docs" / "refactor-cli-parser"
+            ch_fuzzy.mkdir(parents=True)
+            (ch_fuzzy / "change.md").write_text(
+                "**Status:** approved\n**Stage:** Gate 1 locked\n", encoding="utf-8"
+            )
+            st2, sg2, _, _, matched2, exact2 = board._scan_worktree_tickets_detail(
+                wt_fuzzy, slug_hint="cli-parser"
+            )
+            self.assertFalse(exact2)
+            self.assertEqual((st2, sg2), ("approved", "Gate 1 locked"))
+            self.assertEqual(matched2, ch_fuzzy)
+
+            # kqueue watch path list includes change.md for live reloads
+            (ws / "control").mkdir(parents=True)
+            (ws / "control" / "status.md").write_text("# Status: demo\n", encoding="utf-8")
+            snap = board.BoardSnapshot(
+                role="control",
+                cwd=ws,
+                collected_at="12:00",
+                disk="100 GB",
+                status=board.StatusDoc(title="Status: demo"),
+                archive=[],
+                live_sessions=[],
+                worktrees=[
+                    board.WorktreeInfo(
+                        repo="demo",
+                        path=wt,
+                        branch="feat/refactor-cli",
+                        head_sha="abc1234",
+                        matched_change_dir=ch,
+                    )
+                ],
+            )
+            watched = board._watch_targets(snap)
+            self.assertIn(change_file, watched)
+
+            # Accepted change.md suppresses stale stage overrides in _valid_worktree_stage (S7)
+            change_file.write_text(
+                "# Change: Refactor CLI\n\n"
+                "**Status:** accepted (2026-12-22)\n"
+                "**Stage:** Gate 2 awaiting owner\n",
+                encoding="utf-8",
+            )
+            st3, sg3, _, _, _, exact3 = board._scan_worktree_tickets_detail(wt, slug_hint="refactor-cli")
+            self.assertTrue(exact3)
+            self.assertTrue(board._is_spec_closed(st3, sg3))
+            wt_acc = board.WorktreeInfo(
+                repo="demo",
+                path=wt,
+                branch="feat/refactor-cli",
+                head_sha="abc1234",
+                spec_status=st3,
+                spec_stage=sg3,
+                spec_exact_match=exact3,
+                matched_change_dir=ch,
+            )
+            self.assertEqual(board._valid_worktree_stage(wt_acc), "")
+
 
 if __name__ == "__main__":
     unittest.main()

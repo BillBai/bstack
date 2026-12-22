@@ -1,148 +1,154 @@
-# Workflow: Planning, spec, and tickets
+# Workflow: Matt route planning, spec, and tickets
 
 Part of [Project workflow](../workflow.md). Read this document during milestone/iteration
-planning, Discussion, Grill, `to-spec`, Spec Design Review, and `to-tickets`.
+planning or on the Matt Pocock formal route (`grill-with-docs`, `to-spec`, optional Spec
+Design Review, and `to-tickets`).
 
 ## Milestone and iteration planning
 
-Plan a milestone across one or more sessions with the owner, starting with Discussion and
-continuing with a grill: clarify goals, non-goals, acceptance criteria, overall technical
-direction, and needed research or prototypes, then split the milestone into candidate
-iterations in `iteration-plan.md`.
+Plan a milestone across one or more sessions with the owner: clarify goals, non-goals,
+acceptance criteria, overall technical direction, and needed research or prototypes, then
+split the milestone into candidate iterations in `iteration-plan.md`.
 
 Before starting an iteration, refine its scope, technical design, acceptance criteria, and
 experiments in `iteration.md` (plus `design/` or `research/` as needed), then break the
-work into concrete changes in `change-plan.md` with expected outcomes and dependencies.
+work into concrete changes in `change-plan.md` with clear expected outcomes and
+dependencies.
 
 If implementation or measurements reveal facts that alter an approved milestone goal,
 iteration scope, core technical choice, or acceptance criterion, bring that decision back
 to the owner at the owning level before continuing dependent work.
 
-## Full-change planning stages
+Each change should deliver one independently verifiable result that can land on its own.
+Record non-blocking discoveries during implementation in `work-docs/backlog.md` or as
+follow-up changes, and keep only the work needed for the approved behavior, correctness,
+and acceptance criteria in the current change.
 
-The owner advances each stage. Finish the authorized stage, present its result, and stop;
-do not prepare later stages' code in advance.
+## Matt formal route planning stages
 
-1. **Discussion.** Before any list of questions, the owner and agent agree on background
-   and direction. In the opening round, present the context using the **three-part
-   background structure plus a one-line flow sketch**:
-   1. **Current code behavior:** what the existing code or system does today.
-   2. **Existing problem:** what fails, lacks capability, or creates risk.
-   3. **How this change fixes it:** the proposed direction and rough design, accompanied
-      by a **one-line flow sketch** (for example, `input -> validate -> transform -> output`).
-   Ask only what is needed to clarify the owner's intent; detailed decisions wait for the
-   grill. Close with a short summary of background, goal, and rough design for the owner
-   to confirm or correct. **The grill starts when the owner agrees with the summary.**
-2. **Grill (`grill-with-docs`).** Resolve open decisions in detail starting from the
-   discussion summary without re-asking settled points. Verify codebase and reference
-   facts first and follow [Grill questions](#grill-questions). Create a temporary
-   `work-docs/<change>/grill.md` only when a grill spans multiple sessions; delete
-   `grill.md` once consolidated into `spec.md`. **Stop after the grill and wait for the
-   owner to invoke `to-spec`.**
-3. **Spec and design review (`to-spec`).** Write `spec.md` per [The spec](#the-spec)
-   (deleting any temporary `grill.md`), then **stop and ask the owner** whether to run
-   [Design review of a spec](#design-review-of-a-spec) and which runner, model, and effort
-   to use (recording `Skipped by owner` in `review.md` if skipped).
-4. **Tickets and combined briefing (`to-tickets`).**
-   - *Standard path (design review skipped or raises no core design dispute):* apply clear
-     fixes to `spec.md`, draft the ticket breakdown (`to-tickets` steps 1–4 without
-     writing `tickets/<NN>-<slug>.md` yet), and present the spec, worthwhile design
-     suggestions, and proposed breakdown in a **single combined briefing**
-     ([Briefing on a spec or tickets](#briefing-on-a-spec-or-tickets)).
-   - *Dispute path (design review challenges an approved decision, goal, or module
-     boundary):* hold off on drafting tickets, brief the owner on the disputed decision
-     first, revise `spec.md` once settled (running a targeted Round 2 design review only
-     if warranted), and then draft tickets and present the combined briefing.
-   - **Stop and wait for the owner to approve the ticket breakdown** before publishing
-     `tickets/<NN>-<slug>.md` using `to-tickets`'s native local template (step 5). After
-     publishing tickets, **stop before implementation** so the owner selects the
-     implementation mode (`/implement`, `/implement-spec`, or `/bstack-imp-crew`);
-     approving both the breakdown and an implementation mode in the same reply publishes
-     tickets and starts implementation.
+Keep planning in one continuous conversation context through `to-tickets` (per Matt's
+`ask-matt` context-hygiene rule). Do not prepare implementation code before the owner
+approves the plan.
 
-Agreement with grill answers or an artifact does not authorize implementation; only the
-grill follows from agreement with the discussion summary. Creating or switching to a
-branch does not approve implementation. Record only the approval the owner actually gave.
+1. **Natural opening explanation.** Unless the owner already laid out the full context in
+   their prompt, start by explaining in plain language what this change aims to do, where
+   it sits in the system, and the background needed to evaluate it — using a small flow
+   sketch or concrete example when helpful, without forcing a rigid fixed template. Let
+   the owner confirm or adjust the direction before starting the interview.
+2. **Grill (`grill-with-docs`).** Follow Matt's `grilling` and `domain-modeling` skills to
+   resolve open product, interface, and architectural decisions and keep `GLOSSARY.md` and
+   ADRs current.
+   - **Check local facts and probes first.** Verify codebase facts and local reference
+     checkouts (when present) before asking the owner or searching the web. Before locking
+     any uncertain assumption about external tool behavior or transform equivalence into
+     `spec.md`, run a quick counterexample probe in temporary scratch space and report the
+     probe inputs, observed output, and remaining unknown boundaries beside your
+     recommendation.
+   - **Borrow `pstack` design tools when paper discussion is not enough.** When a
+     technical fork cannot be settled reliably on paper, run a `pstack` `prototype`,
+     `architect`, or `arena` comparison and bring the measured result back into the
+     conversation.
+   - Follow [Grill questions](#grill-questions). Create a temporary
+     `work-docs/<change>/grill.md` only when a grill spans multiple sessions; delete
+     `grill.md` once its resolved points and verbatim owner quotes are consolidated into
+     `spec.md`.
+3. **Spec (`to-spec`) and optional design review.** Follow `to-spec` natively: confirm the
+   testing seams with the owner first, then publish `work-docs/<change>/spec.md` per
+   [The spec](#the-spec) (deleting any temporary `grill.md`). Testing seams confirmed here
+   and recorded in `Testing Decisions` serve directly as the pre-confirmed seams for `tdd`
+   during implementation so subagents do not pause mid-ticket to re-confirm them.
+   - **Spec Design Review is on-demand, not mandatory.** By default proceed straight to
+     `to-tickets`. Propose running [Design review of a spec](#design-review-of-a-spec)
+     only when the change introduces a major cross-module architecture shift, a new
+     binary/wire/package format, or a hard-to-reverse protocol, or when the owner asks for
+     one. If skipped, no `review.md` entry is needed.
+4. **Tickets (`to-tickets`) and implementation approval.** Follow `to-tickets` natively:
+   - Draft vertical tracer-bullet slices (each sized to fit a single fresh context window,
+     or expand–contract for wide refactors; distinguish before-start dependencies from
+     before-acceptance dependencies as
+     [implementation.md](implementation.md#implementation-modes-and-test-gate) describes).
+   - **Quiz the owner on the proposed breakdown first** (covering goals, key decisions,
+     testing boundaries, ticket order/granularity, and recommended implementation mode:
+     `/implement`, `/implement-spec`, or `/bstack-imp-crew`) **before** writing
+     `tickets/<NN>-<slug>.md` files.
+   - Once the owner confirms the breakdown, write `tickets/<NN>-<slug>.md` using
+     `to-tickets`'s native `<local-ticket-template>` and **stop for the owner's approval
+     to start implementation** (if the owner already confirmed both the breakdown and
+     start mode in one reply, publish tickets and proceed directly).
+
+Agreement with grill answers or opening context does not authorize implementation. An
+instruction to create or switch to a branch does not approve implementation. Record only
+the approval the owner actually gave.
 
 ## Grill questions
 
-- Ask one to three questions per message unless the owner says otherwise. Heavy decisions
-  go alone; small independent questions may go two or three together. This overrides the
-  grilling skill's single round of the full question list.
-- Each question states its background (what it is, facts, what each option leads to, with
-  a small example where helpful), a recommended answer with its reason, and progress as
-  "question N of about M".
-- Respect already-approved decisions. Update `GLOSSARY.md` and offer ADRs as
-  `domain-modeling` calls for.
+- Reserve Grill questions for decisions only the owner can make: task scope and pruning,
+  user-facing interfaces and artifact shapes, and architectural direction or tradeoffs.
+  Verify measurable tool or codebase facts with quick probes. Decide straightforward
+  internal implementation details directly and record them in the spec. When upstream
+  architecture documents or prior specs already settle scope and direction, keep Grill
+  brief or skip it.
+- Follow `grilling`'s design-tree frontier discipline and honor personal pacing rules in
+  `AGENTS.local.md` (default: 1–3 questions per message, heavy decisions alone).
+- Give each question its background, a recommended answer, and its reason. Respect
+  already-approved decisions.
 - **User-facing names.** When a change adds or renames anything users or the owner read
   (CLI commands/options, public API names, user-facing files/directories, user-facing
-  messages), present the whole set as one list: name, meaning, and plain-word alternative
-  checked against `GLOSSARY.md`. Record the approved list in `spec.md`.
+  messages), present the whole set as one list checked against
+  [`GLOSSARY.md`](../../../GLOSSARY.md), with each name, its meaning, and a plain-word
+  alternative. Record the settled list in `spec.md`.
 
 ## The spec
 
-`spec.md` begins with `Status`, `Stage`, and `Triage` lines:
+`work-docs/<change>/spec.md` begins with `Status`, `Stage`, and `Triage` lines:
 
-- **Status:** written, approved, in progress, or complete with date (and landed commit +
-  date after landing).
-- **Stage:** current workflow stage and what is finished in it. Together with `Status`,
-  these two lines are the sole record of a full change's stage.
+- **Status:** `draft`, `approved`, `in progress`, or `accepted` (with the date).
+- **Stage:** the current stage and progress (such as `tickets 2/4 complete`). Update
+  `Status` and `Stage` alongside substantive stage-completion commits rather than creating
+  standalone status-only commits.
 
-Follow the metadata with a concise **`## TL;DR`** (what the change does and why, key
-decisions, and out of scope, readable in a few minutes), then `to-spec`'s native sections
-(`Problem Statement`, `Solution`, `User Stories`, `Implementation Decisions`, `Testing
-Decisions`, `Out of Scope`, `Further Notes`). Do not embed a long prose walkthrough in
-`spec.md` (generate plain-language walkthroughs in conversation on demand). Do not list
-exhaustive file paths in `Implementation Decisions`, do not duplicate the ticket list in
-`Further Notes`, and keep `## Comments` to explicit owner approvals and verbatim owner
-quotes.
+Follow the metadata lines with a concise **`## TL;DR`** (what the change does and why, key
+decisions and tradeoffs, and what is out of scope — the owner's quick-read layer), then
+`to-spec`'s native template sections (`Problem Statement`, `Solution`, `User Stories`,
+`Implementation Decisions`, `Testing Decisions`, `Out of Scope`, `Further Notes`). Keep
+`User Stories` grounded in concrete caller, CLI, or runtime behavior scenarios rather than
+padded boilerplate. Do not embed a long prose walkthrough in `spec.md` (generate
+walkthroughs in conversation on demand), do not duplicate the ticket list in
+`Further Notes`, and record final CI verification pointers plus explicit owner approvals
+and verbatim quotes in `Implementation Decisions`, `Further Notes`, or `## Comments` so
+`spec.md` carries the full
+[shared minimum change result](../workflow.md#shared-minimum-change-result).
 
 ## Design review of a spec
 
-When the owner approves running a design review, dispatch the confirmed Large/XL model
-(recommending a family other than the spec author's) with fresh context and read-only
-repository boundaries via `bstack-review` inside Herdr or Rex (or writing its report to
-`<dir>/<report>.md` outside the repository; see
-[agent-environment.md](../../agents/agent-environment.md)). Pass `spec.md`, cited plan or
-design documents, `docs/arch/architecture.md`, and `GLOSSARY.md`.
+Run only when requested by the owner or agreed upon for high-reversal-cost architecture,
+format, or protocol changes. Dispatch the confirmed Large/XL model (preferring a family
+other than the spec author's) with fresh context and read-only repository boundaries via
+`bstack-review` inside Herdr or Rex (or writing `<dir>/<report>.md` outside the
+repository; see
+[agent-environment.md](../../agents/agent-environment.md#dispatching-cross-family-tasks-and-reviews)).
+Pass `spec.md`, cited plan or design documents, `docs/arch/architecture.md`, and
+`GLOSSARY.md`.
 
-The reviewer judges soundness, simpler or cleaner alternatives (module boundaries,
-ownership, maintainability), architecture invariants, and internal consistency using the
-shared two-bucket structure (`Blockers` and `Suggestions & Alternatives` in
+Apply the shared two-bucket structure (`Blockers` and `Suggestions & Alternatives` in
 [review-and-landing.md](review-and-landing.md#review-criteria-and-report-structure)).
-
-Default to **1 round** (subject to the
-[2-round hard cap](../workflow.md#4-autonomous-execution-guardrail)). Fix clear `Blockers`
-directly; bring any finding that alters an approved decision or complicates the
-architecture to the owner. Run Round 2 only when Round 1 materially changed the core
-design, scoping Round 2 strictly to revised sections and Round 1 dispositions. Record the
-concise summary in `work-docs/<change>/review.md` using the
+Default to **1 round**, subject to the
+[2-round hard cap](../workflow.md#4-autonomous-execution-guardrail). Fix clear `Blockers`
+directly; put any finding that alters an approved decision or noticeably complicates the
+architecture to the owner before changing the spec. Run Round 2 only when Round 1
+materially revised the core design, scoped strictly to the revised sections and Round 1
+dispositions. Record a concise summary in `work-docs/<change>/review.md` using the
 [compact `review.md` template](review-and-landing.md#compact-reviewmd-template).
-
-## Briefing on a spec or tickets
-
-The owner decides from the briefing, not from reading every file. Present in the owner's
-conversation language with concrete names and decisions:
-
-1. **What the change does and why:** problem and observable result.
-2. **Every decision:** choice made, weighed alternatives, and rationale (tools, formats,
-   placement).
-3. **Verification and boundaries:** tests and checks proving behavior, and out of scope.
-4. **Tickets:** ordered list, blockers, and end-to-end slice delivered (without repeating
-   settled spec prose).
-5. **What the owner must do:** open decisions with recommended answers, worthwhile items
-   selected from design review `Suggestions & Alternatives`, and the approval needed to
-   start implementation.
 
 ## Planning the next change beside the current one
 
-Once the owner approves the current change's implementation, the next change may start its
-Discussion and Grill in its own session and branch. Its implementation waits until the
-current change lands, unless `bstack-control`'s overlap check confirms zero shared area
-and no plan dependency and the owner approves parallel implementation. `Current Focus`
-keeps naming the current change until it lands.
+Once the owner approves the current change's implementation, the owner may start the next
+change's planning in its own session on its own branch. By default its implementation
+waits until the current change lands, unless `bstack-control`'s overlap check confirms zero
+shared area and no plan dependency and the owner approves parallel implementation.
+`Current Focus` keeps naming the current change until it lands.
 
 After the current change lands and before the next change starts implementing, rebase the
-next change's unpushed branch onto `main`, check its `spec.md` and `tickets/` (or
-`task.md`) against landed code, update stale references, and escalate any difference that
-shakes the design to the owner.
+next change's unpushed branch onto `main`, check its records (`spec.md` and `tickets/`, or
+`change.md`) against the landed code, update stale references, and escalate any design
+conflict to the owner before coding.

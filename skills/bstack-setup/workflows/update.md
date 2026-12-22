@@ -22,9 +22,9 @@ Divide repository files into three categories before comparing:
    - `docs/README.md` vs [`../references/docs/README.md`](../references/docs/README.md): keep project-specific primary entry links untouched; compare the directory layout table and standard entry points.
    - `docs/guide/prior-art-and-refs.md` vs [`../references/docs/guide/prior-art-and-refs.md`](../references/docs/guide/prior-art-and-refs.md) (only if present in the repo): keep the project's reference table untouched; compare `## Usage rules`.
    - `../AGENTS.md` vs [`../references/workspace-AGENTS.md`](../references/workspace-AGENTS.md) (only if present and requested).
-3. **Standard workflow and agent files (full semantic comparison):**
+3. **Standard workflow and agent files (full semantic comparison, including newly added reference files):**
    - `CLAUDE.md` (`@AGENTS.md`, regular file)
-   - `docs/guide/workflow.md` and `docs/guide/workflow/{planning,implementation,review-and-landing}.md` vs [`../references/docs/guide/workflow.md`](../references/docs/guide/workflow.md) and [`../references/docs/guide/workflow/`](../references/docs/guide/workflow/)
+   - `docs/guide/workflow.md` and `docs/guide/workflow/{planning,implementation,pstack,review-and-landing}.md` vs [`../references/docs/guide/workflow.md`](../references/docs/guide/workflow.md) and [`../references/docs/guide/workflow/`](../references/docs/guide/workflow/) (propose creating any newly added standard sub-document such as `docs/guide/workflow/pstack.md` when absent)
    - `docs/agents/agent-environment.md` vs [`../references/docs/agents/agent-environment.md`](../references/docs/agents/agent-environment.md)
    - `docs/agents/agent-setup.md` vs [`../references/docs/agents/agent-setup.md`](../references/docs/agents/agent-setup.md)
    - `docs/agents/domain.md` vs [`../references/docs/agents/domain.md`](../references/docs/agents/domain.md)
@@ -35,9 +35,10 @@ Divide repository files into three categories before comparing:
 
 Read both the repository's files in categories 2–3 and the corresponding files in [`../references/`](../references/). Ignore harmless project-specific substitutions such as:
 
-- Replacing `<project-name>` with the actual repository name.
+- Replacing `<project-name>` with the actual repository name and `<provider>` with the repository's configured `pi` provider.
+- Project-specific model-family policies (for example a strict no-Claude policy in `docs/agents/agent-environment.md` and `pstack` harness mapping) — preserve these strictly when syncing model catalogs or `pstack` defaults.
 - Omitting `prior-art-and-refs.md` / `../ref/` references in repositories that do not use sibling reference checkouts.
-- Domain-specific verification sentences in `workflow.md` or `AGENTS.md` (for example, compiler/bytecode behavior-plus-effect checks in protection projects).
+- Domain-specific verification sentences, CI scripts, or project invariants in `workflow.md`, `workflow/pstack.md`, `workflow/review-and-landing.md`, or `AGENTS.md` (for example, compiler/bytecode behavior-plus-effect checks, physical-device gates, or project-specific pre-merge scripts).
 
 If no substantive differences remain, report that the repository already matches the current `bstack` baseline (also running link and `CLAUDE.md` checks to confirm health) and stop without editing any file.
 

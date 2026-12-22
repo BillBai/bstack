@@ -76,8 +76,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--label", required=True, help="Tab/window topic or full label")
     p_spawn.add_argument("--name", default="", help="Agent/pane name (default: sanitized label)")
     p_spawn.add_argument("--workspace", "--session", dest="workspace", default="", help="Target workspace/session ID")
-    p_spawn.add_argument("--first-prompt", default="", help="Initial prompt (e.g. slash command) sent alone first")
-    p_spawn.add_argument("--prompt", default="", help="Prompt to send after startup")
+    p_spawn.add_argument(
+        "--first-prompt",
+        default="",
+        help="Optional standalone setup prompt sent before --prompt (do not put entry skills here)",
+    )
+    p_spawn.add_argument(
+        "--prompt",
+        default="",
+        help="Prompt to send after startup (prepend runner skill syntax directly, e.g. /skill-name or $skill-name)",
+    )
     p_spawn.add_argument("--wait", action="store_true", help="Wait for --prompt to settle")
     p_spawn.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
     p_spawn.add_argument("--report-file", default="", help="Fallback output file path for non-OSC-7501 Rex waits")
@@ -244,8 +252,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pair_open.add_argument("--force", action="store_true", help="Split even when terminal width < --min-cols")
     p_pair_open.add_argument("--workspace", "--session", dest="workspace", default="", help="Target workspace/session ID")
-    p_pair_open.add_argument("--first-prompt", default="", help="Initial prompt (e.g. slash command) sent alone first")
-    p_pair_open.add_argument("--prompt", default="", help="Prompt to send after startup")
+    p_pair_open.add_argument(
+        "--first-prompt",
+        default="",
+        help="Optional standalone setup prompt sent before --prompt",
+    )
+    p_pair_open.add_argument(
+        "--prompt",
+        default="",
+        help="Prompt to send after startup (prepend runner skill syntax directly when invoking an entry skill)",
+    )
     p_pair_open.add_argument("--wait", action="store_true", help="Wait for --prompt to settle")
     p_pair_open.add_argument("--timeout", type=int, default=None, help="Timeout in ms")
     p_pair_open.add_argument("--report-file", default="", help="Fallback output file path for non-OSC-7501 Rex waits")

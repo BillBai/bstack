@@ -28,19 +28,63 @@ bstack-host spawn \
   --cwd <abs path to worktree or work dir> \
   --runner <kind> --model <id> --effort <level> \
   --add-dir <abs path to <project>_workspace> \
-  --first-prompt "<optional AGENTS.local.md first prompt>" \
-  --prompt "Read <brief path> and follow it."
+  --first-prompt "<optional standalone setup command>" \
+  --prompt '<optional entry skill >Read <brief path> and follow it.'
 ```
 
+- **Proactively prepend route/stage entry skills in `--prompt`:** when the authorized route
+  or stage starts with a `disable-model-invocation` entry skill, put its native trigger
+  directly at the start of `--prompt` (matching the target runner's skill syntax) rather
+  than instructing the work session to read `SKILL.md` off disk:
+  - **Claude Code:** slash syntax with plugin prefix where applicable — e.g.,
+    `--prompt "/pstack:poteto-mode Read <brief path> and follow it."` for a `pstack` route
+    task, or `--prompt "/grill-with-docs Read <brief path> and follow it."` (or plugin
+    namespace `/mattpocock-skills:grill-with-docs` if registered under a plugin prefix)
+    for Matt planning (and `/to-spec`, `/to-tickets`, `/implement`, `/implement-spec`,
+    `/bstack-imp-crew` for stage transitions).
+  - **Codex:** `$` skill mention (including plugin namespace when registered — **not**
+    `/` slash commands, which stock Codex CLI rejects as unknown built-ins) and
+    single-quoted in the shell so `$` is not expanded — e.g.,
+    `--prompt '$pstack:poteto-mode Read <brief path> and follow it.'` or
+    `--prompt '$grill-with-docs Read <brief path> and follow it.'` (or
+    `$mattpocock-skills:grill-with-docs` when plugin-namespaced).
+  - **`agy` / Cursor:** unprefixed slash commands — e.g.,
+    `--prompt "/poteto-mode Read <brief path> and follow it."` or
+    `--prompt "/grill-with-docs Read <brief path> and follow it."`.
+  - **`pi`:** `/skill:<name>` prefix — e.g.,
+    `--prompt "/skill:poteto-mode Read <brief path> and follow it."`.
+  - When drafting an owner-approved stage-transition prompt for `bstack-host send`, include
+    the same runner-appropriate leading skill trigger (preserving exact verbatim owner
+    wording whenever the owner asks to forward their own text unchanged, flagging a
+    missing skill trigger separately rather than mutating their quote).
+- **Keep entry skills in `--prompt`, never `--first-prompt`:** `--first-prompt` sends text
+  alone first (waiting synchronously on Herdr and on OSC-ready / live-status Rex panes
+  with a 15-second default timeout on Rex, or pausing briefly on non-OSC Rex panes).
+  Passing an entry skill in `--first-prompt` fires it with empty arguments and risks timing
+  out before `--prompt` is delivered; reserve `--first-prompt` strictly for fast standalone
+  setup commands (such as an optional `AGENTS.local.md` session command).
 - Omit `--effort` only for `cursor` (where effort is encoded in the model ID).
 - Pass `--add-dir <project_workspace>` so worktree sessions can read `control/briefs/<name>.md`
   and workspace-level `AGENTS.local.md`.
-- **Directory trust dialogs (strict):** never send keys to bypass a trust or approval
-  prompt. If `bstack-host spawn` reports `status=blocked` (or a screen read shows a trust
-  prompt), notify the owner to approve it directly in that tab, and in active mode start a
-  background wait (`bstack-host wait <name> --until idle`) so that as soon as the owner
-  approves the trust dialog manually, you can confirm readiness and deliver `"Read <brief
-  path> and follow it."` without waiting for the owner to report back.
+- **Directory trust dialogs & blocked-spawn recovery (strict):** never send keys to bypass
+  a trust or approval prompt. If `bstack-host spawn` exits `2` (`status=blocked`) or a
+  screen read shows a trust prompt, notify the owner to approve it directly in that tab,
+  and in active mode wait once (`bstack-host wait <returned-pane-id> --until idle`). Once
+  approved, inspect `<returned-pane-id>` via `bstack-host read` and follow the same
+  delivery-state checks used by `handoff` (`submitted`, `first_prompt_submitted`,
+  `draft_pasted`, `prompt_stage`, `delivery_stage`):
+  - `submitted=true`: the entry/brief prompt was **already submitted** before the dialog
+    appeared — **never replay** it.
+  - `draft_pasted=true, submitted=false`: text was pasted into the input box before Enter
+    was withheld — inspect `<returned-pane-id>` after approval and submit only the pending
+    draft without re-pasting a second copy.
+  - `first_prompt_submitted=true, submitted=false, draft_pasted=false`: `--first-prompt`
+    was already submitted while `--prompt` was withheld — do not replay `--first-prompt`;
+    send only `--prompt` once settled.
+  - `submitted=false, draft_pasted=false` (no `first_prompt_submitted=true`): approving
+    the dialog alone does not deliver withheld prompt(s) — send any withheld
+    `--first-prompt` (waiting for it to settle) and then `--prompt` (with its runner skill
+    trigger) once, only if missing.
 - **Check it arrived:** if unsure a freshly started agent received the prompt, run
   `bstack-host read <name> --lines 20` and resend via `bstack-host send <name> "<text>"`
   only if it did not appear.
@@ -78,8 +122,8 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
    - **Retire-first clean naming:** `bstack-host handoff` automatically renames the retiring
      coordinator tab and pane (and registered Herdr agent) to `ctrl:<base>-old` /
      `ctrl-<base>-old`, then spawns the fresh coordinator under the clean name `ctrl:<base>`
-     / `ctrl-<base>` and boots it with `/bstack-control <role>` (or `/skill:bstack-control
-     <role>` for `pi`).
+     / `ctrl-<base>` and boots it with `/bstack-control <role>` (`$bstack-control <role>`
+     for `codex`, `/skill:bstack-control <role>` for `pi`).
    - **Collision & legacy normalization:** if an unclosed `ctrl:<base>-old` already exists,
      only the retiring tab/pane increments (`-old-2`, `-old-3`, ...); legacy numbered
      coordinator names (such as `ctrl:tater-5` / `ctrl-tater-5`) normalize back to clean
@@ -105,13 +149,15 @@ When this coordinator's context window gets heavy or the owner asks for a `hando
      - `first_prompt_submitted=true, submitted=false, draft_pasted=false` (including if
        `--first-prompt` later timed out or errored after Enter): the optional `--first-prompt`
        was already submitted, while the boot prompt (`/bstack-control <role>` /
-       `/skill:bstack-control <role>`) is still withheld. Inspect `<returned-pane-id>` via
-       `bstack-host read`, do not replay the first prompt or blindly close the fresh tab, and
-       send only the boot prompt once the first prompt has settled.
+       `$bstack-control <role>` / `/skill:bstack-control <role>`) is still withheld. Inspect
+       `<returned-pane-id>` via `bstack-host read`, do not replay the first prompt or
+       blindly close the fresh tab, and send only the boot prompt once the first prompt has
+       settled.
      - `submitted=false, draft_pasted=false` (and no `first_prompt_submitted=true`): approving
        the dialog alone does **not** deliver the withheld prompt(s); inspect `<returned-pane-id>`
-       via `bstack-host read` and send any withheld `--first-prompt` and `/bstack-control <role>`
-       (or `/skill:bstack-control <role>` for `pi`) only if missing.
+       via `bstack-host read` and send any withheld `--first-prompt` and boot prompt
+       (`/bstack-control <role>` for `claude`/`agy`/`cursor`, `$bstack-control <role>` for
+       `codex`, `/skill:bstack-control <role>` for `pi`) only if missing.
      - `submitted=true` (including if `--wait` later timed out after confirmed Enter): never
        replay the boot prompt or close the fresh tab solely because settlement timed out —
        inspect `<returned-pane-id>` with `bstack-host read` first.

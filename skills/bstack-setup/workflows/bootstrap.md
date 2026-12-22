@@ -9,7 +9,7 @@ Summarize what exploration found (repository path, remote, Git identity, parent 
 1. **Project identity and boundaries (if not already stated):**
    - Project name, one-sentence purpose, core components owned by this repository, and any adjacent components owned by separate repositories.
 2. **Bootstrap depth:**
-   - **Lightweight skeleton (recommended when starting quickly):** create root entry files, `docs/guide/workflow.md` + `docs/guide/workflow/{planning,implementation,review-and-landing}.md`, `docs/agents/*`, `work-docs/backlog.md`, `.gitkeep` placeholders, and a concise initial `docs/plans/roadmap.md` so work can start immediately.
+   - **Lightweight skeleton (recommended when starting quickly):** create root entry files, `docs/guide/workflow.md` + `docs/guide/workflow/{planning,implementation,pstack,review-and-landing}.md`, `docs/agents/*`, `work-docs/backlog.md`, `.gitkeep` placeholders, and a concise initial `docs/plans/roadmap.md` so work can start immediately.
    - **Full milestone baseline (recommended when initial milestones are ready to scope):** also settle the milestone sequence in `docs/plans/roadmap.md`, draft `docs/plans/m1-<slug>/milestone.md` and `iteration-plan.md`, and optionally record bootstrap decisions and verbatim owner quotes in `work-docs/m0-i0-project-bootstrap/spec.md`.
 3. **Optional workspace modules (ask only when relevant or ambiguous):**
    - **Sibling reference checkouts (`../ref/`):** include `docs/guide/prior-art-and-refs.md` when the project uses read-only reference repositories under `../ref/` (recommended: **yes** if `../ref/` already exists, **no** otherwise).
@@ -40,7 +40,7 @@ Read the reference files under [`../references/`](../references/) and adapt ever
   - `GLOSSARY.md` — based on [`../references/GLOSSARY.md`](../references/GLOSSARY.md), seeded with confirmed project terms (or minimal clean header if no domain terms exist yet).
 - **`docs/`:**
   - `docs/README.md` — based on [`../references/docs/README.md`](../references/docs/README.md).
-  - `docs/guide/workflow.md` and `docs/guide/workflow/{planning,implementation,review-and-landing}.md` — based on [`../references/docs/guide/workflow.md`](../references/docs/guide/workflow.md) and [`../references/docs/guide/workflow/`](../references/docs/guide/workflow/), adding any confirmed domain-specific verification rule if needed.
+  - `docs/guide/workflow.md` and `docs/guide/workflow/{planning,implementation,pstack,review-and-landing}.md` — based on [`../references/docs/guide/workflow.md`](../references/docs/guide/workflow.md) and [`../references/docs/guide/workflow/`](../references/docs/guide/workflow/), adding any confirmed domain-specific verification rule if needed.
   - `docs/guide/prior-art-and-refs.md` — include only when `../ref/` is enabled, based on [`../references/docs/guide/prior-art-and-refs.md`](../references/docs/guide/prior-art-and-refs.md). **When omitted, remove all links and bullets referencing `prior-art-and-refs.md` or `../ref/` from `AGENTS.md`, `docs/README.md`, `docs/agents/agent-setup.md`, and `milestone.md`.**
   - `docs/agents/{agent-setup.md, agent-environment.md, domain.md, issue-tracker.md, triage-labels.md}` — based on [`../references/docs/agents/`](../references/docs/agents/).
   - `docs/plans/roadmap.md` (and `docs/plans/m1-<slug>/{milestone.md, iteration-plan.md}` when using full milestone baseline, renaming `m1-skeleton` links to the real `m1-<slug>` directory).

@@ -35,10 +35,11 @@ personal preferences automatically on every session without tracking them in Git
 
 - **Required skills:** Matt Pocock's engineering skills (`grill-with-docs`, `grilling`,
   `domain-modeling`, `to-spec`, `to-tickets`, `implement`, `implement-spec`,
-  `code-review`, `prototype`, `research`, and `tdd`) and **`pstack`** (`poteto-mode`,
-  `interrogate`, `setup-pstack`) for prototypes, lightweight tasks, and contested-claim
-  repros, made available to every active agent harness (`codex`, `agy`, `claude`, and
-  `pi`).
+  `code-review`, `prototype`, `research`, `retro`, and `tdd`) and **`pstack`**
+  (`poteto-mode`, `architect`, `arena`, `interrogate`, `show-me-your-work`, `setup-pstack`)
+  for prototypes, the `pstack` formal route, and contested-claim repros, installed and
+  invocable via each harness's native trigger across active harnesses (`claude`, `codex`,
+  `agy`, `cursor`, and `pi`).
 - **Recommended helper tools:** **`herdr`** or **`rex`** (terminal multiplexer for
   watching delegated agent sessions in separate tabs) and **`bstack`** (running
   `bstack/install.sh` symlinks `bstack` skills and installs `bstack-host`, `bstack-review`,
@@ -81,8 +82,10 @@ Before starting a change on a new setup, verify that:
 
 1. Your primary agent CLIs run cleanly and can access the models listed in
    [agent-environment.md](agent-environment.md).
-2. The required Matt Pocock `SKILL.md` files and templates are readable from your active
-   harness, and `bstack-host` / `bstack-review` / `bstack-check-acceptance` are on your
-   `PATH`.
+2. The required Matt Pocock and `pstack` skills are installed and invocable via your
+   active harness's native trigger (for example `/pstack:poteto-mode` and
+   `/grill-with-docs` on Claude Code, `$pstack:poteto-mode` and `$grill-with-docs` on
+   Codex, `/poteto-mode` on `agy` and Cursor, `/skill:poteto-mode` on `pi`), and
+   `bstack-host` / `bstack-review` / `bstack-check-acceptance` are on your `PATH`.
 3. `AGENTS.local.md` and (for Claude Code) `CLAUDE.local.md` are ignored by Git.
 4. Git author identity is configured for this repository.

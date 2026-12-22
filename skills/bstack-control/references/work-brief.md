@@ -3,8 +3,11 @@
 A brief is the work session's complete handoff: it starts with no chat history, so
 everything it needs is in the brief or in files the brief names. Write it to
 `control/briefs/<name>.md` (control session) or `briefs/<name>.md` (chief-of-staff); the
-first prompt names that file. Fill every section from the project's own records; a section
-with nothing to say is left out, except the stage and the rules.
+dispatch `--prompt` names that file and prepends any route/stage entry skill trigger
+directly ([host.md](host.md), "Open a work session") — never instruct the work session to
+read a `disable-model-invocation` `SKILL.md` file off disk manually. Fill every section from
+the project's own records; a section with nothing to say is left out, except the stage and
+the rules.
 
 Write it for any kind of work: a change, a plan discussion, a retro, a small task, or work
 outside the workflow. Cite files and commits rather than restating them.
@@ -62,6 +65,11 @@ Stop after it and wait for the owner to start the next stage explicitly.
 
 - Stages advance only on the owner's explicit instruction. Agreement with an answer or an
   artifact does not start the next stage.
+- Entry skills marked `disable-model-invocation: true` are invoked via the runner's native
+  skill trigger (`/skill-name` on Claude Code/`agy`/Cursor, `$skill-name` on Codex,
+  `/skill:<name>` on `pi`) from the dispatch prompt or the owner's reply, never by
+  manually reading `SKILL.md` off disk. If your authorized stage requires an entry skill
+  that was not invoked, ask the owner (or coordinator) to trigger it.
 - Landing, pushing the main branch, and destructive or hard-to-reverse actions follow
   `AGENTS.md` and the workflow: <quote the project's push rule for working branches>.
 - Remove only the worktrees, branches, tabs, or sessions you created, and only with the

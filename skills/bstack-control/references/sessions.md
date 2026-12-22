@@ -43,7 +43,13 @@ On the owner's word to start a piece of work:
    - *Chief-of-staff:* `mkdir work/<name>`, a plain directory.
 3. **Write the brief** to `control/briefs/<name>.md` (control session) or
    `briefs/<name>.md` (chief-of-staff) from [work-brief.md](work-brief.md).
-4. **Open the session** ([host.md](host.md), "Open a work session").
+4. **Open the session** ([host.md](host.md), "Open a work session"), prepending the
+   route/stage entry skill trigger (matching the target runner's skill syntax) at the start
+   of `--prompt` whenever the authorized route or stage starts with a
+   `disable-model-invocation` skill (for example `/pstack:poteto-mode` on Claude Code,
+   single-quoted `'$pstack:poteto-mode ...'` on Codex, `/poteto-mode` on `agy`/Cursor, or
+   `/skill:poteto-mode` on `pi`; similarly `/grill-with-docs` or `$grill-with-docs` for
+   Matt planning).
 5. **Record and track.** Add the row to `control/status.md` (control session) or
    `status.md` (chief-of-staff), recording the agent name and tab label (and `+ pair-<topic>`
    in the `Session` cell when a pair companion is attached — never add a second row for a
@@ -51,8 +57,11 @@ On the owner's word to start a piece of work:
    the debounced wait loop ([host.md](host.md), "List, wait loop, read, focus, and close")
    **only on the main pane** (never on `pair-<topic>`); in pull mode, skip the wait loop. If
    `spawn` returned `status=blocked` on a trust prompt, tell the owner to approve it in that
-   tab and (in active mode) wait on `--until idle` to deliver the brief automatically once
-   approved. Tell the owner which tab holds the session.
+   tab and (in active mode) wait on `--until idle`, then inspect `submitted`,
+   `first_prompt_submitted`, `draft_pasted`, and `bstack-host read <returned-pane-id>` per
+   [host.md](host.md) ("Directory trust dialogs & blocked-spawn recovery") before sending
+   anything so an already-submitted or already-pasted prompt is never duplicated. Tell the
+   owner which tab holds the session.
 
 ## Pair companions (opt-in at dispatch, attach mid-session, or detach)
 
@@ -134,7 +143,7 @@ or work directory and live session you can see has been accounted for, in both d
 3. **State.** For each live session, read its screen ([host.md](host.md)) when needed to
    classify it ([status.md](status.md), "Needs you").
 4. **Progress.** For each work item, read its records and branch: `git -C <repo> log` on
-   the branch since the main branch, the Status and Stage lines of its `spec.md` or
-   `task.md`, its tickets, and its review notes; for outside or workspace-wide work, the
-   files in its directory.
+   the branch since the main branch, the Status and Stage lines of its `spec.md`,
+   `change.md`, or `task.md`, its tickets, and its review notes; for outside or
+   workspace-wide work, the files in its directory.
    Write one line of what it has produced, not only whether it waits.

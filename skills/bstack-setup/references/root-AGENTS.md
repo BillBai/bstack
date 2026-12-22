@@ -42,18 +42,27 @@ Read every item that matches your task:
 ## Working rules
 
 - **Workflow and stopping points.** Route every task through
-  [workflow](docs/guide/workflow.md) and read only the phase sub-document for the current
-  stage. Honor its human gates (owner confirmation before each review stage, the 2-round
-  review hard cap, and explicit owner instruction before landing on `main`, pushing
-  `main`, force-pushing, or deleting remote refs); normal working-branch pushes to trigger
-  CI need no confirmation.
+  [workflow](docs/guide/workflow.md) (research/prototype, direct small fix, Matt Pocock
+  formal route, or `pstack` formal route) and read only the phase sub-document for the
+  current stage. Formal changes start with a natural plain-language explanation of the
+  goal, background, and place in the system before diving into questions or code. After
+  implementation starts, work continues until a workflow stopping condition applies;
+  optional external cross-family reviews and cross-vendor audits never start automatically
+  and always require explicit owner authorization of runner(s), model(s), effort(s), and
+  data scope. Full autonomous execution never overrides the 2-round hard cap on external
+  cross-family review loops. Normal working-branch pushes to trigger CI need no
+  confirmation; landing on `main`, pushing `main`, force-pushing, deleting remote refs,
+  and other destructive or hard-to-reverse actions require explicit owner instruction.
 - **Work records.** Record planning and design decisions in their owning document under
-  `docs/plans/`, a research note (`research/` or `docs/topics/`), or the change's
-  `spec.md` / `task.md`; keep concise verification evidence in ticket `Comments` (or
-  `task.md`) and compact review dispositions in `review.md` (or `task.md`). Preserve
-  verbatim owner decisions and corrections in their original language. A change's stage
-  lives only in the `Status` and `Stage` lines of its `spec.md` or `task.md`; Current
-  Focus routes and carries no stage text.
+  `docs/plans/`, research conclusions in `research/` or `docs/topics/`, and a formal
+  change's design decisions and verification evidence in `work-docs/<change>/spec.md`
+  (Matt route) or `work-docs/<change>/change.md` (`pstack` route), with compact
+  cross-family review dispositions in `review.md` or `change.md`. Direct small fixes with
+  no design tradeoffs need no `work-docs/` directory and carry their summary in the commit
+  message and acceptance report. Preserve verbatim owner decisions and corrections in
+  their original language beside the decision they shaped. A formal change's stage lives
+  only in the `Status` and `Stage` lines of its `spec.md` or `change.md`; Current Focus
+  routes and carries no stage text.
 - **Reference checkouts.** Keep `../ref/` checkouts in the parent workspace read-only. New
   implementation lives in this repository.
 - **Agent guidance.** Edit `AGENTS.md` and `.agents/` (including hook scripts in
