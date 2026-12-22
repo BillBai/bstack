@@ -262,8 +262,8 @@ class TestBstackReview(unittest.TestCase):
                 (["--runner", "claude", "--model", "opus", "--effort", "xhigh"], "--permission-mode auto"),
                 (["--runner", "codex", "--model", "gpt-6.3-astra", "--effort", "xhigh"], "-s workspace-write"),
                 (["--runner", "agy", "--model", "gemini-4-neon", "--effort", "xhigh"], "--dangerously-skip-permissions"),
-                (["--runner", "cursor", "--model", "claude-opus-5-5-xhigh"], "--trust --force"),
-                (["--runner", "pi", "--model", "provider/claude-opus-5.5", "--effort", "high"], "--thinking high --no-mcp"),
+                (["--runner", "cursor", "--model", "gemini-4-neon-xhigh"], "--trust --force"),
+                (["--runner", "pi", "--model", "provider/claude-opus-5.6", "--effort", "high"], "--thinking high --no-mcp"),
             ]
             for extra_args, expected_snippet in cases:
                 res = self.run_review(

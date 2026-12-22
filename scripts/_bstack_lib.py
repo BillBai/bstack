@@ -33,7 +33,7 @@ KNOWN_MODEL_TOKENS = (
     "fable", "opus", "sonnet", "haiku",
     "astra", "sol", "terra",
     "neon", "carbon", "hydrogen",
-    "grok", "kimi", "deepseek", "glm",
+    "grok", "kimi", "minimax", "deepseek", "glm",
 )
 
 AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -72,10 +72,11 @@ _COMPOSER_RULE_RE = re.compile(r"^[─━═]{8,}$")
 MODELS_TABLE = """\
 Canonical runners and model identifiers (docs/agents/agent-environment.md):
 
-  claude : fable | opus | sonnet | haiku                      (--effort high|xhigh|medium|low)
-  codex  : gpt-6.3-astra | gpt-6.2-sol | gpt-6.1-terra        (--effort xhigh|high|medium|low)
+  claude : fable | opus | sonnet | haiku                      (--effort max|xhigh|high|medium|low)
+  codex  : gpt-6.3-astra | gpt-6.2-sol | gpt-6.1-terra        (--effort persistent|ultra|max|xhigh|high|medium|low; persistent: astra only)
   agy    : gemini-4-neon | gemini-4-carbon | gemini-4-hydrogen (--effort xhigh|high|medium|low; carbon max: high)
-  cursor : claude-opus-5-5-<effort> | claude-sonnet-5-5-<effort> | gemini-4-neon-<effort> | gemini-4-carbon-<effort> | grok-4.7-<effort>
+  cursor : gpt-6.3-astra-<effort> | gpt-6.2-sol-<effort> | gpt-6.1-terra-<effort>
+           gemini-4-neon-<effort> | gemini-4-carbon-<effort> | gemini-4-hydrogen-<effort> | grok-4.7-<effort>
   pi     : <provider>/<model-id>                              (--effort high|max|medium|low)
 """
 

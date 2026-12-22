@@ -9,9 +9,10 @@ plumbing live solely in `bstack-host` and `bstack-review` (run `--help` or
 
 - **Primary native runners:** **Claude Code** (`claude`, Claude family), **Codex**
   (`codex`, OpenAI GPT family), and **`agy`** (Antigravity, Gemini family).
-- **Supplementary / backup runners:** **Cursor CLI** (`agent` / `cursor-agent`, limited
-  Claude Opus/Sonnet, Gemini 4 Carbon/Neon, and `grok-4.7`) and **`pi`** (additional
-  families and restricted backup endpoints when a primary harness is unavailable).
+- **Supplementary / backup runners:** **Cursor CLI** (`agent` / `cursor-agent`, OpenAI
+  GPT-6.3 Astra / GPT-6.2 Sol / GPT-6.1 Terra, Gemini 4 Carbon / Neon / Hydrogen, and
+  `grok-4.7`) and **`pi`** (additional families and restricted backup endpoints when a
+  primary harness is unavailable).
 - **Managed hosts:** **Herdr** (`HERDR_ENV=1`) or **Rex** (`REX_BLOCK` set). When either
   is active, cross-family sessions launch in a new background tab via `bstack-review` or
   `bstack-host` so the owner can inspect or step in directly.
@@ -38,16 +39,17 @@ Only Claude has an XL tier (`Fable`); all other families start at Large. Replace
 
 | Family | Tier | Current version | Runner / provider model ID | Effort syntax |
 | --- | --- | --- | --- | --- |
-| Claude | XL / Large / Medium / Small | Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 / Haiku 5.5 | `claude`: `fable` / `opus` / `sonnet` / `haiku`; `cursor`: `claude-opus-5-5-<effort>` / `claude-sonnet-5-5-<effort>`; `pi`: `<provider>/claude-opus-5.5` / `claude-sonnet-5.5` | `claude`: `high`/`xhigh`/`medium`/`low`; `pi`: `high`/`max`/`medium`/`low` |
-| OpenAI | Large / Medium / Small | GPT-6.3 Astra / GPT-6.2 Sol / GPT-6.1 Terra | `codex`: `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6.1-terra` | `xhigh`/`high`/`medium`/`low` |
-| Gemini | Large & Medium / Small | Gemini 4 Carbon, Gemini 4 Neon / Gemini 4 Hydrogen | `agy`: `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen`; `cursor`: `gemini-4-carbon-<effort>` / `gemini-4-neon-<effort>` | `xhigh`/`high`/`medium`/`low` (`carbon` max: `high`) |
+| Claude | XL / Large / Medium / Small | Claude Fable 5.2 / Opus 5.6 / Sonnet 5.6 / Haiku 5.5 | `claude`: `fable` / `opus` / `sonnet` / `haiku`; `pi`: `<provider>/claude-opus-5.6` / `claude-sonnet-5.6` | `claude`: `max`/`xhigh`/`high`/`medium`/`low`; `pi`: `high`/`max`/`medium`/`low` |
+| OpenAI | Large / Medium / Small | GPT-6.3 Astra / GPT-6.2 Sol / GPT-6.1 Terra | `codex`: `gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6.1-terra`; `cursor`: `gpt-6.3-astra-<effort>` / `gpt-6.2-sol-<effort>` / `gpt-6.1-terra-<effort>` | `codex`: `persistent`/`ultra`/`max`/`xhigh`/`high`/`medium`/`low` (`persistent`: `astra` only); `cursor`: encoded in model ID (`max`/`xhigh`/`high`/`medium`/`low`) |
+| Gemini | Large & Medium / Small | Gemini 4 Carbon, Gemini 4 Neon / Gemini 4 Hydrogen | `agy`: `gemini-4-carbon` / `gemini-4-neon` / `gemini-4-hydrogen`; `cursor`: `gemini-4-carbon-<effort>` / `gemini-4-neon-<effort>` / `gemini-4-hydrogen-<effort>` | `agy`: `xhigh`/`high`/`medium`/`low` (`carbon` max: `high`); `cursor`: encoded in model ID |
 | Grok | Small | Grok 4.7 | `cursor`: `grok-4.7-<effort>` | encoded in model ID |
 | Kimi | Medium | Kimi K3.1 Pro | `pi`: `<provider>/kimi-k3.1-pro` | `--thinking <level>` |
+| MiniMax | Medium | MiniMax M4 / MiniMax M4 Highspeed | `pi`: `<provider>/minimax-m4` / `minimax-m4-highspeed` | `--thinking <level>` |
 | DeepSeek | Small | DeepSeek-V4.1-Flash | `pi`: `<provider>/deepseek-v4.1-flash` | `--thinking <level>` |
-| GLM | Small | GLM-5.3 | `pi`: `<provider>/glm-5.3` | `--thinking <level>` |
+| GLM | Small | GLM-5.4 | `pi`: `<provider>/glm-5.4` | `--thinking <level>` |
 
 `Carbon` and `Neon` both cover Gemini's Large and Medium slots while their relative
-strength is evaluated. In Cursor CLI, use only the 5 models listed above. Confirm exact
+strength is evaluated. In Cursor CLI, use only the models listed above. Confirm exact
 model IDs accepted by installed CLIs with `agy models`, `agent models`, or `pi --list-models`.
 
 ## Role division, eligibility, and effort defaults
