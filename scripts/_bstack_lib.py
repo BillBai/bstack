@@ -16,6 +16,7 @@ import select
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -8534,18 +8535,89 @@ def normalize_transcript_runner(raw: str) -> str:
     return ""
 
 
+_LSOF_LINUX_SUFFIX_RE = re.compile(r" \((?:path (?:dev|inode)=[^)]+|stat: [^)]+)\)$")
+
+
+def _normalize_open_path(raw: str, *, strip_lsof_suffix: bool = False) -> str | None:
+    path = _LSOF_LINUX_SUFFIX_RE.sub("", raw) if strip_lsof_suffix else raw
+    if not path.startswith("/") or path.endswith(" (deleted)"):
+        return None
+    return path
+
+
+def _dedup_open_paths(raw_paths: list[str], *, strip_lsof_suffix: bool = False) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        norm = _normalize_open_path(raw, strip_lsof_suffix=strip_lsof_suffix)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _proc_open_paths(pid: int) -> tuple[bool, list[str]]:
+    """Read open/mapped/cwd filesystem paths from Linux /proc/<pid>/{fd,cwd,maps} without spawning lsof."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False, []
+    proc_dir = proc_root / str(pid)
+    fd_dir = proc_dir / "fd"
+    try:
+        fd_entries = list(fd_dir.iterdir())
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        # /proc is mounted, so an exited or inaccessible PID cannot be inspected via unprivileged lsof either
+        return True, []
+    except OSError:
+        return False, []
+
+    raw_paths: list[str] = []
+
+    # 1. Open file descriptors
+    for entry in fd_entries:
+        try:
+            raw_paths.append(os.readlink(entry))
+        except OSError:
+            continue
+
+    # 2. Current working directory (matches lsof's `cwd` entry)
+    try:
+        raw_paths.append(os.readlink(proc_dir / "cwd"))
+    except OSError:
+        pass
+
+    # 3. Memory-mapped files (covers files mmapped and then closed)
+    try:
+        with (proc_dir / "maps").open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.rstrip("\r\n").split(None, 5)
+                if len(parts) == 6:
+                    raw_paths.append(parts[5])
+    except OSError:
+        pass
+
+    return True, _dedup_open_paths(raw_paths)
+
+
 def _lsof_open_paths(pid: int, env: dict[str, str] | None = None) -> list[str]:
+    """Return open/mapped/cwd paths for pid (via /proc on Linux unless BSTACK_LSOF_BIN is set, else lsof)."""
     if pid <= 0:
         return []
     e = os.environ if env is None else env
-    lsof_bin = e.get("BSTACK_LSOF_BIN") or "lsof"
+    explicit_lsof = e.get("BSTACK_LSOF_BIN")
+    if not explicit_lsof and sys.platform.startswith("linux"):
+        ok, proc_paths = _proc_open_paths(pid)
+        if ok:
+            return proc_paths
+    lsof_bin = explicit_lsof or "lsof"
     try:
         res = _run([lsof_bin, "-Fn", "-p", str(pid)], check=False, timeout_s=10.0)
     except (BstackError, OSError):
         return []
     if res.returncode != 0 and not res.stdout:
         return []
-    return [line[1:] for line in res.stdout.splitlines() if line.startswith("n") and len(line) > 1]
+    raw_lines = [line[1:] for line in res.stdout.splitlines() if line.startswith("n") and len(line) > 1]
+    return _dedup_open_paths(raw_lines, strip_lsof_suffix=True)
 
 
 def _cwd_variants(cwd_hints: list[str]) -> list[str]:

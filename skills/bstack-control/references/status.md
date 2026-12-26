@@ -39,7 +39,7 @@ Plan: <optional relative path to repo progress.md, e.g. <repo>/docs/plans/.../pr
 - <durable project routing, model-family, subagent, or safety rule preserved across handoffs>
 
 ## Host
-<machine slept, low disk (on macOS APFS, report both Finder `volumeAvailableCapacityForImportantUsage` and `df -h /`), a service down; "OK" otherwise>
+<machine slept, low disk (`df -h /` on Linux; on macOS APFS, report both Finder `volumeAvailableCapacityForImportantUsage` and `df -h /`), a service down; "OK" otherwise>
 
 ## Next
 <the recommended next work and its workflow>

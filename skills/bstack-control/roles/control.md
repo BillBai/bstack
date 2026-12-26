@@ -84,9 +84,9 @@ checked in both directions and every section of the file holds the current state
    docs say how to read.
 3. **Overlaps.** Run the overlap check below.
 4. **Host.** Note anything that stops sessions: the machine slept (sessions stopped with an
-   error), low disk space (on macOS APFS, report both Finder available capacity via
-   `volumeAvailableCapacityForImportantUsage` and `df -h /`, per `SKILL.md`), or a service
-   the project needs that is down.
+   error), low disk space (`df -h /` on Linux; on macOS APFS, report both Finder available
+   capacity via `volumeAvailableCapacityForImportantUsage` and `df -h /`, per `SKILL.md`),
+   or a service the project needs that is down.
 5. **Write.** Update `control/status.md` in place using surgical edits (`edit_file`) on
    changed fields only — and only when a session's stage, blocker, queue, policy, host
    state, or landing state actually changes (matching

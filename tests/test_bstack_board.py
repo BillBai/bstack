@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.machinery
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BOARD_SCRIPT = REPO_ROOT / "scripts" / "bstack-board"
@@ -1641,6 +1644,172 @@ class TestBstackBoard(unittest.TestCase):
                 matched_change_dir=ch,
             )
             self.assertEqual(board._valid_worktree_stage(wt_acc), "")
+
+    def test_dir_watcher_detects_atomic_rename_and_stat_fallback(self) -> None:
+        """DirWatcher uses native inotify/kqueue, enforces MAX_WATCH_FDS, falls back cleanly on ENOSPC, and detects dir child edits."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "status.md"
+            target.write_text("v1\n", encoding="utf-8")
+
+            # 1. Native backend: strict platform assertion (no silent fallback on Linux/macOS)
+            watcher = board.DirWatcher([target, root])
+            try:
+                if sys.platform.startswith("linux"):
+                    self.assertEqual(watcher.backend, "inotify")
+                elif sys.platform == "darwin":
+                    self.assertEqual(watcher.backend, "kqueue")
+                self.assertFalse(watcher.changed(0.01))
+                tmp_file = root / ".status.md.tmp"
+                tmp_file.write_text("v2-atomic\n", encoding="utf-8")
+                os.replace(tmp_file, target)
+                self.assertTrue(watcher.changed(0.1), "DirWatcher should detect atomic rename in watched dir")
+            finally:
+                watcher.close()
+                self.assertEqual(watcher.backend, "none")
+
+            # 2. MAX_WATCH_FDS bound applies to inotify and stat backends alike
+            many_files = []
+            for idx in range(board.DirWatcher.MAX_WATCH_FDS + 12):
+                fp = root / f"f{idx:03d}.md"
+                fp.write_text("x\n", encoding="utf-8")
+                many_files.append(fp)
+            bounded = board.DirWatcher(many_files)
+            try:
+                if bounded.backend == "inotify":
+                    self.assertEqual(bounded._inotify_watch_count, board.DirWatcher.MAX_WATCH_FDS)
+                elif bounded.backend == "kqueue":
+                    self.assertEqual(len(bounded.fds), board.DirWatcher.MAX_WATCH_FDS)
+                else:
+                    self.assertEqual(len(bounded._stat_targets), board.DirWatcher.MAX_WATCH_FDS)
+            finally:
+                bounded.close()
+
+            # 3. Partial inotify watch failure (ENOSPC) and inotify_init failure (EMFILE) close fd and fall back to stat
+            if sys.platform.startswith("linux"):
+                r_fd, w_fd = os.pipe()
+                os.close(w_fd)
+                add_calls = 0
+
+                def fake_add(_fd: int, _path: bytes, _mask: int) -> int:
+                    nonlocal add_calls
+                    add_calls += 1
+                    return 1 if add_calls == 1 else -1
+
+                fb_watcher = None
+                try:
+                    with mock.patch.object(board, "_load_linux_inotify", return_value=(lambda: r_fd, fake_add)):
+                        fb_watcher = board.DirWatcher([target, root])
+                    self.assertEqual(fb_watcher.backend, "stat")
+                    self.assertEqual(fb_watcher._inotify_fd, -1)
+                    self.assertEqual(len(fb_watcher._stat_targets), 2)
+                    with self.assertRaises(OSError) as cm:
+                        os.fstat(r_fd)
+                    self.assertEqual(cm.exception.errno, errno.EBADF)
+                finally:
+                    if fb_watcher is not None:
+                        fb_watcher.close()
+                    try:
+                        os.close(r_fd)
+                    except OSError:
+                        pass
+
+                with mock.patch.object(board, "_load_linux_inotify", return_value=(lambda: -1, fake_add)):
+                    emfile_watcher = board.DirWatcher([target, root])
+                try:
+                    self.assertEqual(emfile_watcher.backend, "stat")
+                    self.assertEqual(len(emfile_watcher._stat_targets), 2)
+                finally:
+                    emfile_watcher.close()
+
+            # 4. Stat fallback detects both direct edits and in-place edits of child files inside watched dir
+            tickets_dir = root / "tickets"
+            tickets_dir.mkdir()
+            ticket_file = tickets_dir / "01-task.md"
+            ticket_file.write_text("Status: pending\n", encoding="utf-8")
+            stat_watcher = board.DirWatcher([target, tickets_dir], force_stat=True)
+            try:
+                self.assertEqual(stat_watcher.backend, "stat")
+                self.assertEqual(len(stat_watcher._stat_targets), 2)
+                self.assertFalse(stat_watcher.changed(0.0))
+                target.write_text("v3-direct-edit\n", encoding="utf-8")
+                self.assertTrue(stat_watcher.changed(0.01), "Stat fallback should detect direct file edit")
+                self.assertFalse(stat_watcher.changed(0.0))
+                with ticket_file.open("r+", encoding="utf-8") as fh:
+                    fh.write("Status: completed\n")
+                    fh.flush()
+                self.assertTrue(stat_watcher.changed(0.01), "Stat fallback should detect child file in-place edit")
+                self.assertFalse(stat_watcher.changed(0.0))
+            finally:
+                stat_watcher.close()
+                self.assertEqual(stat_watcher.backend, "none")
+
+    def test_query_disk_summary_cross_platform_and_fallbacks(self) -> None:
+        # 1. Linux: skips osascript and uses df -hP /
+        linux_calls: list[list[str]] = []
+
+        def fake_linux_quick(cmd: list[str], timeout_s: float = 2.0) -> str:
+            linux_calls.append(list(cmd))
+            if cmd[:2] == ["df", "-hP"]:
+                return "Filesystem Size Used Avail Capacity Mounted on\n/dev/nvme0n1p1 900G 300G 600G 34% /\n"
+            return ""
+
+        with mock.patch.object(board.sys, "platform", "linux"), mock.patch.object(
+            board, "_run_quick", side_effect=fake_linux_quick
+        ):
+            self.assertEqual(board.query_disk_summary(), "600G")
+        self.assertFalse(any(c and c[0] == "osascript" for c in linux_calls))
+
+        # 1b. Linux fallback: df -hP / fails -> falls back to df -h /
+        fb_calls: list[list[str]] = []
+
+        def fake_linux_df_fallback(cmd: list[str], timeout_s: float = 2.0) -> str:
+            fb_calls.append(list(cmd))
+            if cmd == ["df", "-h", "/"]:
+                return "Filesystem Size Used Avail Use% Mounted on\n/dev/sda1 500G 100G 400G 20% /\n"
+            return ""
+
+        with mock.patch.object(board.sys, "platform", "linux"), mock.patch.object(
+            board, "_run_quick", side_effect=fake_linux_df_fallback
+        ):
+            self.assertEqual(board.query_disk_summary(), "400G")
+        self.assertEqual(fb_calls, [["df", "-hP", "/"], ["df", "-h", "/"]])
+
+        # 2. macOS darwin: calls osascript and plain `df -h /` (never `df -hP /` which overrides -h on BSD)
+        darwin_calls: list[list[str]] = []
+
+        def fake_darwin_quick(cmd: list[str], timeout_s: float = 2.0) -> str:
+            darwin_calls.append(list(cmd))
+            if cmd and cmd[0] == "osascript":
+                return "412 GB"
+            if cmd == ["df", "-h", "/"]:
+                return "Filesystem Size Used Avail Capacity iused ifree %iused Mounted on\n/dev/disk3s1s1 926Gi 15Gi 250Gi 6% 1 2 0% /\n"
+            return ""
+
+        with mock.patch.object(board.sys, "platform", "darwin"), mock.patch.object(
+            board, "_run_quick", side_effect=fake_darwin_quick
+        ):
+            self.assertEqual(board.query_disk_summary(), "412 GB Finder / 250Gi df")
+        self.assertIn(["df", "-h", "/"], darwin_calls)
+        self.assertNotIn(["df", "-hP", "/"], darwin_calls)
+
+        # 3. Wrapped df line (long device name on its own line) still parses Avail cleanly
+        wrapped_df = (
+            "Filesystem Size Used Avail Use% Mounted on\n"
+            "/dev/mapper/very-long-vg-root\n"
+            "  500G 120G 380G 24% /\n"
+        )
+        with mock.patch.object(board.sys, "platform", "linux"), mock.patch.object(
+            board, "_run_quick", return_value=wrapped_df
+        ):
+            self.assertEqual(board.query_disk_summary(), "380G")
+
+        # 4. statvfs fallback when df returns nothing
+        fake_vfs = mock.Mock(f_bavail=50 * 1024 * 1024, f_frsize=4096)  # 200 GiB
+        with mock.patch.object(board.sys, "platform", "linux"), mock.patch.object(
+            board, "_run_quick", return_value=""
+        ), mock.patch.object(board.os, "statvfs", return_value=fake_vfs):
+            self.assertEqual(board.query_disk_summary(), "200G")
 
 
 if __name__ == "__main__":

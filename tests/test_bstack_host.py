@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import re
 import stat
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOST_SCRIPT = REPO_ROOT / "scripts" / "bstack-host"
@@ -5509,7 +5511,7 @@ sys.exit(9)
                     lf.write_text("", encoding="utf-8")
                     sf.write_text(json.dumps(init(mode_name)), encoding="utf-8")
                     r_fp = self.run_host(
-                        ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "250", "--json"],
+                        ["handoff", "--role", "control", "--cwd", str(tmp_path), "--runner", "codex", "--first-prompt", "setup", "--timeout", "1000", "--json"],
                         env,
                     )
                     self.assertEqual(r_fp.returncode, 1, r_fp.stdout + r_fp.stderr)
@@ -6711,6 +6713,48 @@ sys.exit(9)
             )
             self.assertIsNone(p_e)
             self.assertIn("ambiguous", r_e)
+
+            # Linux lsof '(path dev=...)', '(path inode=...)', '(stat: ...)' suffixes are stripped and '(deleted)' entries ignored
+            lsof_linux_fmt = tmp_path / "lsof-linux-fmt"
+            lsof_linux_fmt.write_text(
+                "#!/usr/bin/env python3\n"
+                f"print('n{f_cli} (path dev=0,38)')\n"
+                f"print('n{f_cli} (path inode=12345)')\n"
+                f"print('n{f_exec} (deleted)')\n"
+                "print('n/nonexistent/foo (stat: Permission denied)')\n",
+                encoding="utf-8",
+            )
+            lsof_linux_fmt.chmod(lsof_linux_fmt.stat().st_mode | stat.S_IXUSR)
+            p_lf, r_lf = lib.resolve_transcript_path(
+                runner="codex", pid=10, cwd_hints=[resolved_wd], env={"HOME": str(fake_home), "BSTACK_LSOF_BIN": str(lsof_linux_fmt)}
+            )
+            self.assertEqual(p_lf, f_cli, r_lf)
+            parsed_lsof = lib._lsof_open_paths(10, env={"HOME": str(fake_home), "BSTACK_LSOF_BIN": str(lsof_linux_fmt)})
+            self.assertIn("/nonexistent/foo", parsed_lsof)
+            self.assertNotIn(str(f_exec), parsed_lsof)
+
+            # On Linux without BSTACK_LSOF_BIN, _lsof_open_paths reads /proc/<pid>/{fd,cwd,maps} without spawning lsof and filters (deleted)
+            if sys.platform.startswith("linux") and Path(f"/proc/{os.getpid()}/fd").is_dir():
+                unlinked_f = tmp_path / "ephemeral-unlinked.jsonl"
+                unlinked_f.write_text("temp\n", encoding="utf-8")
+                mapped_f = tmp_path / "mapped with spaces.jsonl"
+                mapped_f.write_text("mmap-content\n", encoding="utf-8")
+                with mapped_f.open("rb") as mfh:
+                    mm = mmap.mmap(mfh.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    with f_cli.open("r", encoding="utf-8"), unlinked_f.open("r", encoding="utf-8"):
+                        unlinked_f.unlink()
+                        with mock.patch.object(lib, "_run", side_effect=AssertionError("lsof must not be called on Linux /proc")):
+                            proc_paths = lib._lsof_open_paths(os.getpid(), env={"HOME": str(fake_home)})
+                            # Exited PID does not fall back to spawning lsof when /proc is mounted
+                            self.assertEqual(lib._lsof_open_paths(99999999, env={"HOME": str(fake_home)}), [])
+                finally:
+                    mm.close()
+                resolved_proc = {str(Path(p).resolve()) for p in proc_paths if Path(p).exists()}
+                self.assertIn(str(f_cli.resolve()), resolved_proc)
+                self.assertIn(str(mapped_f.resolve()), resolved_proc)
+                self.assertIn(str(Path(os.getcwd()).resolve()), resolved_proc)
+                self.assertFalse(any(p.endswith(" (deleted)") or "ephemeral-unlinked.jsonl" in p for p in proc_paths))
 
             # 2. Nit I6: two separate response_item user turns both saying "continue" are BOTH preserved while event_msg mirror is deduped
             turns, total = lib.parse_transcript_turns(f_cli, "codex", turns=5)

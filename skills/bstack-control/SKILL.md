@@ -136,11 +136,11 @@ lines).
   its brief from [references/pair-brief.md](references/pair-brief.md) in the disjoint
   `briefs/pairs/<name>.md` subdirectory (`control/briefs/pairs/<name>.md` for control,
   `briefs/pairs/<name>.md` for chief) so it never collides with a work item named `pair-*`.
-- **Host disk reporting (macOS APFS):** when reporting Host disk space on macOS APFS,
-  report **both** Finder available capacity (`volumeAvailableCapacityForImportantUsage`,
-  which includes purgeable space) and `df -h /` (raw POSIX free blocks), because APFS
-  snapshots and purgeable caches make `df -h /` look much fuller than what macOS can
-  actually allocate. Example query:
+- **Host disk reporting:** on Linux, report `df -h /`. On macOS APFS, report **both**
+  Finder available capacity (`volumeAvailableCapacityForImportantUsage`, which includes
+  purgeable space) and `df -h /` (raw POSIX free blocks), because APFS snapshots and
+  purgeable caches make `df -h /` look much fuller than what macOS can actually allocate.
+  macOS example query:
   `osascript -l JavaScript -e 'ObjC.import("Foundation"); const u = $.NSURL.fileURLWithPath("/"); const v = Ref(); u.getResourceValueForKeyError(v, $.NSURLVolumeAvailableCapacityForImportantUsageKey, null); Math.round(ObjC.unwrap(v[0]) / 1e9) + " GB"' && df -h /`.
 - **Destructive or outward actions need the owner's word**: removing worktrees, deleting
   branches, force pushes, publishing a document, sending a message outside this machine.

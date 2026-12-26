@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live companion multi-column Kanban/Dashboard pane for bstack-control (control & chief).
 
-Zero-dependency Python 3.12 stdlib TUI (`curses` + macOS `select.kqueue()`).
+Zero-dependency Python 3.12 stdlib TUI (`curses` + macOS `select.kqueue()` / Linux `inotify`).
 Reads existing coordinator state (`status.md`, `archive.md`, `projects.md`),
 live worktree records (`spec.md`/`change.md`/`task.md`, `tickets/*.md`), git commits,
 optional repository `progress.md`, and `bstack-host list --all-hosts` with
@@ -11,12 +11,14 @@ zero LLM token cost.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import curses
 import datetime
 import os
 import re
 import select
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -1258,23 +1260,46 @@ def inspect_worktrees(repo: Path, main_branch: str) -> list[WorktreeInfo]:
     return wts
 
 
+def _format_bytes_human(num_bytes: int) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "K", "M", "G", "T", "P"):
+        if val < 1024.0 or unit == "P":
+            if unit in ("B", "K", "M"):
+                return f"{int(round(val))}{unit}"
+            return f"{val:.1f}{unit}" if val < 10.0 else f"{int(round(val))}{unit}"
+        val /= 1024.0
+    return "0B"
+
+
 def query_disk_summary() -> str:
-    finder = _run_quick(
-        [
-            "osascript", "-l", "JavaScript", "-e",
-            'ObjC.import("Foundation"); const u = $.NSURL.fileURLWithPath("/"); '
-            'const v = Ref(); u.getResourceValueForKeyError(v, $.NSURLVolumeAvailableCapacityForImportantUsageKey, null); '
-            'Math.round(ObjC.unwrap(v[0]) / 1e9) + " GB"',
-        ],
-        timeout_s=2.0,
-    )
-    df_out = _run_quick(["df", "-h", "/"], timeout_s=2.0)
+    finder = ""
+    if sys.platform == "darwin":
+        finder = _run_quick(
+            [
+                "osascript", "-l", "JavaScript", "-e",
+                'ObjC.import("Foundation"); const u = $.NSURL.fileURLWithPath("/"); '
+                'const v = Ref(); u.getResourceValueForKeyError(v, $.NSURLVolumeAvailableCapacityForImportantUsageKey, null); '
+                'Math.round(ObjC.unwrap(v[0]) / 1e9) + " GB"',
+            ],
+            timeout_s=2.0,
+        )
+        # macOS BSD df treats -h and -P as mutually exclusive (last flag wins), so keep plain -h on darwin.
+        df_out = _run_quick(["df", "-h", "/"], timeout_s=2.0)
+    else:
+        df_out = _run_quick(["df", "-hP", "/"], timeout_s=2.0) or _run_quick(["df", "-h", "/"], timeout_s=2.0)
     df_avail = ""
-    df_lines = df_out.splitlines()
+    df_lines = [ln for ln in df_out.splitlines() if ln.strip()]
     if len(df_lines) >= 2:
-        parts = df_lines[1].split()
-        if len(parts) >= 4:
-            df_avail = parts[3]
+        # Handle POSIX single-line output or wrapped device-name line on legacy df
+        data_parts = " ".join(df_lines[1:]).split()
+        if len(data_parts) >= 4:
+            df_avail = data_parts[3]
+    if not df_avail:
+        try:
+            st = os.statvfs("/")
+            df_avail = _format_bytes_human(st.f_bavail * (st.f_frsize or st.f_bsize))
+        except OSError:
+            pass
     if finder and df_avail:
         return f"{finder} Finder / {df_avail} df"
     return finder or df_avail or "n/a"
@@ -3281,27 +3306,109 @@ def render_board_lines(
 
 
 # ---------------------------------------------------------------------------
-# macOS kqueue watcher (zero-dependency instant file-change detection)
+# Cross-platform file watcher (macOS kqueue / Linux inotify / stat fallback)
 # ---------------------------------------------------------------------------
 
 
+_INOTIFY_MASK = (
+    0x00000002  # IN_MODIFY
+    | 0x00000004  # IN_ATTRIB
+    | 0x00000008  # IN_CLOSE_WRITE
+    | 0x00000040  # IN_MOVED_FROM
+    | 0x00000080  # IN_MOVED_TO
+    | 0x00000100  # IN_CREATE
+    | 0x00000200  # IN_DELETE
+    | 0x00000400  # IN_DELETE_SELF
+    | 0x00000800  # IN_MOVE_SELF
+)
+_LIBC_INOTIFY: Any | None = None
+_LIBC_INOTIFY_PROBED = False
+
+
+def _load_linux_inotify() -> Any | None:
+    global _LIBC_INOTIFY, _LIBC_INOTIFY_PROBED
+    if _LIBC_INOTIFY_PROBED:
+        return _LIBC_INOTIFY
+    loaded: Any | None = None
+    if sys.platform.startswith("linux"):
+        try:
+            # Resolve in-process libc without spawning ldconfig/gcc (works on both glibc and musl)
+            libc = ctypes.CDLL(None)
+            init_fn = libc.inotify_init
+            init_fn.argtypes = []
+            init_fn.restype = ctypes.c_int
+            add_fn = libc.inotify_add_watch
+            add_fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            add_fn.restype = ctypes.c_int
+            loaded = (init_fn, add_fn)
+        except (OSError, AttributeError):
+            loaded = None
+    _LIBC_INOTIFY = loaded
+    _LIBC_INOTIFY_PROBED = True
+    return loaded
+
+
+_STAT_DIR_CHILD_LIMIT = 256
+
+
+def _stat_sig(p: Path) -> tuple[Any, ...]:
+    try:
+        st = p.stat()
+    except OSError:
+        return (False, 0, 0, 0, 0)
+    base: tuple[Any, ...] = (True, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    if stat.S_ISDIR(st.st_mode):
+        children: list[tuple[str, int, int, int, int]] = []
+        try:
+            for idx, entry in enumerate(sorted(p.iterdir(), key=lambda e: e.name)):
+                if idx >= _STAT_DIR_CHILD_LIMIT:
+                    break
+                try:
+                    cst = entry.stat()
+                    children.append((entry.name, cst.st_mtime_ns, cst.st_ctime_ns, cst.st_size, cst.st_ino))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return base + (tuple(children),)
+    return base
+
+
 class DirWatcher:
-    """Watch key files (in-place edits) and directories (atomic renames) via macOS/BSD kqueue."""
+    """Watch key files (in-place edits) and directories (atomic renames) via kqueue, inotify, or stat fallback."""
 
     MAX_WATCH_FDS = 48
 
-    def __init__(self, paths: list[Path]) -> None:
-        self.kq = select.kqueue() if hasattr(select, "kqueue") else None
+    def __init__(self, paths: list[Path], *, force_stat: bool = False) -> None:
+        self.kq: Any | None = None
         self.fds: list[int] = []
         self._kevents: list[Any] = []
+        self._inotify_fd: int = -1
+        self._inotify_watch_count: int = 0
+        self._stat_targets: dict[Path, tuple[Any, ...]] = {}
+        self.backend = "none"
+
+        deduped: list[Path] = []
+        seen: set[Path] = set()
+        for p in paths:
+            if len(deduped) >= self.MAX_WATCH_FDS:
+                break
+            if not p.exists() or p in seen:
+                continue
+            seen.add(p)
+            deduped.append(p)
+
+        if not deduped:
+            return
+
+        if not force_stat and hasattr(select, "kqueue"):
+            try:
+                self.kq = select.kqueue()
+            except OSError:
+                self.kq = None
+
         if self.kq is not None:
-            seen: set[Path] = set()
-            for p in paths:
-                if len(self.fds) >= self.MAX_WATCH_FDS:
-                    break
-                if not p.exists() or p in seen:
-                    continue
-                seen.add(p)
+            for p in deduped:
                 try:
                     fd = os.open(str(p), os.O_RDONLY)
                     self.fds.append(fd)
@@ -3320,15 +3427,96 @@ class DirWatcher:
                     self._kevents.append(ev)
                 except OSError:
                     continue
+            self.backend = "kqueue"
+            return
+
+        if not force_stat and deduped:
+            inotify_fns = _load_linux_inotify()
+            if inotify_fns is not None:
+                init_fn, add_fn = inotify_fns
+                fd = int(init_fn())
+                if fd >= 0:
+                    try:
+                        os.set_blocking(fd, False)
+                        os.set_inheritable(fd, False)
+                        added = 0
+                        for p in deduped:
+                            wd = int(add_fn(fd, os.fsencode(p), _INOTIFY_MASK))
+                            if wd < 0:
+                                break
+                            added += 1
+                        # Require all targets watched; on partial exhaustion (e.g. ENOSPC), fall back to stat
+                        if added == len(deduped):
+                            self._inotify_fd = fd
+                            self._inotify_watch_count = added
+                            self.backend = "inotify"
+                            return
+                    except OSError:
+                        pass
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        # Portable zero-dependency stat fallback when neither kqueue nor inotify is available
+        for p in deduped:
+            self._stat_targets[p] = _stat_sig(p)
+        if self._stat_targets:
+            self.backend = "stat"
+
+    def _poll_stat_changed(self) -> bool:
+        changed = False
+        for p, prev in list(self._stat_targets.items()):
+            cur = _stat_sig(p)
+            if cur != prev:
+                self._stat_targets[p] = cur
+                changed = True
+        return changed
 
     def changed(self, timeout_s: float = 0.0) -> bool:
-        if self.kq is None or not self._kevents:
+        if self.kq is not None and self._kevents:
+            try:
+                events = self.kq.control(self._kevents, 8, timeout_s)
+                return bool(events)
+            except OSError:
+                return False
+
+        if self._inotify_fd >= 0 and self._inotify_watch_count > 0:
+            try:
+                poller = select.poll()
+                poller.register(self._inotify_fd, select.POLLIN)
+                timeout_ms = max(0, int(round(max(0.0, timeout_s) * 1000)))
+                events = poller.poll(timeout_ms)
+                if not events:
+                    return False
+                got_data = False
+                while True:
+                    try:
+                        chunk = os.read(self._inotify_fd, 4096)
+                        if not chunk:
+                            break
+                        got_data = True
+                    except BlockingIOError:
+                        break
+                return got_data
+            except OSError:
+                return False
+
+        if self._stat_targets:
+            if self._poll_stat_changed():
+                return True
+            if timeout_s > 0.0:
+                deadline = time.monotonic() + timeout_s
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    time.sleep(min(rem, 0.02))
+                    if self._poll_stat_changed():
+                        return True
             return False
-        try:
-            events = self.kq.control(self._kevents, 8, timeout_s)
-            return bool(events)
-        except OSError:
-            return False
+
+        return False
 
     def close(self) -> None:
         for fd in self.fds:
@@ -3344,6 +3532,15 @@ class DirWatcher:
             except OSError:
                 pass
             self.kq = None
+        if self._inotify_fd >= 0:
+            try:
+                os.close(self._inotify_fd)
+            except OSError:
+                pass
+            self._inotify_fd = -1
+            self._inotify_watch_count = 0
+        self._stat_targets.clear()
+        self.backend = "none"
 
 
 def _watch_targets(snap: BoardSnapshot) -> list[Path]:
